@@ -1,3 +1,5 @@
+#![allow(clippy::needless_return)]
+
 use std::{collections::HashSet, net::SocketAddr, sync::Arc};
 
 use dashmap::DashMap;
@@ -41,7 +43,16 @@ impl PeerStates {
     pub fn add_if_not_seen(&self, addr: SocketAddr) -> Option<PeerHandle> {
         use dashmap::mapref::entry::Entry;
         match self.states.entry(addr) {
-            Entry::Occupied(_) => None,
+            Entry::Occupied(mut occupied) => {
+                let peer = occupied.get_mut();
+                if matches!(peer.get_state(), PeerState::NotNeeded)
+                    && peer.retiring_connection.is_none()
+                {
+                    peer.set_state(PeerState::Queued, self);
+                    return Some(addr);
+                }
+                return None;
+            }
             Entry::Vacant(vac) => {
                 vac.insert(Peer::new_with_outgoing_address(addr));
                 atomic_inc(&self.stats.queued);
@@ -105,9 +116,7 @@ impl PeerStates {
 
     pub fn mark_peer_interested(&self, handle: PeerHandle, is_interested: bool) -> Option<bool> {
         self.with_live_mut(handle, "mark_peer_interested", |live| {
-            let prev = live.peer_interested;
-            live.peer_interested = is_interested;
-            prev
+            return live.set_peer_interested(is_interested);
         })
     }
 
@@ -131,13 +140,6 @@ impl PeerStates {
         self.with_peer_mut(handle, "reset_peer_backoff", |p| {
             p.stats.reset_backoff();
         });
-    }
-
-    pub fn mark_peer_not_needed(&self, handle: PeerHandle) -> Option<PeerState> {
-        let prev = self.with_peer_mut(handle, "mark_peer_not_needed", |peer| {
-            peer.set_not_needed(self)
-        })?;
-        Some(prev)
     }
 
     pub(crate) fn on_steal(

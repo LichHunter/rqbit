@@ -13,7 +13,7 @@ use parking_lot::{Mutex, RwLock};
 use peer_binary_protocol::{
     Handshake, Message,
     extended::{
-        ExtendedMessage,
+        ExtendedMessage, PeerExtendedMessageIds,
         handshake::ExtendedHandshake,
         ut_metadata::{UtMetadata, UtMetadataData},
     },
@@ -48,7 +48,7 @@ pub(crate) async fn read_metainfo_from_peer(
         info_hash,
         writer_tx,
         result_tx: Mutex::new(Some(result_tx)),
-        locked: RwLock::new(None),
+        locked: RwLock::new(HandlerState::default()),
         client_name_and_version,
     };
     let connection = PeerConnection::new(
@@ -149,6 +149,13 @@ impl HandlerLocked {
 
 pub type TorrentAndInfoBytes = (TorrentMetaV1Info<ByteBufOwned>, ByteBufOwned);
 
+#[derive(Default)]
+struct HandlerState {
+    extension_ids: PeerExtendedMessageIds,
+    metadata_size: Option<u32>,
+    metadata: Option<HandlerLocked>,
+}
+
 struct Handler {
     addr: SocketAddr,
     info_hash: Id20,
@@ -158,11 +165,20 @@ struct Handler {
             tokio::sync::oneshot::Sender<Result<TorrentAndInfoBytes, bencode::DeserializeError>>,
         >,
     >,
-    locked: RwLock<Option<HandlerLocked>>,
+    locked: RwLock<HandlerState>,
     client_name_and_version: String,
 }
 
 impl PeerConnectionHandler for Handler {
+    #[allow(clippy::needless_return)]
+    fn update_my_extended_handshake(
+        &self,
+        handshake: &mut ExtendedHandshake<ByteBuf>,
+    ) -> anyhow::Result<()> {
+        handshake.m.lt_donthave = None;
+        return Ok(());
+    }
+
     fn should_send_bitfield(&self) -> bool {
         false
     }
@@ -184,14 +200,21 @@ impl PeerConnectionHandler for Handler {
         trace!("{}: received message: {:?}", self.addr, msg);
 
         if let Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Data(utdata))) = msg {
-            let piece_ready = self
-                .locked
-                .write()
-                .as_mut()
-                .unwrap()
-                .record_piece(&utdata, &self.info_hash)?;
-            if piece_ready {
-                let buf = Bytes::from(self.locked.write().take().unwrap().buffer);
+            let completed_metadata = {
+                let mut state = self.locked.write();
+                let metadata = state.metadata.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("received metadata before metadata negotiation")
+                })?;
+                if metadata.record_piece(&utdata, &self.info_hash)? {
+                    state
+                        .metadata
+                        .take()
+                        .map(|metadata| Bytes::from(metadata.buffer))
+                } else {
+                    None
+                }
+            };
+            if let Some(buf) = completed_metadata {
                 let info = from_bytes::<TorrentMetaV1Info<ByteBuf>>(&buf)
                     .map(|i| {
                         use clone_to_owned::CloneToOwned;
@@ -226,29 +249,38 @@ impl PeerConnectionHandler for Handler {
         &self,
         extended_handshake: &ExtendedHandshake<ByteBuf>,
     ) -> anyhow::Result<()> {
-        let metadata_size = match extended_handshake.metadata_size {
-            Some(metadata_size) => metadata_size,
-            None => anyhow::bail!("peer does not have metadata_size"),
-        };
-
-        if extended_handshake.m.ut_metadata.is_none() {
-            anyhow::bail!("peer does not support ut_metadata");
+        let mut state = self.locked.write();
+        state.extension_ids = extended_handshake.m;
+        if let Some(metadata_size) = extended_handshake.metadata_size {
+            if state
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.metadata_size != metadata_size)
+            {
+                anyhow::bail!("peer changed metadata_size during metadata transfer");
+            }
+            state.metadata_size = Some(metadata_size);
         }
+        if state.extension_ids.ut_metadata.is_none() || state.metadata.is_some() {
+            return Ok(());
+        }
+        let Some(metadata_size) = state.metadata_size else {
+            return Ok(());
+        };
+        let metadata = HandlerLocked::new(metadata_size)?;
+        let total_pieces = metadata.total_pieces;
+        state.metadata = Some(metadata);
+        drop(state);
 
         self.writer_tx
             .send(WriterRequest::Message(Message::Unchoke))?;
         self.writer_tx
             .send(WriterRequest::Message(Message::Interested))?;
 
-        let inner = HandlerLocked::new(metadata_size)?;
-        let total_pieces = inner.total_pieces;
-
-        self.locked.write().replace(inner);
-
-        for i in 0..total_pieces {
+        for piece in 0..total_pieces {
             self.writer_tx
                 .send(WriterRequest::Message(Message::Extended(
-                    ExtendedMessage::UtMetadata(UtMetadata::Request(i.try_into()?)),
+                    ExtendedMessage::UtMetadata(UtMetadata::Request(piece.try_into()?)),
                 )))?;
         }
         Ok(())

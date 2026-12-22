@@ -1,0 +1,327 @@
+{
+  "schema_version": 1,
+  "packet": "P4 independent DHT-only interoperability; prior Phase1/2/3 gates preserved",
+  "oracle": {
+    "engine": "libtorrent-rasterbar",
+    "version": "2.1.2",
+    "python_module": "libtorrent",
+    "nix_attribute": "python3Packages.libtorrent-rasterbar",
+    "binding_versions": ["2.1.2", "2.1.2.0"],
+    "reported_version": "2.1.2",
+    "unexpected_version": "fatal"
+  },
+  "provisioning": {
+    "expression": "scripts/protocol-oracle.nix",
+    "build_command": "nix-build scripts/protocol-oracle.nix --no-out-link",
+    "python_command": "<derivation>/bin/python3",
+    "requires_parent_lock_at_runtime": false,
+    "source": {
+      "owner": "NixOS",
+      "repo": "nixpkgs",
+      "rev": "5d2b81a7a3be3e2f832879028e4d60abbf58e9a0",
+      "narHash": "sha256-3GnIGIy15bMduoS9RnWqKTmsJLWThla42UFtm0S7+us=",
+      "url": "https://github.com/NixOS/nixpkgs/archive/5d2b81a7a3be3e2f832879028e4d60abbf58e9a0.tar.gz",
+      "provenance": {
+        "lock_file": "../devenv.lock",
+        "lock_node": "nixpkgs-src",
+        "version_verification": {
+          "method": "nix eval",
+          "attribute": "libtorrent-rasterbar.version",
+          "result": "2.1.2",
+          "status": "previously verified; not rerun for this packet"
+        }
+      }
+    }
+  },
+  "control": {
+    "implementation": "implemented",
+    "acceptance": "passed",
+    "script": "scripts/protocol_oracle.py",
+    "arguments": "--torrent PATH --root PATH --mode seed|download [--transport tcp|utp] [--peer HOST:PORT ... | --allow-local-trackers | --dht-bootstrap IP:PORT ...] [--only-files INDEX[,INDEX...]] [--plaintext] [--defer-completion-recheck] [--superseed-leecher] [--scrape-only] [--timeout SECONDS]",
+    "default_timeout_seconds": 30,
+    "timeout_scope": "entire process lifetime, including waiting after completion and session cleanup",
+    "stdout": "JSON lines only during operation",
+    "ready": {
+      "ready": true,
+      "port": "actual ephemeral TCP listener port",
+      "version": "2.1.2"
+    },
+    "seed_readiness": "existing content checked from disk and torrent actually seeding; no seed-mode trust or downloading to repair seed content",
+    "download_readiness": "listener active and torrent metadata loaded",
+    "download_completion": {
+      "completed": true
+    },
+    "completion_semantics": "emitted once, after download and a successful independent disk hash recheck; process remains alive. Without --only-files a verified full seed is required; with selected priorities checked is_finished is required, completed reports total_wanted/total_wanted_done and whether it is a global seed",
+    "stdin_stop": {
+      "stop": true
+    },
+    "stdin_verify_opt_in": "only --defer-completion-recheck accepts {\"verify\":true}; it first reports finished without disconnecting peers, then performs the independent disk recheck on request and emits completed. Default control remains stop-only",
+    "superseed_leecher_opt_in": "Only --superseed-leecher sets close_redundant_connections=false to avoid the pinned libtorrent 2.1.2 final-HAVE interest-ordering disconnect. Requires download/TCP/explicit numeric loopback peers/plaintext/deferred verification, without tracker discovery, scraping or selected files. Readiness reports the mode and actual session cleanup setting; Rust verifies that ordinary modes retain the default true policy. No rqbit production policy, assertion or deadline is changed",
+    "scrape_only_opt_in": "--scrape-only requires download mode, TCP, exactly one validated local tracker, no peers, no file selection and no deferred completion. The torrent remains paused before and after one manual scrape_tracker(0). After ready, scraped reports the exact v1 info hash, tracker URL, complete/downloaded/incomplete counters, paused=true and num_peers=0; no completed event or swarm announce is authorized",
+    "scrape_loopback_policy": "Only validated --scrape-only mode disables the concrete libtorrent ssrf_mitigation setting: pinned src/http_tracker_connection.cpp:312-347 otherwise rejects loopback paths not beginning /announce, including its own generated /scrape path. Numeric IPv4 loopback URL, scheme, explicit port, userinfo, fragment and raw-metainfo validation remain mandatory; default and all 23 prior gates retain their existing SSRF setting",
+    "dht_only_opt_in": "Repeated --dht-bootstrap accepts at most 64 numeric IPv4 loopback endpoints with explicit nonzero ports. Only public TCP torrents without peers, trackers, scraping, selected files, deferred verification or superseeding are eligible. Defaults remain DHT-disabled. Opt-in sets enable_dht=true and the exact explicit dht_bootstrap_nodes list, clears the torrent disable_dht flag, and keeps embedded nodes, embedded peers, trackers, web seeds, LSD, PEX, UPnP and NAT-PMP disabled. No public default bootstrap is retained",
+    "dht_only_readiness": "Waits for the concrete pinned dht_bootstrap_alert and session.is_dht_running(). The added dht object reports actual enable_dht, is_dht_running, bootstrapped, actual dht_bootstrap_nodes, empty embedded_nodes/explicit_peers and actual enable_lsd=false. Only opt-in calls the published handle.force_dht_announce() once at readiness; ordinary oracle modes retain their previous settings and output",
+    "stdin_framing": "JSON line, or final JSON command terminated by EOF; maximum 4096 bytes",
+    "stdin_eof_without_stop": "continue until overall timeout",
+    "stop_semantics": "pause and remove torrent without deleting content, close session, exit zero; no acknowledgement event",
+    "failure_semantics": "clear stderr diagnostic and nonzero exit; periodic fatal storage, torrent, listener, protocol, hash and dropped-alert checks; malformed, empty or out-of-range --only-files values fail",
+    "external_processes": "none"
+  },
+  "isolation": {
+    "session": "fresh, without restored state or external daemon",
+    "listen_interfaces": "127.0.0.1:0",
+    "outgoing_interfaces": "127.0.0.1",
+    "transport": "IPv4 TCP or uTP, explicitly selected without fallback; numeric IPv4 loopback peers only; no DNS resolution",
+    "dht": "disabled by default with bootstrap nodes removed; only --dht-bootstrap explicitly enables DHT using validated numeric IPv4 loopback roots and no other discovery source",
+    "lsd": "disabled",
+    "upnp": "disabled",
+    "natpmp": "disabled",
+    "pex": "disabled",
+    "trackers": "removed unless --allow-local-trackers explicitly enables validated numeric IPv4 loopback HTTP/UDP URLs with explicit nonzero ports; raw metainfo URLs validated before libtorrent normalization",
+    "web_seeds": "removed before adding torrent",
+    "embedded_peers": "removed before adding torrent",
+    "utp": "enabled only with --transport utp; TCP is then disabled",
+    "plaintext_recording": "--plaintext opts into in_enc_policy=2 and out_enc_policy=2 (libtorrent pe_disabled) for loopback handshake/frame recording; existing cases retain their previous settings"
+  },
+  "recording_completion_policy": {
+    "authorization": "Fast and partial-seed links finalize only after reported completion and Rust file verification. Superseed links finalize only after both independent leechers report finished and seeding, before requested rechecks; both independent rechecks and Rust file verification remain mandatory before acceptance",
+    "intentional_stop": "owned stop signal cancels the entire relay after transfer; ready relay results take priority and the task is joined within five seconds",
+    "terminal_transport_errors": ["BrokenPipe", "ConnectionReset", "ConnectionAborted"],
+    "error_classification": "only the first std::io::Error in the error chain can authorize a normal post-completion transport closure; precompletion failure paths are unchanged",
+    "never_tolerated": "UnexpectedEof, framing or transcript-bound errors, timeouts, join failures and arbitrary errors",
+    "verification": "transport closure never substitutes for handshake, availability, grants, recorded payload, independent completion or final byte/hash assertions"
+  },
+  "harness_cases": [
+    {
+      "id": "v1_tcp_bidirectional",
+      "status": "demonstrated",
+      "implemented": true,
+      "acceptance": "passed",
+      "demonstrated_support": "v1 single-file TCP transfers with byte verification in both directions",
+      "evidence": {
+        "run_id": "20261220-N02CG3",
+        "tests": ["rqbit_downloads_from_libtorrent", "libtorrent_downloads_from_rqbit"]
+      },
+      "required_directions": [
+        "rqbit seed to oracle download",
+        "oracle seed to rqbit download"
+      ]
+    },
+    {
+      "id": "v1_utp_bidirectional",
+      "status": "demonstrated",
+      "implemented": true,
+      "acceptance": "passed",
+      "demonstrated_support": "v1 single-file uTP transfers with byte verification in both directions, without TCP fallback",
+      "evidence": {
+        "run_id": "20261220-WMYA8T",
+        "tests": ["rqbit_downloads_from_libtorrent_over_utp", "libtorrent_downloads_from_rqbit_over_utp"]
+      }
+    },
+    {
+      "id": "metadata_acquisition",
+      "status": "demonstrated",
+      "implemented": true,
+      "acceptance": "passed",
+      "demonstrated_support": "rqbit obtains v1 metadata from libtorrent over TCP and uTP and verifies downloaded bytes",
+      "evidence": {
+        "run_id": "20261220-WMYA8T",
+        "tests": ["rqbit_acquires_metadata_from_libtorrent", "rqbit_acquires_metadata_from_libtorrent_over_utp"]
+      }
+    },
+    {
+      "id": "local_tracker_discovery_bidirectional",
+      "status": "demonstrated",
+      "implemented": true,
+      "acceptance": "passed",
+      "demonstrated_support": "HTTP and UDP tracker-only discovery followed by verified TCP transfer in both directions",
+      "evidence": {
+        "run_id": "20261220-WQXQYS",
+        "tests": ["rqbit_discovers_libtorrent_via_http_tracker", "rqbit_discovers_libtorrent_via_udp_tracker", "libtorrent_discovers_rqbit_via_http_tracker", "libtorrent_discovers_rqbit_via_udp_tracker"]
+      }
+    },
+    {
+      "id": "private_tracker_transfer_bidirectional",
+      "status": "demonstrated",
+      "implemented": true,
+      "acceptance": "passed",
+      "demonstrated_support": "Private torrent HTTP/UDP tracker discovery and verified TCP transfers in both directions; rqbit ignores a non-tracker initial-peer canary",
+      "evidence": {
+        "run_id": "20261220-WQXQYS",
+        "tests": ["rqbit_downloads_private_from_libtorrent_via_http_tracker", "rqbit_downloads_private_from_libtorrent_via_udp_tracker", "libtorrent_downloads_private_from_rqbit_via_http_tracker", "libtorrent_downloads_private_from_rqbit_via_udp_tracker"]
+      },
+      "limitations": "Does not demonstrate private-uTP, enabled DHT/LSD/PEX suppression, tier failover or extension-map renegotiation with the independent client"
+    },
+    {
+      "id": "oracle_tracker_opt_in_safety",
+      "status": "demonstrated",
+      "implemented": true,
+      "acceptance": "passed",
+      "evidence": {
+        "run_id": "20261220-WQXQYS",
+        "tests": ["libtorrent_oracle_disables_trackers_without_opt_in", "libtorrent_oracle_rejects_non_loopback_tracker_urls"]
+      }
+    },
+    {
+      "id": "fast_tcp_bidirectional",
+      "status": "demonstrated",
+      "implemented": true,
+      "acceptance": "passed",
+      "evidence": {"run_id": "20261220-65WR3W", "previous_run_id": "20261220-1XN5QH"},
+      "tests": ["rqbit_downloads_from_libtorrent_with_fast_negotiated", "libtorrent_downloads_from_rqbit_with_fast_negotiated"],
+      "required_evidence": [
+        "rqbit AddTorrentOptions.enable_fast=true in both roles",
+        "both recorded handshake reserved[7]&4 bits set, with matching info hash",
+        "exactly one initial HaveAll from the seed and HaveNone from the empty downloader",
+        "transparent unmodified TCP relay observes Requests and every Piece payload byte matches deterministic fixture bytes",
+        "completed transfer and independently verified output bytes/hash in both directions"
+      ],
+      "oracle_fast_setting": "libtorrent 2.1.2 advertises Fast by default; observed handshakes are authoritative, not a peer_info flag or an assumed enable_fast setting",
+      "recorder_bounds": "one numeric IPv4 loopback connection, 1 MiB maximum frame, 4096 frames and 4 MiB per direction, 35-second lifetime, abort on drop",
+      "limitations": "TCP only; preserves all 16 existing legacy Fast-disabled P0/P1 cases unchanged"
+    },
+    {
+      "id": "fast_reject_unavailable_piece",
+      "status": "demonstrated",
+      "implemented": true,
+      "acceptance": "passed",
+      "evidence": {"run_id": "20261220-65WR3W", "previous_run_id": "20261220-1XN5QH"},
+      "tests": ["libtorrent_fast_rejects_unavailable_piece"],
+      "required_evidence": "a separate controlled Fast peer observes the empty pinned oracle advertise Fast and HaveNone, then return the exact RejectRequest(0,0,16384) for an unavailable block",
+      "limitations": "does not mutate or inject frames into either transparent rqbit/libtorrent transfer; this probe demonstrates independent-oracle reject support, not an assertion that a normal completed transfer generated a rejection"
+    },
+    {
+      "id": "partial_seed_selected_files_upload_only",
+      "status": "demonstrated",
+      "implemented": true,
+      "acceptance": "passed",
+      "evidence": {"run_id": "20261220-65WR3W", "previous_run_id": "20261220-1XN5QH"},
+      "tests": ["legacy_partial_seed_uploads_selected_file_to_libtorrent", "fast_partial_seed_uploads_selected_file_to_libtorrent"],
+      "required_evidence": [
+        "piece-aligned multifile rqbit seed finishes only file0; unselected file_progress is zero and any storage placeholder is empty",
+        "oracle --only-files 0 sets initial priorities before adding the torrent and applies prioritize_files; completion requires selected-finished after an independent disk recheck",
+        "oracle reports finished=true, seeding=false and the exact selected wanted/done length",
+        "recorded rqbit handshake has Fast disabled or enabled as requested; pinned oracle advertises Fast in both cases",
+        "rqbit exposes only selected-piece Bitfield availability, not HaveAll, and an actual extended handshake contains upload_only=1",
+        "all selected upload Piece bytes match the fixture on the transparent wire and the final selected file passes Rust full byte/hash verification"
+      ],
+      "limitations": "rqbit partial seed to oracle selected-file download over TCP only; not a reverse partial-seed, tracker-paused, uTP or priority-change matrix"
+    },
+    {
+      "id": "superseeding_two_independent_leechers",
+      "status": "demonstrated",
+      "implemented": true,
+      "acceptance": "passed",
+      "evidence": {"run_id": "20261220-65WR3W"},
+      "tests": ["legacy_superseed_serves_two_redistributing_libtorrent_leechers", "fast_superseed_serves_two_redistributing_libtorrent_leechers"],
+      "required_evidence": [
+        "rqbit AddTorrentOptions.super_seeding=true with enable_fast=false and true in separate cases",
+        "two fresh pinned oracle processes and three transparent loopback TCP recorder links form a controlled seed/leecher/leecher graph using repeated --peer",
+        "seed links stay gated until both oracle leechers exchange initial HaveNone on their independent cross-link",
+        "rqbit initially hides full availability, sends unique disjoint Have grants, and uploads exactly the pieces granted to each leecher",
+        "at least one recorded rqbit extended handshake exists on each seed link, and every initial or periodic handshake has upload_only != 1",
+        "real verified Piece payloads move between the independent leechers in BOTH directions; seed plus cross-link recordings account for every downloaded byte at each leecher",
+        "both leechers finish before opt-in verification commands trigger rechecks, and both independently checked output files pass Rust full byte/hash verification"
+      ],
+      "upload_only_interplay": "ordinary partial seeds advertise BEP 21 upload_only=1, but superseeding suppresses it in initial and periodic handshakes while deliberately hiding piece availability. Pinned libtorrent v2.1.2 also suppresses upload_only in superseed mode to avoid immediate uninteresting-upload-peer disconnection before subsequent piece reveals",
+      "limitations": "TCP only, six-piece complete seed, two independent leechers; no independent disconnect/reassignment, rate-limit, uTP or optional multi-client matrix"
+    },
+    {
+      "id": "http_udp_scrape_comparison",
+      "status": "demonstrated",
+      "implemented": true,
+      "acceptance": "passed",
+      "evidence": {"run_id": "20261222-SAX7AA", "new_tests_passed": 2, "full_gate_passed": 25, "failed": 0, "ignored": 0},
+      "tests": ["http_scrape_matches_paused_libtorrent_without_swarm_announces", "udp_scrape_matches_paused_libtorrent_without_swarm_announces"],
+      "required_evidence": [
+        "rqbit Session::scrape_tracker requests two distinct exact info hashes from one independent Phase3 loopback fixture and matches every complete/downloaded/incomplete counter",
+        "two separate pinned libtorrent processes each load one of the same hashes with its sole tracker, paused and not auto-managed, then call handle.scrape_tracker(0)",
+        "a real scrape_reply_alert supplies complete/incomplete; handle.trackers endpoint info_hashes supplies scrape_downloaded and must agree with both alert fields",
+        "each oracle reports the exact tracker/hash and all three configured statistics while remaining paused with zero peers",
+        "the shared fixture observes one batched rqbit scrape and two corresponding single-hash oracle scrapes, numeric IPv4 loopback sources, no rejected requests and zero announces even after shutdown",
+        "all 23 previously demonstrated interoperability gates remain required alongside both new cases"
+      ],
+      "binding_provenance": {
+        "tag": "arvidn/libtorrent v2.1.2",
+        "scrape_method": "bindings/python/src/torrent_handle.cpp:627 scrape_tracker(int index)",
+        "reply_fields": "bindings/python/src/alert.cpp:719 scrape_reply_alert.complete/incomplete; tracker_alert.tracker_url()",
+        "downloaded_field": "bindings/python/src/torrent_handle.cpp:305 endpoint dictionaries, info_hashes list with scrape_complete/scrape_downloaded/scrape_incomplete",
+        "paused_support": "src/torrent.cpp:3624-3692 manual scrape has no paused-torrent exclusion and refreshes the tracker endpoint list"
+      },
+      "limitations": "IPv4 loopback, v1 hashes and successful explicit scrapes only. Libtorrent is queried once per torrent/hash; rqbit multi-hash results are compared against those independent single-hash results, not an independent multi-hash client request. No independent-client BEP31 retry/never policy, external-IP retention, DNS preference/cache policy or source-binding policy claim"
+    },
+    {
+      "id": "ipv4_dht_only_bidirectional",
+      "status": "demonstrated",
+      "implemented": true,
+      "acceptance": "passed",
+      "run_id": "20261222-YXA26F",
+      "evidence": "Full interoperability gate: exit 0, 33 passed, 0 failed, 0 ignored; all three DHT-only tests passed alongside the 30 unchanged prior tests. Tests finished in 3.44 seconds, total run including build 6.719 seconds",
+      "engine_compatibility_fix": {
+        "path": "crates/dht/src/bprotocol.rs",
+        "field": "AnnouncePeer.implied_port",
+        "root_cause": "Pinned libtorrent sends a valid announce_peer with explicit port, token and node ID while omitting the optional implied_port field. The typed rqbit decoder previously required that field and discarded the request before peer storage",
+        "fix": "Deserialize omitted implied_port with its default zero, retaining explicit-port semantics. The named wire regression also accepts the independent client's unknown seed=1 field",
+        "scope": "Engine optional-field compatibility fix, not an oracle force-announce, settings, token-correlation, storage-barrier or deadline workaround"
+      },
+      "tests": ["rqbit_dht_only_magnet_downloads_metadata_and_bytes_from_libtorrent", "libtorrent_dht_only_downloads_verified_bytes_from_rqbit", "oracle_dht_only_rejects_unsafe_bootstraps_and_mixed_discovery"],
+      "required_evidence": [
+        "standalone real rqbit DHT root bound to numeric IPv4 loopback with an explicit empty bootstrap list; no injected peer store, fake get_peers response or initial peer shortcut",
+        "both directions independently query that root over UDP get_peers and require its compact stored peer list to contain the real seed TCP endpoint before starting the downloader",
+        "rqbit sessions use SessionOptions.dht_nodes with one explicit loopback-bound source and the root as their sole numeric bootstrap, DHT persistence disabled, LSD and trackers disabled, no initial_peers or UPnP",
+        "the rqbit downloader begins with a trackerless/peerless magnet, acquires metadata through the independent seed and verifies every file byte and the exact infohash",
+        "the reverse oracle uses DHT alone, reports completed after its independent full disk hash recheck, and Rust verifies the full output file bytes",
+        "the oracle reports actual enabled and running DHT, its completed bootstrap and exact configured roots, while reporting no embedded nodes, explicit peers, trackers or LSD",
+        "unsafe DNS/public IPv4/IPv6/missing/zero/overflow/negative/userinfo/URL/whitespace bootstrap inputs fail before readiness; incompatible peer/tracker/uTP/selection modes fail without contacting UDP/TCP canaries",
+        "all 30 previous interoperability tests and default oracle discovery settings remain unchanged"
+      ],
+      "binding_provenance": {
+        "tag": "arvidn/libtorrent v2.1.2",
+        "settings": "include/libtorrent/settings_pack.hpp:384-392 dht_bootstrap_nodes, :882-884 enable_dht",
+        "running_query": "bindings/python/src/session.cpp:1244 is_dht_running",
+        "bootstrap_alert": "bindings/python/src/alert.cpp:1067 dht_bootstrap_alert; :333 dht_notification category",
+        "explicit_announce": "bindings/python/src/torrent_handle.cpp:625 force_dht_announce; src/torrent_handle.cpp:831-834 async torrent::dht_announce"
+      },
+      "limitations": "IPv4 loopback and v1 hashes, TCP payload transport, one standalone local DHT root per transfer. No independent IPv6/uTP/multi-root matrix, malicious DHT behavior, private-DHT suppression or global-network operation claim. Metadata acquisition is independently exercised only with rqbit as magnet downloader; oracle retains full .torrent metadata"
+    }
+  ],
+  "bep_support": {
+    "default_status": "unknown",
+    "demonstrated": [],
+    "policy": "Provisioning and control implementation are not protocol-support evidence. Planned cases remain planned until their acceptance passes; unknown BEPs do not imply unsupported behavior or justify skips."
+  },
+  "validation": {
+    "phase4_gate": {"status": "demonstrated", "acceptance": "passed", "run_id": "20261222-YXA26F", "exit_code": 0, "passed": 33, "failed": 0, "ignored": 0, "required_tests": 33, "previous_tests_preserved": 30, "new_dht_only_cases": 3, "duration_including_build_ms": 6719, "test_duration_seconds": 3.44},
+    "phase4_interoperability_acceptance": "passed: 20261222-YXA26F; all 33 tests passed after removing temporary DHT packet/log/prerequisite diagnostics. Public IPv4 DHT-only transfers passed in both directions, including rqbit magnet metadata acquisition and full payload verification; unsafe bootstrap and mixed-discovery rejection passed. No independent IPv6 or uTP DHT claim",
+    "phase4_targeted_dht_gate": {"run_id": "20261222-71SS0D", "exit_code": 0, "passed": 3, "failed": 0, "ignored": 0},
+    "phase4_run_command": "RQBIT_ORACLE_PYTHON=<pinned-oracle-derivation>/bin/python3 cargo test -p librqbit --test protocol_interop --no-default-features --features rust-tls,protocol-interop-tests -- --nocapture",
+    "build": "passed: 20261220-NAPFEH",
+    "control_acceptance": "passed: 20261220-BHHDHR",
+    "interoperability_acceptance": "passed: 20261220-BHHDHR; 16 tests, 0 failures",
+    "phase2_interoperability_acceptance": "passed: 20261220-65WR3W; exit 0, 23 tests passed, 0 failed, 0 ignored, 3.45 seconds; all 16 P0/P1 retained plus both Fast transfers, unavailable-piece reject probe, both partial-seed uploads and both two-leecher superseed transfers",
+    "phase2_gate": {"status": "demonstrated", "acceptance": "passed", "run_id": "20261220-65WR3W", "passed": 23, "failed": 0, "ignored": 0},
+    "phase2_previous_attempt": "20261220-1XN5QH: 21 passed, 2 superseeding cases failed before upload_only suppression and bounded post-completion teardown fixes",
+    "phase2_run_command": "RQBIT_ORACLE_PYTHON=<pinned-oracle-derivation>/bin/python3 cargo test -p librqbit --test protocol_interop --no-default-features --features rust-tls,protocol-interop-tests -- --nocapture",
+    "phase3_gate": {"status": "demonstrated", "acceptance": "passed", "run_id": "20261222-SAX7AA", "passed": 25, "failed": 0, "ignored": 0, "required_tests": 25, "previous_tests_preserved": 23, "new_scrape_comparisons": 2, "duration_including_build_ms": 12327, "test_duration_seconds": 3.47},
+    "phase3_interoperability_acceptance": "passed: 20261222-SAX7AA; exit 0, 25 tests passed, 0 failed, 0 ignored; both HTTP/UDP scrape comparisons and all previous 23 gates passed in this recorded run",
+    "phase3_superseed_repeats": {"run_id": "20261222-22YVPX", "exit_code": 0, "runs": 3, "tests_per_run": 2, "passed": 6, "failed": 0, "ignored": 0},
+    "phase3_stability_scope": "Evidence describes these successful recorded runs, not universal stability. Earlier 20261222-6884Q6 Fast-superseed timeout and 20261222-1Z6576 legacy-superseed duplicate-grant failures remain intermittent observations; no assertion weakening, choker adjustment, deadline increase or Phase2 production policy fix is claimed by this packet",
+    "superseed_oracle_workaround": {
+      "status": "demonstrated",
+      "acceptance": "passed",
+      "run_id": "20261222-XTE88T",
+      "full_interop_gate": {"passed": 30, "failed": 0, "ignored": 0, "previous_tests_preserved": 25, "new_regressions": 5},
+      "repeatability": {"runs": 20, "tests_per_run": 7, "passed": 140, "failed": 0, "ignored": 0},
+      "scripted_superseed_gate": {"passed": 17, "failed": 0, "ignored": 0},
+      "check_and_clippy": {"run_id": "20261222-SGAM4Q", "exit_code": 0, "warnings": "existing engine and DHT warnings only"},
+      "scope": "Explicit opt-in pinned-oracle redundant-peer cleanup workaround; not a production superseed-policy fix",
+      "regression_tests": ["legacy_superseed_completes_with_a_late_initial_bitfield", "fast_superseed_completes_with_a_late_initial_bitfield", "legacy_superseed_oracle_requests_its_last_announced_piece", "fast_superseed_oracle_requests_its_last_announced_piece", "oracle_superseed_leecher_rejects_incompatible_modes"],
+      "historical_failures_preserved": ["20261222-6884Q6", "20261222-1Z6576", "20261222-800H72", "20261222-J751SF", "20261222-9CCVQV"],
+      "independent_root_cause_probe": "20261222-B5P510",
+      "remaining_scope": "Does not repair upstream libtorrent or prove rqbit liveness under arbitrary real-peer disconnects before redistribution proof"
+    },
+    "phase3_run_command": "RQBIT_ORACLE_PYTHON=<pinned-oracle-derivation>/bin/python3 cargo test -p librqbit --test protocol_interop --no-default-features --features rust-tls,protocol-interop-tests -- --nocapture",
+    "execution": "loglense MCP",
+    "date": "2026-12-20"
+  }
+}

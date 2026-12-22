@@ -1,22 +1,28 @@
+#![allow(clippy::needless_return)]
+
 use std::{
-    collections::HashMap,
+    future::{Future, poll_fn},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    str::{FromStr, from_utf8},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Duration, SystemTime},
+    pin::Pin,
+    sync::Arc,
+    task::{Context as TaskContext, Poll},
+    time::Instant,
 };
 
 use anyhow::Context;
 use futures::Stream;
 use librqbit_core::{Id20, spawn_utils::spawn_with_cancel};
 use librqbit_dualstack_sockets::{BindDevice, MulticastUdpSocket};
-use parking_lot::RwLock;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use parking_lot::Mutex;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, debug_span, trace};
+use tracing::{debug_span, trace};
+
+mod protocol;
+mod scheduler;
+
+use protocol::{MAX_PACKET_BYTES, encode_announce, parse_announce};
+use scheduler::{Generation, Scheduler};
 
 const LSD_PORT: u16 = 6771;
 const LSD_IPV4: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 192, 152, 143), LSD_PORT);
@@ -27,46 +33,17 @@ const LSD_IPV6: SocketAddrV6 = SocketAddrV6::new(
     0,
 );
 
-const RATE_LIMIT_PERIOD: Duration = Duration::from_secs(1);
-
-#[derive(Default)]
-struct RateLimiter {
-    last_reply: AtomicU64,
-}
-
-impl RateLimiter {
-    fn check(&self) -> Option<()> {
-        // If we can't get system time for some reason, just disable rate limit
-        let now = match SystemTime::UNIX_EPOCH.elapsed() {
-            Ok(t) => t.as_secs(),
-            _ => return Some(()),
-        };
-
-        let last = self.last_reply.load(Ordering::Relaxed);
-        if now.saturating_sub(last) >= RATE_LIMIT_PERIOD.as_secs()
-            && self
-                .last_reply
-                .compare_exchange_weak(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            return Some(());
-        }
-        None
-    }
-}
-
-struct Announce {
-    tx: UnboundedSender<SocketAddr>,
-    port: Option<u16>,
-    last_reply_ipv4: RateLimiter,
-    last_reply_ipv6: RateLimiter,
-}
-
 struct LocalServiceDiscoveryInner {
-    socket: MulticastUdpSocket,
-    cookie: u32,
+    scheduler: Arc<Mutex<Scheduler>>,
+    wake: Arc<Notify>,
     cancel_token: CancellationToken,
-    receivers: RwLock<HashMap<Id20, Announce>>,
+}
+
+impl Drop for LocalServiceDiscoveryInner {
+    fn drop(&mut self) {
+        self.cancel_token.cancel();
+        self.scheduler.lock().clear();
+    }
 }
 
 #[derive(Clone)]
@@ -81,6 +58,47 @@ pub struct LocalServiceDiscoveryOptions<'a> {
     pub bind_device: Option<&'a BindDevice>,
 }
 
+struct WorkerGuard {
+    scheduler: Arc<Mutex<Scheduler>>,
+    cancel_token: CancellationToken,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.cancel_token.cancel();
+        self.scheduler.lock().clear();
+    }
+}
+
+struct AddrStream {
+    info_hash: Id20,
+    generation: Generation,
+    rx: mpsc::Receiver<SocketAddr>,
+    lsd: LocalServiceDiscovery,
+}
+
+impl Stream for AddrStream {
+    type Item = SocketAddr;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        return self.rx.poll_recv(context);
+    }
+}
+
+impl Drop for AddrStream {
+    fn drop(&mut self) {
+        self.lsd
+            .inner
+            .scheduler
+            .lock()
+            .unregister(self.info_hash, &self.generation);
+        self.lsd.inner.wake.notify_one();
+    }
+}
+
 impl LocalServiceDiscovery {
     pub async fn new(opts: LocalServiceDiscoveryOptions<'_>) -> anyhow::Result<Self> {
         let socket = MulticastUdpSocket::new(
@@ -92,141 +110,34 @@ impl LocalServiceDiscovery {
         )
         .await
         .context("error binding LSD socket")?;
-        let cookie = opts.cookie.unwrap_or_else(rand::random);
-        let lsd = Self {
-            inner: Arc::new(LocalServiceDiscoveryInner {
-                socket,
-                cookie,
-                cancel_token: opts.cancel_token.clone(),
-                receivers: Default::default(),
-            }),
+        let cookie = opts.cookie.unwrap_or_else(rand::random).to_string();
+        let cancel_token = opts.cancel_token.child_token();
+        let scheduler = Arc::new(Mutex::new(Scheduler::default()));
+        let wake = Arc::new(Notify::new());
+        let worker_guard = WorkerGuard {
+            scheduler: scheduler.clone(),
+            cancel_token: cancel_token.clone(),
         };
+        let worker_scheduler = scheduler.clone();
+        let worker_wake = wake.clone();
 
         spawn_with_cancel(
             debug_span!("lsd"),
             "lsd",
-            opts.cancel_token,
-            lsd.clone().task_monitor_recv(),
+            cancel_token.clone(),
+            async move {
+                let _worker_guard = worker_guard;
+                return run_worker(socket, worker_scheduler, worker_wake, cookie).await;
+            },
         );
 
-        Ok(lsd)
-    }
-
-    fn gen_announce_msg(&self, info_hash: Id20, port: u16, is_v6: bool) -> String {
-        let host: SocketAddr = if is_v6 {
-            LSD_IPV6.into()
-        } else {
-            LSD_IPV4.into()
-        };
-        let cookie = self.inner.cookie;
-        let info_hash = info_hash.as_string();
-        format!(
-            "BT-SEARCH * HTTP/1.1\r
-Host: {host}\r
-Port: {port}\r
-Infohash: {info_hash}\r
-cookie: {cookie}\r
-\r
-\r
-"
-        )
-    }
-
-    async fn recv_and_process_one(&self, buf: &mut [u8]) -> anyhow::Result<()> {
-        macro_rules! return_if_none {
-            ($e:expr) => {
-                return_if_none!($e, ())
-            };
-            ($e:expr, $if_err:expr) => {
-                match $e {
-                    Some(e) => e,
-                    None => {
-                        $if_err;
-                        return Ok(());
-                    }
-                }
-            };
-        }
-
-        let mut headers = [httparse::EMPTY_HEADER; 16];
-
-        let (sz, addr) = self.inner.socket.recv_from(buf).await?;
-        let buf = bstr::BStr::new(&buf[..sz]);
-
-        let bts = return_if_none!(
-            try_parse_bt_search(buf, &mut headers)
-                .inspect_err(|e| trace!(?buf, ?addr, "error parsing message: {e:#}"))
-                .ok()
-        );
-
-        trace!(?addr, ?bts, "received");
-
-        if bts.our_cookie == Some(self.inner.cookie) {
-            trace!(?bts, "ignoring our own message");
-            return Ok(());
-        }
-
-        let announce_port = {
-            let g = self.inner.receivers.read();
-            let announce = return_if_none!(g.get(&bts.hash));
-            let mut addr = addr;
-            addr.set_port(bts.port);
-
-            return_if_none!(announce.tx.send(addr).ok());
-
-            let announce_port = return_if_none!(announce.port);
-
-            let rl = if addr.is_ipv4() {
-                &announce.last_reply_ipv4
-            } else {
-                &announce.last_reply_ipv6
-            };
-
-            return_if_none!(rl.check(), trace!(?addr, ?bts, "replying rate-limited"));
-
-            announce_port
-        };
-
-        let mopts = return_if_none!(
-            self.inner.socket.find_mcast_opts_for_replying_to(&addr),
-            debug!(?addr, "couldn't find where to reply")
-        );
-
-        let reply = self.gen_announce_msg(bts.hash, announce_port, addr.is_ipv6());
-
-        if let Err(e) = self
-            .inner
-            .socket
-            .send_multicast_msg(reply.as_bytes(), &mopts)
-            .await
-        {
-            trace!(?addr, ?reply, ?mopts, "error sending reply: {e:#}");
-        } else {
-            trace!(?addr, ?reply, ?mopts, "sent reply");
-        }
-        Ok(())
-    }
-
-    async fn task_monitor_recv(self) -> anyhow::Result<()> {
-        let mut buf = [0u8; 4096];
-
-        loop {
-            self.recv_and_process_one(&mut buf).await?;
-        }
-    }
-
-    async fn task_announce_periodically(self, info_hash: Id20, port: u16) -> anyhow::Result<()> {
-        let mut interval = tokio::time::interval(Duration::from_secs(60 * 5));
-        loop {
-            interval.tick().await;
-
-            self.inner
-                .socket
-                .try_send_mcast_everywhere(&|mopts| {
-                    Some(self.gen_announce_msg(info_hash, port, mopts.mcast_addr().is_ipv6()))
-                })
-                .await;
-        }
+        return Ok(Self {
+            inner: Arc::new(LocalServiceDiscoveryInner {
+                scheduler,
+                wake,
+                cancel_token,
+            }),
+        });
     }
 
     pub fn announce(
@@ -234,116 +145,161 @@ cookie: {cookie}\r
         info_hash: Id20,
         announce_port: Option<u16>,
     ) -> impl Stream<Item = SocketAddr> + Send + Sync + 'static {
-        // 1. Periodically announce the torrent.
-        // 2. Stream back the results from received messages.
-
-        let (tx, rx) = unbounded_channel::<SocketAddr>();
-
-        struct AddrStream {
-            info_hash: Id20,
-            rx: UnboundedReceiver<SocketAddr>,
-            lsd: LocalServiceDiscovery,
-        }
-
-        impl Stream for AddrStream {
-            type Item = SocketAddr;
-
-            fn poll_next(
-                mut self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Option<Self::Item>> {
-                self.rx.poll_recv(cx)
-            }
-        }
-
-        impl Drop for AddrStream {
-            fn drop(&mut self) {
-                let _ = self.lsd.inner.receivers.write().remove(&self.info_hash);
-            }
-        }
-
-        self.inner.receivers.write().insert(
-            info_hash,
-            Announce {
-                tx,
-                port: announce_port,
-                last_reply_ipv4: Default::default(),
-                last_reply_ipv6: Default::default(),
-            },
-        );
-
-        if let Some(announce_port) = announce_port {
-            let cancel_token = self.inner.cancel_token.child_token();
-            spawn_with_cancel(
-                debug_span!(parent: None, "lsd-announce", ?info_hash, port=announce_port),
-                "lsd-announce",
-                cancel_token,
-                self.clone()
-                    .task_announce_periodically(info_hash, announce_port),
+        let (generation, rx) = {
+            let mut scheduler = self.inner.scheduler.lock();
+            let registration = scheduler.register(
+                info_hash,
+                announce_port.filter(|port| *port != 0),
+                Instant::now(),
             );
-        }
-
-        AddrStream {
+            if self.inner.cancel_token.is_cancelled() {
+                scheduler.unregister(info_hash, &registration.0);
+            }
+            registration
+        };
+        self.inner.wake.notify_one();
+        return AddrStream {
             info_hash,
+            generation,
             rx,
             lsd: self.clone(),
+        };
+    }
+}
+
+async fn run_worker(
+    socket: MulticastUdpSocket,
+    scheduler: Arc<Mutex<Scheduler>>,
+    wake: Arc<Notify>,
+    cookie: String,
+) -> anyhow::Result<()> {
+    let mut buffer = [0u8; MAX_PACKET_BYTES + 1];
+    loop {
+        let planned = scheduler.lock().plan(Instant::now(), &cookie);
+        if let Some(batch) = planned {
+            let hashes = batch.hashes();
+            let make_payload = |options: &librqbit_dualstack_sockets::MulticastOpts| {
+                return Some(encode_announce(
+                    &hashes,
+                    batch.port,
+                    options.mcast_addr().is_ipv6(),
+                    &cookie,
+                ));
+            };
+            let send = socket.try_send_mcast_everywhere(&make_payload);
+            tokio::pin!(send);
+            let guarded_send = poll_fn(|context| {
+                let _guard = scheduler.lock();
+                if !batch.is_current() {
+                    return Poll::Ready(());
+                }
+                return send.as_mut().poll(context);
+            });
+            tokio::pin!(guarded_send);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut guarded_send => break,
+                    _ = wake.notified() => {
+                        if !batch.is_current() {
+                            break;
+                        }
+                    },
+                }
+            }
+            scheduler.lock().finish_batch(Instant::now());
+            continue;
+        }
+
+        let deadline = scheduler.lock().next_deadline();
+        let wait = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = wake.notified() => {},
+            _ = wait => {},
+            received = socket.recv_from(&mut buffer) => {
+                let (size, source) = received.context("error receiving LSD announce")?;
+                match parse_announce(&buffer[..size]) {
+                    Ok(message) => {
+                        scheduler.lock().observe(&message, source, cookie.as_bytes(), Instant::now());
+                    }
+                    Err(error) => trace!(?source, "invalid LSD announce: {error:#}"),
+                }
+            },
         }
     }
 }
 
-#[derive(Debug)]
-struct BtSearchAnnounceMessage {
-    hash: Id20,
-    our_cookie: Option<u32>,
-    #[allow(unused)]
-    host: SocketAddr,
-    port: u16,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn try_parse_bt_search<'a: 'h, 'h>(
-    buf: &'a [u8],
-    headers: &'a mut [httparse::Header<'h>],
-) -> anyhow::Result<BtSearchAnnounceMessage> {
-    let mut req = httparse::Request::new(headers);
-    req.parse(buf).context("error parsing request")?;
+    #[test]
+    fn dropped_stream_deregisters_but_dropped_replacement_does_not_remove_current() {
+        let lsd = LocalServiceDiscovery {
+            inner: Arc::new(LocalServiceDiscoveryInner {
+                scheduler: Default::default(),
+                wake: Arc::new(Notify::new()),
+                cancel_token: CancellationToken::new(),
+            }),
+        };
+        let hash = Id20::new([1; 20]);
+        let first = lsd.announce(hash, Some(9000));
+        let second = lsd.announce(hash, Some(9001));
+        drop(first);
+        let planned = lsd
+            .inner
+            .scheduler
+            .lock()
+            .plan(Instant::now(), "cookie")
+            .unwrap();
+        assert_eq!(planned.port, 9001);
+        assert!(planned.is_current());
+        drop(second);
+        assert!(!planned.is_current());
+        assert!(lsd.inner.scheduler.lock().next_deadline().is_none());
+    }
 
-    match req.method {
-        Some("BT-SEARCH") => {
-            let mut host = None;
-            let mut port = None;
-            let mut infohash = None;
-            let mut our_cookie = None;
+    #[test]
+    fn zero_and_absent_ports_only_listen() {
+        let lsd = LocalServiceDiscovery {
+            inner: Arc::new(LocalServiceDiscoveryInner {
+                scheduler: Default::default(),
+                wake: Arc::new(Notify::new()),
+                cancel_token: CancellationToken::new(),
+            }),
+        };
+        let _zero = lsd.announce(Id20::new([1; 20]), Some(0));
+        let _absent = lsd.announce(Id20::new([2; 20]), None);
+        assert!(
+            lsd.inner
+                .scheduler
+                .lock()
+                .plan(Instant::now(), "cookie")
+                .is_none()
+        );
+        assert!(lsd.inner.scheduler.lock().next_deadline().is_none());
+    }
 
-            for header in req.headers.iter() {
-                if header.name.eq_ignore_ascii_case("host") {
-                    host = Some(
-                        from_utf8(header.value)
-                            .context("invalid utf-8 in host header")?
-                            .parse()
-                            .context("invalid IP in host header")?,
-                    );
-                } else if header.name.eq_ignore_ascii_case("port") {
-                    port = Some(atoi::atoi::<u16>(header.value).context("port is not a number")?)
-                } else if header.name.eq_ignore_ascii_case("infohash") {
-                    infohash = Some(
-                        Id20::from_str(from_utf8(header.value).context("infohash isn't utf-8")?)
-                            .context("invalid infohash header")?,
-                    );
-                } else if header.name.eq_ignore_ascii_case("cookie") {
-                    our_cookie = atoi::atoi::<u32>(header.value);
-                }
-            }
-
-            match (host, port, infohash) {
-                (Some(host), Some(port), Some(hash)) => Ok(BtSearchAnnounceMessage {
-                    hash,
-                    our_cookie,
-                    host,
-                    port,
-                }),
-                _ => anyhow::bail!("not all of host, man and st are set"),
-            }
-        }
-        _ => anyhow::bail!("expecting BT-SEARCH"),
+    #[test]
+    fn registration_after_cancellation_closes_immediately() {
+        let cancel_token = CancellationToken::new();
+        cancel_token.cancel();
+        let lsd = LocalServiceDiscovery {
+            inner: Arc::new(LocalServiceDiscoveryInner {
+                scheduler: Default::default(),
+                wake: Arc::new(Notify::new()),
+                cancel_token,
+            }),
+        };
+        let mut stream = Box::pin(lsd.announce(Id20::new([1; 20]), Some(1234)));
+        let waker = futures::task::noop_waker();
+        let mut context = TaskContext::from_waker(&waker);
+        assert_eq!(stream.as_mut().poll_next(&mut context), Poll::Ready(None));
+        assert!(lsd.inner.scheduler.lock().next_deadline().is_none());
     }
 }

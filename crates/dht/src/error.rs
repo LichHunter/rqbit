@@ -12,6 +12,14 @@ pub struct LookupError {
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
+    #[error("invalid DHT node identity for the configured address")]
+    InvalidNodeId,
+
+    #[error("DHT packet exceeds the protocol size limit")]
+    PacketTooLarge,
+
+    #[error("DHT destination does not match the bound source family")]
+    AddressFamily,
     #[error("error binding UDP socket: {0:#}")]
     Bind(#[source] Box<librqbit_dualstack_sockets::Error>),
 

@@ -252,6 +252,7 @@ impl<'a> FileOps<'a> {
         }
     }
 
+    #[allow(clippy::needless_return)]
     pub fn read_chunk(
         &self,
         who_sent: PeerHandle,
@@ -262,11 +263,11 @@ impl<'a> FileOps<'a> {
             anyhow::bail!("read_chunk(): not enough capacity in the provided buffer")
         }
         let mut absolute_offset = self.torrent.lengths().chunk_absolute_offset(chunk_info);
-        let mut buf = result_buf;
+        let mut buf = &mut result_buf[..chunk_info.size as usize];
 
         for (file_idx, file_info) in self.file_infos.iter().enumerate() {
             let file_len = file_info.len;
-            if absolute_offset > file_len {
+            if absolute_offset >= file_len {
                 absolute_offset -= file_len;
                 continue;
             }
@@ -283,7 +284,7 @@ impl<'a> FileOps<'a> {
                 self.files
                     .pread_exact(file_idx, absolute_offset, &mut buf[..to_read_in_file])
                     .with_context(|| {
-                        format!("error reading {file_idx} bytes, file_id: {to_read_in_file}")
+                        format!("error reading {to_read_in_file} bytes, file_id: {file_idx}")
                     })?;
             }
 
@@ -296,7 +297,8 @@ impl<'a> FileOps<'a> {
             absolute_offset = 0;
         }
 
-        Ok(())
+        anyhow::ensure!(buf.is_empty(), "chunk extends beyond torrent file layout");
+        return Ok(());
     }
 
     pub fn write_chunk(

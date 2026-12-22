@@ -109,6 +109,8 @@ pub(crate) struct ManagedTorrentLocked {
 
 #[derive(Default)]
 pub(crate) struct ManagedTorrentOptions {
+    pub enable_fast: bool,
+    pub super_seeding: bool,
     pub force_tracker_interval: Option<Duration>,
     pub peer_connect_timeout: Option<Duration>,
     pub peer_read_write_timeout: Option<Duration>,
@@ -398,7 +400,15 @@ impl ManagedTorrent {
                     }
                     let paused = g.state.take().assert_paused();
                     let (tx, rx) = tokio::sync::oneshot::channel();
-                    let live = TorrentStateLive::new(paused, tx, token.clone())?;
+                    let live = match TorrentStateLive::new(paused, tx, token.clone()) {
+                        Ok(live) => live,
+                        Err(error) => {
+                            let result = anyhow::anyhow!("{error:#}");
+                            g.state = ManagedTorrentState::Error(error);
+                            t.state_change_notify.notify_waiters();
+                            return Err(result);
+                        }
+                    };
                     g.state = ManagedTorrentState::Live(live.clone());
                     t.state_change_notify.notify_waiters();
 
@@ -616,7 +626,9 @@ impl ManagedTorrent {
             }
         };
 
-        g.only_files = Some(only_files.iter().copied().collect());
+        let mut selected: Vec<_> = only_files.iter().copied().collect();
+        selected.sort_unstable();
+        g.only_files = Some(selected);
         Ok(())
     }
 }

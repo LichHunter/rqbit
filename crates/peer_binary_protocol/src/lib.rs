@@ -1,9 +1,13 @@
+#![allow(clippy::needless_return)]
+
 // BitTorrent peer protocol implementation: parsing, serialization etc.
 //
 // Can be used outside of librqbit.
 
 mod double_buf;
 pub mod extended;
+#[cfg(any(feature = "sha1-crypto-hash", feature = "sha1-ring"))]
+mod fast;
 
 use std::hint::unreachable_unchecked;
 
@@ -16,6 +20,8 @@ use librqbit_core::{constants::CHUNK_SIZE, hash_id::Id20, lengths::ChunkInfo};
 use serde_derive::{Deserialize, Serialize};
 
 pub use crate::double_buf::DoubleBufHelper;
+#[cfg(any(feature = "sha1-crypto-hash", feature = "sha1-ring"))]
+pub use crate::fast::allowed_fast_set;
 
 use self::extended::ExtendedMessage;
 
@@ -46,6 +52,12 @@ const MSGID_BITFIELD: MsgId = 5;
 const MSGID_REQUEST: MsgId = 6;
 const MSGID_PIECE: MsgId = 7;
 const MSGID_CANCEL: MsgId = 8;
+const MSGID_PORT: MsgId = 9;
+const MSGID_SUGGEST_PIECE: MsgId = 13;
+const MSGID_HAVE_ALL: MsgId = 14;
+const MSGID_HAVE_NONE: MsgId = 15;
+const MSGID_REJECT_REQUEST: MsgId = 16;
+const MSGID_ALLOWED_FAST: MsgId = 17;
 const MSGID_EXTENDED: MsgId = 20;
 
 pub const EXTENDED_UT_METADATA_KEY: &[u8] = b"ut_metadata";
@@ -68,6 +80,12 @@ impl MsgIdDebug {
             MSGID_REQUEST => "request",
             MSGID_PIECE => "piece",
             MSGID_CANCEL => "cancel",
+            MSGID_PORT => "port",
+            MSGID_SUGGEST_PIECE => "suggest_piece",
+            MSGID_HAVE_ALL => "have_all",
+            MSGID_HAVE_NONE => "have_none",
+            MSGID_REJECT_REQUEST => "reject_request",
+            MSGID_ALLOWED_FAST => "allowed_fast",
             MSGID_EXTENDED => "extended",
             _ => return None,
         };
@@ -223,12 +241,18 @@ pub enum Message<'a> {
     Bitfield(ByteBuf<'a>),
     KeepAlive,
     Have(u32),
+    Port(u16),
     Choke,
     Unchoke,
     Interested,
     NotInterested,
     Piece(Piece<ByteBuf<'a>>),
     Extended(ExtendedMessage<ByteBuf<'a>>),
+    SuggestPiece(u32),
+    HaveAll,
+    HaveNone,
+    RejectRequest(Request),
+    AllowedFast(u32),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -241,6 +265,8 @@ pub enum SerializeError {
     NeedUtMetadata,
     #[error("need peer's handshake to serialize ut_pex, or peer does't support ut_pex")]
     NeedPex,
+    #[error("need peer's handshake to serialize lt_donthave, or peer doesn't support lt_donthave")]
+    NeedLtDontHave,
 }
 
 impl From<std::io::Error> for SerializeError {
@@ -271,17 +297,20 @@ impl Message<'_> {
         }
 
         match self {
-            Message::Request(request) | Message::Cancel(request) => {
+            Message::Request(request)
+            | Message::Cancel(request)
+            | Message::RejectRequest(request) => {
                 const TOTAL_LEN: usize = PREAMBLE_LEN + INTEGER_LEN * 3;
                 check_len!(TOTAL_LEN);
                 let msg_id = match self {
                     Message::Request(..) => MSGID_REQUEST,
                     Message::Cancel(..) => MSGID_CANCEL,
+                    Message::RejectRequest(..) => MSGID_REJECT_REQUEST,
                     _ => unsafe { unreachable_unchecked() },
                 };
                 write_preamble!((INTEGER_LEN * 3) as u32, msg_id);
                 request.serialize_unchecked_len(&mut out[PREAMBLE_LEN..]);
-                Ok(TOTAL_LEN)
+                return Ok(TOTAL_LEN);
             }
             Message::Bitfield(b) => {
                 let block_len = b.as_ref().len();
@@ -291,17 +320,24 @@ impl Message<'_> {
                 out[PREAMBLE_LEN..PREAMBLE_LEN + block_len].copy_from_slice(b.as_ref());
                 Ok(total_len)
             }
-            Message::Choke | Message::Unchoke | Message::Interested | Message::NotInterested => {
+            Message::Choke
+            | Message::Unchoke
+            | Message::Interested
+            | Message::NotInterested
+            | Message::HaveAll
+            | Message::HaveNone => {
                 check_len!(PREAMBLE_LEN);
                 let msg_id = match self {
                     Message::Choke => MSGID_CHOKE,
                     Message::Unchoke => MSGID_UNCHOKE,
                     Message::Interested => MSGID_INTERESTED,
                     Message::NotInterested => MSGID_NOT_INTERESTED,
+                    Message::HaveAll => MSGID_HAVE_ALL,
+                    Message::HaveNone => MSGID_HAVE_NONE,
                     _ => unsafe { unreachable_unchecked() },
                 };
                 write_preamble!(0, msg_id);
-                Ok(PREAMBLE_LEN)
+                return Ok(PREAMBLE_LEN);
             }
             Message::Piece(p) => {
                 let block_len = p.len();
@@ -322,6 +358,23 @@ impl Message<'_> {
                 write_preamble!(INTEGER_LEN as u32, MSGID_HAVE);
                 out[5..9].copy_from_slice(&v.to_be_bytes());
                 Ok(9)
+            }
+            Message::Port(port) => {
+                check_len!(PREAMBLE_LEN + 2);
+                write_preamble!(2, MSGID_PORT);
+                out[PREAMBLE_LEN..PREAMBLE_LEN + 2].copy_from_slice(&port.to_be_bytes());
+                return Ok(PREAMBLE_LEN + 2);
+            }
+            Message::SuggestPiece(index) | Message::AllowedFast(index) => {
+                check_len!(PREAMBLE_LEN + INTEGER_LEN);
+                let msg_id = if matches!(self, Message::SuggestPiece(..)) {
+                    MSGID_SUGGEST_PIECE
+                } else {
+                    MSGID_ALLOWED_FAST
+                };
+                write_preamble!(INTEGER_LEN as u32, msg_id);
+                out[PREAMBLE_LEN..PREAMBLE_LEN + INTEGER_LEN].copy_from_slice(&index.to_be_bytes());
+                return Ok(PREAMBLE_LEN + INTEGER_LEN);
             }
             Message::Extended(e) => {
                 check_len!(PREAMBLE_LEN + 2);
@@ -403,6 +456,29 @@ impl Message<'_> {
                 let have = buf.read_u32_be().unwrap();
                 Ok((Message::Have(have), total_len))
             }
+            MSGID_PORT => {
+                check_msg_len!(2);
+                let port = u16::from_be_bytes(buf.consume::<2>().unwrap());
+                return Ok((Message::Port(port), total_len));
+            }
+            MSGID_SUGGEST_PIECE | MSGID_ALLOWED_FAST => {
+                check_msg_len!(4);
+                let index = buf.read_u32_be().unwrap();
+                let message = if msg_id == MSGID_SUGGEST_PIECE {
+                    Message::SuggestPiece(index)
+                } else {
+                    Message::AllowedFast(index)
+                };
+                return Ok((message, total_len));
+            }
+            MSGID_HAVE_ALL => {
+                check_msg_len!(0);
+                return Ok((Message::HaveAll, total_len));
+            }
+            MSGID_HAVE_NONE => {
+                check_msg_len!(0);
+                return Ok((Message::HaveNone, total_len));
+            }
             MSGID_BITFIELD => {
                 check_msg_len!(min 1);
                 // In practice, as bitfield is always (almost) the first message, it should be contiguous.
@@ -411,7 +487,7 @@ impl Message<'_> {
                     .ok_or(MessageDeserializeError::NeedContiguous)?;
                 Ok((Message::Bitfield(ByteBuf::from(data)), total_len))
             }
-            MSGID_REQUEST | MSGID_CANCEL => {
+            MSGID_REQUEST | MSGID_CANCEL | MSGID_REJECT_REQUEST => {
                 check_msg_len!(12);
                 const I32: usize = 4;
                 const I32_3: usize = I32 * 3;
@@ -421,12 +497,12 @@ impl Message<'_> {
                     begin: BE::read_u32(&req[I32..I32 * 2]),
                     length: BE::read_u32(&req[I32 * 2..I32 * 3]),
                 };
-                let req = if msg_id == MSGID_REQUEST {
-                    Message::Request(request)
-                } else {
-                    Message::Cancel(request)
+                let req = match msg_id {
+                    MSGID_REQUEST => Message::Request(request),
+                    MSGID_REJECT_REQUEST => Message::RejectRequest(request),
+                    _ => Message::Cancel(request),
                 };
-                Ok((req, total_len))
+                return Ok((req, total_len));
             }
             MSGID_PIECE => {
                 const MIN_PAYLOAD: usize = 1;
@@ -510,6 +586,34 @@ impl Handshake {
         self.reserved.to_be_bytes()[5] & 0x10 > 0
     }
 
+    pub fn supports_fast(&self) -> bool {
+        return self.reserved & 0x04 != 0;
+    }
+
+    pub fn supports_dht(&self) -> bool {
+        return self.reserved & 0x01 != 0;
+    }
+
+    #[must_use]
+    pub fn with_dht(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.reserved |= 0x01;
+        } else {
+            self.reserved &= !0x01;
+        }
+        return self;
+    }
+
+    #[must_use]
+    pub fn with_fast(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.reserved |= 0x04;
+        } else {
+            self.reserved &= !0x04;
+        }
+        return self;
+    }
+
     #[must_use]
     pub fn serialize_unchecked_len(&self, buf: &mut [u8]) -> usize {
         debug_assert_eq!(PSTR_BT1.len(), 19);
@@ -519,6 +623,143 @@ impl Handshake {
         buf[28..48].copy_from_slice(&self.info_hash.0);
         buf[48..68].copy_from_slice(&self.peer_id.0);
         68
+    }
+}
+
+#[cfg(test)]
+mod dht_wire_tests {
+    use super::*;
+
+    const PORT_6881_FRAME: &[u8; 7] = &[0, 0, 0, 3, 9, 0x1a, 0xe1];
+
+    #[test]
+    fn dht_handshake_is_opt_in_and_uses_reserved_byte_seven_bit_zero() {
+        let legacy_handshake = || Handshake::new(Id20::new([0x11; 20]), Id20::new([0x22; 20]));
+        let legacy = legacy_handshake();
+        assert!(!legacy.supports_dht());
+        assert!(legacy.supports_extended());
+        assert!(!legacy.supports_fast());
+        assert_eq!(legacy_handshake().with_dht(false), legacy);
+        let mut legacy_bytes = [0; 68];
+        assert_eq!(legacy.serialize_unchecked_len(&mut legacy_bytes), 68);
+        assert_eq!(&legacy_bytes[20..28], &[0, 0, 0, 0, 0, 0x10, 0, 0]);
+        let enabled = legacy_handshake().with_dht(true);
+        assert!(enabled.supports_dht());
+        assert!(enabled.supports_extended());
+        assert!(!enabled.supports_fast());
+        let mut enabled_bytes = [0; 68];
+        assert_eq!(enabled.serialize_unchecked_len(&mut enabled_bytes), 68);
+        let mut expected = legacy_bytes;
+        expected[27] |= 1;
+        assert_eq!(enabled_bytes, expected);
+        let (decoded, consumed) = Handshake::deserialize(&enabled_bytes).unwrap();
+        assert_eq!(consumed, 68);
+        assert_eq!(decoded, enabled);
+        assert_eq!(decoded.with_dht(false), legacy);
+    }
+
+    #[test]
+    fn dht_handshake_preserves_fast_and_all_unrelated_reserved_bits() {
+        for reserved in [0, 1 << 20, 0x04, u64::MAX, 0x0123456789abcdef] {
+            let handshake = || Handshake {
+                reserved,
+                info_hash: Id20::new([0; 20]),
+                peer_id: Id20::new([1; 20]),
+            };
+            assert_eq!(handshake().with_dht(true).reserved, reserved | 1);
+            assert_eq!(handshake().with_dht(false).reserved, reserved & !1);
+            assert_eq!(
+                handshake().with_dht(true).supports_fast(),
+                handshake().supports_fast()
+            );
+            assert_eq!(
+                handshake().with_dht(false).supports_extended(),
+                handshake().supports_extended()
+            );
+            assert_eq!(
+                handshake().with_dht(true).with_fast(true),
+                handshake().with_fast(true).with_dht(true)
+            );
+        }
+    }
+
+    #[test]
+    fn port_codec_exact_bytes_and_every_two_buffer_split() {
+        for port in [0, 1, 6881, u16::MAX] {
+            let mut frame = [0xa5; 9];
+            let length = Message::Port(port)
+                .serialize(&mut frame, &Default::default)
+                .unwrap();
+            assert_eq!(length, 7);
+            let [high, low] = port.to_be_bytes();
+            assert_eq!(&frame[..length], &[0, 0, 0, 3, 9, high, low]);
+            assert_eq!(&frame[length..], &[0xa5; 2]);
+            for split in 0..=length {
+                let (decoded, consumed) =
+                    Message::deserialize(&frame[..split], &frame[split..length]).unwrap();
+                assert!(matches!(decoded, Message::Port(actual) if actual == port));
+                assert_eq!(consumed, length);
+            }
+        }
+        assert_eq!(format!("{:?}", MsgIdDebug(MSGID_PORT)), "port");
+    }
+
+    #[test]
+    fn port_codec_rejects_every_wrong_payload_length() {
+        for payload_length in 0..=8 {
+            if payload_length == 2 {
+                continue;
+            }
+            let mut frame = ((payload_length + 1) as u32).to_be_bytes().to_vec();
+            frame.push(MSGID_PORT);
+            frame.resize(5 + payload_length, 0);
+            for split in 0..=frame.len() {
+                assert!(matches!(
+                    Message::deserialize(&frame[..split], &frame[split..]),
+                    Err(MessageDeserializeError::IncorrectMsgLen {
+                        received,
+                        expected: 2,
+                        msg_id: MsgIdDebug(MSGID_PORT),
+                    }) if received as usize == payload_length
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn port_codec_rejects_short_writes_and_reports_partial_frames() {
+        for length in 0..7 {
+            let mut output = vec![0xa5; length];
+            assert!(matches!(
+                Message::Port(6881).serialize(&mut output, &Default::default),
+                Err(SerializeError::NoSpaceInBuffer)
+            ));
+            assert_eq!(output, vec![0xa5; length]);
+            for split in 0..=length {
+                assert!(matches!(
+                    Message::deserialize(
+                        &PORT_6881_FRAME[..split],
+                        &PORT_6881_FRAME[split..length]
+                    ),
+                    Err(MessageDeserializeError::NotEnoughData(..))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn port_codec_consumes_only_its_own_frame() {
+        let mut stream = PORT_6881_FRAME.to_vec();
+        stream.extend_from_slice(&[0; 4]);
+        for split in 0..=stream.len() {
+            let (decoded, consumed) =
+                Message::deserialize(&stream[..split], &stream[split..]).unwrap();
+            assert!(matches!(decoded, Message::Port(6881)));
+            assert_eq!(consumed, PORT_6881_FRAME.len());
+            let (following, consumed) = Message::deserialize(&stream[consumed..], &[]).unwrap();
+            assert!(matches!(following, Message::KeepAlive));
+            assert_eq!(consumed, 4);
+        }
     }
 }
 
@@ -555,6 +796,209 @@ mod tests {
     const EXTENDED: &[u8] = include_bytes!("../../librqbit/resources/test/extended-handshake.bin");
 
     use super::*;
+
+    fn fast_message_cases() -> [(Message<'static>, &'static [u8], &'static str); 5] {
+        return [
+            (
+                Message::SuggestPiece(0x12345678),
+                &[0, 0, 0, 5, 13, 0x12, 0x34, 0x56, 0x78],
+                "suggest_piece",
+            ),
+            (Message::HaveAll, &[0, 0, 0, 1, 14], "have_all"),
+            (Message::HaveNone, &[0, 0, 0, 1, 15], "have_none"),
+            (
+                Message::RejectRequest(Request::new(0x12345678, 0x23456789, 0x3456789a)),
+                &[
+                    0, 0, 0, 13, 16, 0x12, 0x34, 0x56, 0x78, 0x23, 0x45, 0x67, 0x89, 0x34, 0x56,
+                    0x78, 0x9a,
+                ],
+                "reject_request",
+            ),
+            (
+                Message::AllowedFast(u32::MAX),
+                &[0, 0, 0, 5, 17, 0xff, 0xff, 0xff, 0xff],
+                "allowed_fast",
+            ),
+        ];
+    }
+
+    fn assert_fast_message(actual: &Message<'_>, expected: &Message<'_>) {
+        match (actual, expected) {
+            (Message::SuggestPiece(actual), Message::SuggestPiece(expected))
+            | (Message::AllowedFast(actual), Message::AllowedFast(expected)) => {
+                assert_eq!(actual, expected);
+            }
+            (Message::HaveAll, Message::HaveAll) | (Message::HaveNone, Message::HaveNone) => {}
+            (Message::RejectRequest(actual), Message::RejectRequest(expected)) => {
+                assert_eq!(actual.index, expected.index);
+                assert_eq!(actual.begin, expected.begin);
+                assert_eq!(actual.length, expected.length);
+            }
+            _ => panic!("expected {expected:?}, received {actual:?}"),
+        }
+    }
+
+    #[test]
+    fn test_fast_handshake_opt_in_and_roundtrip() {
+        let info_hash = Id20::new([0xaa; 20]);
+        let peer_id = Id20::new([0xbb; 20]);
+        let legacy = Handshake::new(info_hash, peer_id);
+        assert_eq!(legacy.reserved, 1 << 20);
+        assert!(legacy.supports_extended());
+        assert!(!legacy.supports_fast());
+
+        let fast = Handshake::new(info_hash, peer_id).with_fast(true);
+        assert!(fast.supports_fast());
+        assert!(fast.supports_extended());
+        assert_eq!(fast.reserved, legacy.reserved | 0x04);
+
+        let mut wire = [0u8; 68];
+        assert_eq!(fast.serialize_unchecked_len(&mut wire), wire.len());
+        assert_eq!(&wire[20..28], &[0, 0, 0, 0, 0, 0x10, 0, 0x04]);
+        let (decoded, consumed) = Handshake::deserialize(&wire).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert!(decoded.supports_fast());
+        assert_eq!(decoded, fast);
+        assert_eq!(decoded.with_fast(false), legacy);
+    }
+
+    #[test]
+    fn test_fast_handshake_preserves_other_reserved_bits() {
+        for reserved in [0, 1 << 20, u64::MAX, 0x0123456789abcdef] {
+            let handshake = Handshake {
+                reserved,
+                info_hash: Id20::new([0; 20]),
+                peer_id: Id20::new([0; 20]),
+            }
+            .with_fast(true);
+            assert!(handshake.supports_fast());
+            assert_eq!(handshake.reserved, reserved | 0x04);
+            let handshake = handshake.with_fast(false);
+            assert!(!handshake.supports_fast());
+            assert_eq!(handshake.reserved, reserved & !0x04);
+        }
+    }
+
+    #[test]
+    fn test_fast_message_exact_codecs_and_debug() {
+        for (message, wire, name) in fast_message_cases() {
+            assert_eq!(format!("{:?}", MsgIdDebug(wire[4])), name);
+            let mut output = [0xa5; 32];
+            let written = message.serialize(&mut output, &Default::default).unwrap();
+            assert_eq!(written, wire.len());
+            assert_eq!(&output[..written], wire);
+            assert!(output[written..].iter().all(|byte| *byte == 0xa5));
+
+            for split_point in 0..=wire.len() {
+                let (first, second) = wire.split_at(split_point);
+                let (decoded, consumed) = Message::deserialize(first, second).unwrap();
+                assert_eq!(consumed, wire.len());
+                assert_fast_message(&decoded, &message);
+            }
+        }
+    }
+
+    #[test]
+    fn test_fast_message_truncated_frames() {
+        for (_, wire, name) in fast_message_cases() {
+            for available in 0..wire.len() {
+                let truncated = &wire[..available];
+                for split_point in 0..=truncated.len() {
+                    let (first, second) = truncated.split_at(split_point);
+                    let result = Message::deserialize(first, second);
+                    let expected_missing = if available < INTEGER_LEN {
+                        INTEGER_LEN - available
+                    } else {
+                        wire.len() - available
+                    };
+                    match result {
+                        Err(MessageDeserializeError::NotEnoughData(missing, msg_id)) => {
+                            assert_eq!(missing, expected_missing, "{name}, {available}");
+                            if available >= PREAMBLE_LEN {
+                                assert_eq!(msg_id.unwrap().0, wire[4]);
+                            } else {
+                                assert!(msg_id.is_none());
+                            }
+                        }
+                        other => panic!("{name}, {available}, {split_point}: {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_fast_message_incorrect_declared_lengths() {
+        for (_, wire, name) in fast_message_cases() {
+            let expected_payload = wire.len() - PREAMBLE_LEN;
+            for declared_len in 1u32..=20 {
+                if declared_len as usize == wire.len() - INTEGER_LEN {
+                    continue;
+                }
+                let mut malformed = vec![0; INTEGER_LEN + declared_len as usize];
+                malformed[..INTEGER_LEN].copy_from_slice(&declared_len.to_be_bytes());
+                malformed[INTEGER_LEN] = wire[4];
+                for split_point in 0..=malformed.len() {
+                    let (first, second) = malformed.split_at(split_point);
+                    match Message::deserialize(first, second) {
+                        Err(MessageDeserializeError::IncorrectMsgLen {
+                            received,
+                            expected,
+                            msg_id,
+                        }) => {
+                            assert_eq!(received, declared_len - 1, "{name}");
+                            assert_eq!(expected as usize, expected_payload, "{name}");
+                            assert_eq!(msg_id.0, wire[4]);
+                        }
+                        other => panic!("{name}, {declared_len}, {split_point}: {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_fast_message_short_output_buffers() {
+        for (message, wire, name) in fast_message_cases() {
+            for available in 0..wire.len() {
+                let mut output = [0xa5; 32];
+                assert!(
+                    matches!(
+                        message.serialize(&mut output[..available], &Default::default),
+                        Err(SerializeError::NoSpaceInBuffer)
+                    ),
+                    "{name}, {available}"
+                );
+                assert!(output.iter().all(|byte| *byte == 0xa5));
+            }
+        }
+    }
+
+    #[test]
+    fn test_fast_message_preserves_following_frame() {
+        for (message, wire, _) in fast_message_cases() {
+            let mut stream = wire.to_vec();
+            stream.extend_from_slice(&[0, 0, 0, 0]);
+            for split_point in 0..=stream.len() {
+                let (first, second) = stream.split_at(split_point);
+                let (decoded, consumed) = Message::deserialize(first, second).unwrap();
+                assert_eq!(consumed, wire.len());
+                assert_fast_message(&decoded, &message);
+                let (following, consumed) = Message::deserialize(&stream[consumed..], &[]).unwrap();
+                assert!(matches!(following, Message::KeepAlive));
+                assert_eq!(consumed, INTEGER_LEN);
+            }
+        }
+    }
+
+    #[test]
+    fn test_lt_donthave_serialize_error_message() {
+        assert_eq!(
+            SerializeError::NeedLtDontHave.to_string(),
+            "need peer's handshake to serialize lt_donthave, or peer doesn't support lt_donthave"
+        );
+    }
+
     #[test]
     fn test_handshake_serialize() {
         let info_hash = Id20::new([

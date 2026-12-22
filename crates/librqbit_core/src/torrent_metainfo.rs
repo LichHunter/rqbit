@@ -42,8 +42,173 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+const MAX_BOOTSTRAP_NODES: usize = 64;
+
+#[allow(clippy::needless_return)]
+fn serialize_bootstrap_nodes<Serializer, BufType>(
+    nodes: &[(BufType, u16)],
+    serializer: Serializer,
+) -> Result<Serializer::Ok, Serializer::Error>
+where
+    Serializer: serde::Serializer,
+    BufType: serde::Serialize,
+{
+    use serde::ser::SerializeSeq;
+
+    struct Node<'a, BufType>(&'a BufType, u16);
+
+    impl<BufType: serde::Serialize> serde::Serialize for Node<'_, BufType> {
+        fn serialize<Serializer>(
+            &self,
+            serializer: Serializer,
+        ) -> Result<Serializer::Ok, Serializer::Error>
+        where
+            Serializer: serde::Serializer,
+        {
+            let mut sequence = serializer.serialize_seq(Some(2))?;
+            sequence.serialize_element(self.0)?;
+            sequence.serialize_element(&self.1)?;
+            return sequence.end();
+        }
+    }
+
+    let mut sequence = serializer.serialize_seq(Some(nodes.len()))?;
+    for (host, port) in nodes {
+        sequence.serialize_element(&Node(host, *port))?;
+    }
+    return sequence.end();
+}
+
+#[allow(clippy::needless_return)]
+fn valid_bootstrap_host(bytes: &[u8]) -> bool {
+    let Ok(host) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    if host.is_empty()
+        || host.len() > 254
+        || host
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if host.contains(['@', '/', '\\', ':', '?', '#', '[', ']', '%']) {
+        return false;
+    }
+    let Ok(url::Host::Domain(domain)) = url::Host::parse(host) else {
+        return false;
+    };
+    let domain = domain.strip_suffix('.').unwrap_or(&domain);
+    return !domain.is_empty()
+        && domain.len() <= 253
+        && domain.split('.').all(|label| {
+            return !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+        });
+}
+
+#[allow(clippy::needless_return)]
+fn deserialize_bootstrap_nodes<'de, Deserializer, BufType>(
+    deserializer: Deserializer,
+) -> Result<Vec<(BufType, u16)>, Deserializer::Error>
+where
+    Deserializer: serde::Deserializer<'de>,
+    BufType: serde::Deserialize<'de> + AsRef<[u8]>,
+{
+    use serde::de::{Error, IgnoredAny, SeqAccess, Visitor};
+    use std::marker::PhantomData;
+
+    struct Node<BufType>(BufType, u16);
+    struct NodeVisitor<BufType>(PhantomData<BufType>);
+    struct NodesVisitor<BufType>(PhantomData<BufType>);
+
+    impl<'de, BufType> serde::Deserialize<'de> for Node<BufType>
+    where
+        BufType: serde::Deserialize<'de> + AsRef<[u8]>,
+    {
+        fn deserialize<Deserializer>(
+            deserializer: Deserializer,
+        ) -> Result<Self, Deserializer::Error>
+        where
+            Deserializer: serde::Deserializer<'de>,
+        {
+            return deserializer.deserialize_seq(NodeVisitor(PhantomData));
+        }
+    }
+
+    impl<'de, BufType> Visitor<'de> for NodeVisitor<BufType>
+    where
+        BufType: serde::Deserialize<'de> + AsRef<[u8]>,
+    {
+        type Value = Node<BufType>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            return formatter.write_str("a bootstrap node [hostname or IP, nonzero port]");
+        }
+
+        fn visit_seq<Sequence>(self, mut sequence: Sequence) -> Result<Self::Value, Sequence::Error>
+        where
+            Sequence: SeqAccess<'de>,
+        {
+            let host: BufType = sequence
+                .next_element()?
+                .ok_or_else(|| Sequence::Error::custom("missing bootstrap host"))?;
+            let port: u16 = sequence
+                .next_element()?
+                .ok_or_else(|| Sequence::Error::custom("missing bootstrap port"))?;
+            if sequence.next_element::<IgnoredAny>()?.is_some() {
+                return Err(Sequence::Error::custom(
+                    "bootstrap node must contain exactly two elements",
+                ));
+            }
+            if port == 0 || !valid_bootstrap_host(host.as_ref()) {
+                return Err(Sequence::Error::custom(
+                    "invalid bootstrap node host or port",
+                ));
+            }
+            return Ok(Node(host, port));
+        }
+    }
+
+    impl<'de, BufType> Visitor<'de> for NodesVisitor<BufType>
+    where
+        BufType: serde::Deserialize<'de> + AsRef<[u8]>,
+    {
+        type Value = Vec<(BufType, u16)>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            return formatter.write_str("a list of at most 64 bootstrap nodes");
+        }
+
+        fn visit_seq<Sequence>(self, mut sequence: Sequence) -> Result<Self::Value, Sequence::Error>
+        where
+            Sequence: SeqAccess<'de>,
+        {
+            let mut nodes = Vec::new();
+            while let Some(Node(host, port)) = sequence.next_element::<Node<BufType>>()? {
+                if nodes.len() == MAX_BOOTSTRAP_NODES {
+                    return Err(Sequence::Error::custom("bootstrap node limit exceeded"));
+                }
+                nodes.push((host, port));
+            }
+            return Ok(nodes);
+        }
+    }
+
+    return deserializer.deserialize_seq(NodesVisitor(PhantomData));
+}
+
 /// A parsed .torrent file.
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(bound(deserialize = "BufType: serde::Deserialize<'de> + AsRef<[u8]>"))]
 pub struct TorrentMetaV1<BufType> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub announce: Option<BufType>,
@@ -53,6 +218,13 @@ pub struct TorrentMetaV1<BufType> {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub announce_list: Vec<Vec<BufType>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_bootstrap_nodes",
+        serialize_with = "serialize_bootstrap_nodes"
+    )]
+    pub nodes: Vec<(BufType, u16)>,
     pub info: WithRawBytes<TorrentMetaV1Info<BufType>, BufType>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<BufType>,
@@ -492,6 +664,11 @@ where
         TorrentMetaV1 {
             announce: self.announce.clone_to_owned(within_buffer),
             announce_list: self.announce_list.clone_to_owned(within_buffer),
+            nodes: self
+                .nodes
+                .iter()
+                .map(|(host, port)| (host.clone_to_owned(within_buffer), *port))
+                .collect(),
             info: self.info.clone_to_owned(within_buffer),
             comment: self.comment.clone_to_owned(within_buffer),
             created_by: self.created_by.clone_to_owned(within_buffer),
@@ -512,6 +689,269 @@ mod tests {
 
     const TORRENT_BYTES: &[u8] =
         include_bytes!("../../librqbit/resources/ubuntu-21.04-desktop-amd64.iso.torrent");
+
+    const NODES_INFO_BYTES: &[u8] =
+        b"d6:lengthi0e4:name8:seed.bin12:piece lengthi16384e6:pieces0:e";
+
+    #[allow(clippy::needless_return)]
+    fn nodes_metainfo(info: &[u8], nodes: Option<&[u8]>) -> Vec<u8> {
+        let mut bytes = b"d4:info".to_vec();
+        bytes.extend_from_slice(info);
+        if let Some(nodes) = nodes {
+            bytes.extend_from_slice(b"5:nodes");
+            bytes.extend_from_slice(nodes);
+        }
+        bytes.push(b'e');
+        return bytes;
+    }
+
+    #[allow(clippy::needless_return)]
+    fn nodes_encoding(nodes: &[(&[u8], u16)]) -> Vec<u8> {
+        let mut encoded = b"l".to_vec();
+        for (host, port) in nodes {
+            encoded.push(b'l');
+            encoded.extend_from_slice(format!("{}:", host.len()).as_bytes());
+            encoded.extend_from_slice(host);
+            encoded.extend_from_slice(format!("i{port}ee").as_bytes());
+        }
+        encoded.push(b'e');
+        return encoded;
+    }
+
+    #[test]
+    fn nodes_default_empty_and_empty_list_omitted() {
+        for nodes in [None, Some(&b"le"[..])] {
+            let bytes = nodes_metainfo(NODES_INFO_BYTES, nodes);
+            let parsed: TorrentMetaV1Borrowed = from_bytes(&bytes).unwrap();
+            assert!(parsed.nodes.is_empty());
+            assert_eq!(parsed.info.raw_bytes.as_ref(), NODES_INFO_BYTES);
+            let mut serialized = Vec::new();
+            bencode::bencode_serialize_to_writer(&parsed, &mut serialized).unwrap();
+            let BencodeValue::Dict(fields) =
+                bencode::dyn_from_bytes::<ByteBuf>(&serialized).unwrap()
+            else {
+                panic!("expected metainfo dictionary");
+            };
+            assert!(!fields.contains_key(&ByteBuf(b"nodes")));
+            let reparsed: TorrentMetaV1Borrowed = from_bytes(&serialized).unwrap();
+            assert!(reparsed.nodes.is_empty());
+            assert_eq!(reparsed.info.raw_bytes.as_ref(), NODES_INFO_BYTES);
+        }
+    }
+
+    #[test]
+    fn nodes_valid_ipv4_ipv6_hostname_and_idna_preserve_original_bytes() {
+        let nodes: &[(&[u8], u16)] = &[
+            (b"127.0.0.1", 1),
+            (b"2001:db8::1", 65535),
+            (b"::1", 6881),
+            (b"router.example", 6882),
+            (b"router.example.", 6883),
+            (b"localhost", 6884),
+            ("b\u{fc}cher.example".as_bytes(), 6885),
+        ];
+        let encoded = nodes_encoding(nodes);
+        let bytes = nodes_metainfo(NODES_INFO_BYTES, Some(&encoded));
+        let borrowed: TorrentMetaV1Borrowed = from_bytes(&bytes).unwrap();
+        let owned: TorrentMetaV1Owned = from_bytes(&bytes).unwrap();
+        assert_eq!(borrowed.nodes.len(), nodes.len());
+        for ((borrowed_host, borrowed_port), (expected_host, expected_port)) in
+            borrowed.nodes.iter().zip(nodes)
+        {
+            assert_eq!(borrowed_host.as_ref(), *expected_host);
+            assert_eq!(*borrowed_port, *expected_port);
+        }
+        for ((owned_host, owned_port), (expected_host, expected_port)) in
+            owned.nodes.iter().zip(nodes)
+        {
+            assert_eq!(owned_host.as_ref(), *expected_host);
+            assert_eq!(*owned_port, *expected_port);
+        }
+    }
+
+    #[test]
+    fn nodes_reject_malformed_hosts_instead_of_ignoring() {
+        let mut invalid: Vec<Vec<u8>> = [
+            "",
+            " ",
+            "router example",
+            "router\texample",
+            "router\nexample",
+            "router\0example",
+            "router\u{a0}example",
+            "user@router.example",
+            "router.example/path",
+            "router.example\\path",
+            "http://router.example",
+            "router.example:6881",
+            "router.example#fragment",
+            "router.example?query",
+            "%72outer.example",
+            "[::1]",
+            ".",
+            "example..com",
+            "-router.example",
+            "router-.example",
+            "router_example",
+            "127.0.0.999",
+            "127.1",
+        ]
+        .into_iter()
+        .map(|host| host.as_bytes().to_vec())
+        .collect();
+        invalid.push(vec![0xff]);
+        invalid.push(format!("{}.example", "a".repeat(64)).into_bytes());
+        invalid.push(
+            format!(
+                "{}.{}.{}.{}",
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(62)
+            )
+            .into_bytes(),
+        );
+        for host in invalid {
+            let encoded = nodes_encoding(&[(&host, 6881)]);
+            let bytes = nodes_metainfo(NODES_INFO_BYTES, Some(&encoded));
+            assert!(
+                from_bytes::<TorrentMetaV1Borrowed>(&bytes).is_err(),
+                "accepted malformed host {host:?}"
+            );
+            assert!(
+                from_bytes::<TorrentMetaV1Owned>(&bytes).is_err(),
+                "accepted malformed owned host {host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nodes_reject_zero_negative_overflow_and_noninteger_ports() {
+        for port in [
+            &b"i0e"[..],
+            &b"i-1e"[..],
+            &b"i65536e"[..],
+            &b"i18446744073709551616e"[..],
+            &b"1:1"[..],
+            &b"le"[..],
+        ] {
+            let mut encoded = b"ll9:127.0.0.1".to_vec();
+            encoded.extend_from_slice(port);
+            encoded.extend_from_slice(b"ee");
+            let bytes = nodes_metainfo(NODES_INFO_BYTES, Some(&encoded));
+            assert!(
+                from_bytes::<TorrentMetaV1Borrowed>(&bytes).is_err(),
+                "accepted malformed port {port:?}"
+            );
+            assert!(
+                from_bytes::<TorrentMetaV1Owned>(&bytes).is_err(),
+                "accepted malformed owned port {port:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nodes_require_exact_host_port_pairs_inside_a_list() {
+        for encoded in [
+            &b"0:"[..],
+            &b"i1e"[..],
+            &b"de"[..],
+            &b"llee"[..],
+            &b"ll9:127.0.0.1ee"[..],
+            &b"lli1ei6881eee"[..],
+            &b"ll9:127.0.0.1i6881ei2eee"[..],
+            &b"l9:127.0.0.1i6881ee"[..],
+        ] {
+            let bytes = nodes_metainfo(NODES_INFO_BYTES, Some(encoded));
+            assert!(
+                from_bytes::<TorrentMetaV1Borrowed>(&bytes).is_err(),
+                "accepted malformed nodes {encoded:?}"
+            );
+            assert!(
+                from_bytes::<TorrentMetaV1Owned>(&bytes).is_err(),
+                "accepted malformed owned nodes {encoded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nodes_bound_accepts_64_and_rejects_65_without_truncation() {
+        for count in [64, 65] {
+            let nodes = vec![(&b"127.0.0.1"[..], 6881); count];
+            let encoded = nodes_encoding(&nodes);
+            let bytes = nodes_metainfo(NODES_INFO_BYTES, Some(&encoded));
+            let parsed = from_bytes::<TorrentMetaV1Borrowed>(&bytes);
+            let owned = from_bytes::<TorrentMetaV1Owned>(&bytes);
+            if count == 64 {
+                assert_eq!(parsed.unwrap().nodes.len(), 64);
+                assert_eq!(owned.unwrap().nodes.len(), 64);
+            } else {
+                assert!(parsed.is_err());
+                assert!(owned.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn nodes_clone_to_owned_preserves_nodes_and_raw_info() {
+        let encoded = nodes_encoding(&[(&b"router.example"[..], 6881), (&b"::1"[..], 65535)]);
+        let bytes = Bytes::from(nodes_metainfo(NODES_INFO_BYTES, Some(&encoded)));
+        let borrowed: TorrentMetaV1Borrowed = from_bytes(&bytes).unwrap();
+        let owned: TorrentMetaV1Owned = borrowed.clone_to_owned(Some(&bytes));
+        assert_eq!(owned.nodes[0].0.as_ref(), b"router.example");
+        assert_eq!(owned.nodes[0].1, 6881);
+        assert_eq!(owned.nodes[1].0.as_ref(), b"::1");
+        assert_eq!(owned.nodes[1].1, 65535);
+        assert_eq!(
+            owned.info.raw_bytes.as_ref(),
+            borrowed.info.raw_bytes.as_ref()
+        );
+    }
+
+    #[test]
+    #[cfg(any(feature = "sha1-ring", feature = "sha1-crypto-hash"))]
+    fn nodes_parse_and_roundtrip_do_not_change_info_hash_or_raw_info() {
+        let nodes = nodes_encoding(&[(&b"127.0.0.1"[..], 6881), (&b"::1"[..], 6882)]);
+        for private in [false, true] {
+            let mut info = NODES_INFO_BYTES.to_vec();
+            if private {
+                info.pop();
+                info.extend_from_slice(b"7:privatei1ee");
+            }
+            let baseline_bytes = nodes_metainfo(&info, None);
+            let bytes = nodes_metainfo(&info, Some(&nodes));
+            let baseline = torrent_from_bytes(&baseline_bytes).unwrap();
+            let parsed = torrent_from_bytes(&bytes).unwrap();
+            assert_eq!(parsed.nodes.len(), 2);
+            assert_eq!(parsed.info_hash, baseline.info_hash);
+            assert_eq!(parsed.info.raw_bytes.as_ref(), &info);
+            assert_eq!(parsed.info.data.private, private);
+            let owned: TorrentMetaV1Owned = parsed.clone_to_owned(None);
+            assert_eq!(owned.info_hash, baseline.info_hash);
+            let mut roundtrip = Vec::new();
+            bencode::bencode_serialize_to_writer(&owned, &mut roundtrip).unwrap();
+            let reparsed = torrent_from_bytes(&roundtrip).unwrap();
+            assert_eq!(reparsed.info_hash, baseline.info_hash);
+            assert_eq!(reparsed.info.raw_bytes.as_ref(), &info);
+            assert_eq!(reparsed.info.data.private, private);
+            assert_eq!(reparsed.nodes, parsed.nodes);
+        }
+    }
+
+    #[test]
+    #[cfg(any(feature = "sha1-ring", feature = "sha1-crypto-hash"))]
+    fn nodes_parse_preserves_unrecognized_raw_info_fields() {
+        let mut info = NODES_INFO_BYTES.to_vec();
+        info.pop();
+        info.extend_from_slice(b"7:unknown6:opaquee");
+        let nodes = nodes_encoding(&[(&b"router.example"[..], 6881)]);
+        let baseline_bytes = nodes_metainfo(&info, None);
+        let bytes = nodes_metainfo(&info, Some(&nodes));
+        let baseline = torrent_from_bytes(&baseline_bytes).unwrap();
+        let parsed = torrent_from_bytes(&bytes).unwrap();
+        assert_eq!(parsed.info_hash, baseline.info_hash);
+        assert_eq!(parsed.info.raw_bytes.as_ref(), &info);
+    }
 
     #[test]
     fn test_deserialize_torrent_borrowed() {

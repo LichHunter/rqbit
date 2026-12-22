@@ -24,10 +24,11 @@ default-tls = [
     "reqwest/default-tls",
     "sha1w/sha1-crypto-hash",
     "librqbit-core/sha1-crypto-hash",
+    "peer_binary_protocol/sha1-crypto-hash",
 ]
 miri = []
 prometheus = ["metrics-exporter-prometheus"]
-rust-tls = ["reqwest/rustls-tls", "sha1w/sha1-ring", "librqbit-core/sha1-ring"]
+rust-tls = ["reqwest/rustls-tls", "sha1w/sha1-ring", "librqbit-core/sha1-ring", "peer_binary_protocol/sha1-ring"]
 storage_middleware = ["lru"]
 storage_examples = []
 tracing-subscriber-utils = ["tracing-subscriber"]
@@ -35,6 +36,8 @@ postgres = ["sqlx", "home"]
 async-bt = ["async-backtrace"]
 watch = ["notify"]
 disable-upload = []
+protocol-linux-tests = []
+protocol-interop-tests = []
 
 # These are absolutely useless for people, just for debugging / testing / benchmarking
 _disable_disk_write_net_benchmark = []
@@ -123,6 +126,21 @@ tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 tokio-test.workspace = true
 tempfile.workspace = true
 pollster.workspace = true
+librqbit-protocol-test-support = { path = "../protocol_test_support" }
+
+[[test]]
+name = "protocol_loopback"
+path = "tests/protocol_loopback.rs"
+
+[[test]]
+name = "protocol_linux"
+path = "tests/protocol_linux.rs"
+required-features = ["protocol-linux-tests"]
+
+[[test]]
+name = "protocol_interop"
+path = "tests/protocol_interop.rs"
+required-features = ["protocol-interop-tests"]
 
 [[example]]
 name = "simulate_traffic"
