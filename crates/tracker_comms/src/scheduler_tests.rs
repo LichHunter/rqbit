@@ -1,0 +1,1199 @@
+use super::*;
+
+fn tracker_urls() -> Vec<Url> {
+    return vec![
+        Url::parse("http://first.example/announce").unwrap(),
+        Url::parse("udp://second.example:6969/announce").unwrap(),
+        Url::parse("https://third.example/announce").unwrap(),
+    ];
+}
+
+fn scheduler(policy: TrackerPolicy) -> SchedulerState {
+    let trackers = tracker_urls();
+    return SchedulerState::new(TrackerSet::new(
+        vec![trackers[..2].to_vec(), trackers[2..].to_vec()],
+        policy,
+    ));
+}
+
+fn live_stats(downloaded_bytes: u64, total_bytes: u64) -> TrackerCommsStats {
+    return TrackerCommsStats {
+        downloaded_bytes,
+        total_bytes,
+        torrent_state: TrackerCommsStatsState::Live,
+        ..Default::default()
+    };
+}
+
+fn control() -> TrackerControl {
+    return TrackerControl {
+        stop: CancellationToken::new(),
+        done: CancellationToken::new(),
+        download_completed: CancellationToken::new(),
+        deadline: Arc::new(OnceLock::new()),
+    };
+}
+
+struct FixedStats(TrackerCommsStats);
+
+impl TorrentStatsProvider for FixedStats {
+    fn get(&self) -> TrackerCommsStats {
+        return self.0.clone();
+    }
+}
+
+#[tokio::test]
+async fn initializing_download_waits_for_live_remaining_bytes() {
+    let provider = FixedStats(live_stats(0, 98_317));
+    let mut initial = live_stats(0, 98_317);
+    initial.torrent_state = TrackerCommsStatsState::Initializing;
+    let control = control();
+    let ready = wait_for_initial_stats(&provider, initial, &control);
+    tokio::pin!(ready);
+    assert!(futures::poll!(ready.as_mut()).is_pending());
+    let stats = ready.await.unwrap();
+    assert_eq!(stats.torrent_state, TrackerCommsStatsState::Live);
+    assert_eq!(stats.get_left_to_download_bytes(), 98_317);
+}
+
+#[tokio::test]
+async fn initializing_disk_seed_starts_complete_without_completed_event() {
+    let provider = FixedStats(live_stats(98_317, 98_317));
+    let mut initial = live_stats(0, 98_317);
+    initial.torrent_state = TrackerCommsStatsState::Initializing;
+    let stats = wait_for_initial_stats(&provider, initial, &control())
+        .await
+        .unwrap();
+    assert_eq!(stats.get_left_to_download_bytes(), 0);
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe_download(&stats, false);
+    assert_eq!(state.take_event(0), AnnounceEvent::Started);
+    assert_eq!(state.take_event(0), AnnounceEvent::None);
+}
+
+#[tokio::test]
+async fn unknown_magnet_stats_do_not_wait_for_initialization() {
+    let mut initializing = live_stats(0, 98_317);
+    initializing.torrent_state = TrackerCommsStatsState::Initializing;
+    let provider = FixedStats(initializing);
+    let control = control();
+    let ready = wait_for_initial_stats(&provider, TrackerCommsStats::default(), &control);
+    tokio::pin!(ready);
+    let std::task::Poll::Ready(Some(stats)) = futures::poll!(ready.as_mut()) else {
+        panic!("unknown magnet stats must be immediately ready");
+    };
+    assert_eq!(stats.torrent_state, TrackerCommsStatsState::None);
+}
+
+#[tokio::test]
+async fn initializing_wait_is_cancelled_with_retained_control() {
+    let mut initial = live_stats(0, 98_317);
+    initial.torrent_state = TrackerCommsStatsState::Initializing;
+    let provider = FixedStats(initial.clone());
+    let control = control();
+    let retained = control.clone();
+    let ready = wait_for_initial_stats(&provider, initial, &control);
+    tokio::pin!(ready);
+    assert!(futures::poll!(ready.as_mut()).is_pending());
+    retained.request_stop();
+    assert!(ready.await.is_none());
+}
+
+#[tokio::test]
+async fn initializing_wait_exits_when_paused() {
+    let mut initial = live_stats(0, 98_317);
+    initial.torrent_state = TrackerCommsStatsState::Initializing;
+    let mut paused = initial.clone();
+    paused.torrent_state = TrackerCommsStatsState::Paused;
+    let provider = FixedStats(paused);
+    assert!(
+        wait_for_initial_stats(&provider, initial, &control())
+            .await
+            .is_none()
+    );
+}
+
+#[test]
+fn tracker_set_preserves_tier_order_and_policy() {
+    let trackers = tracker_urls();
+    let set = TrackerSet::new(
+        vec![
+            Vec::new(),
+            trackers[..2].to_vec(),
+            vec![trackers[0].clone(), trackers[2].clone()],
+            vec![Url::parse("ftp://unsupported.example/announce").unwrap()],
+        ],
+        TrackerPolicy::Private,
+    );
+    assert_eq!(
+        set.tiers(),
+        &[trackers[..2].to_vec(), trackers[2..].to_vec()]
+    );
+    assert_eq!(set.policy(), TrackerPolicy::Private);
+}
+
+#[test]
+fn tracker_set_discards_empty_and_unsupported_tiers() {
+    let set = TrackerSet::new(
+        vec![
+            Vec::new(),
+            vec![Url::parse("ftp://unsupported.example/announce").unwrap()],
+        ],
+        TrackerPolicy::Public,
+    );
+    assert!(set.tiers().is_empty());
+}
+
+#[test]
+fn public_cycles_restart_at_first_tier() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.record_success(2);
+    assert_eq!(state.candidates(), VecDeque::from([0, 1, 2]));
+    assert_eq!(state.active, Some(2));
+}
+
+#[test]
+fn private_cycles_retain_active_before_fallback() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.record_success(2);
+    let mut candidates = state.candidates();
+    assert_eq!(candidates.pop_front(), Some(2));
+    assert_eq!(candidates, VecDeque::from([0, 1]));
+    assert_eq!(state.active, Some(2));
+}
+
+#[test]
+fn successful_tracker_is_promoted_within_its_tier() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    assert!(state.record_success(1));
+    assert_eq!(state.tiers, vec![vec![1, 0], vec![2]]);
+    assert_eq!(state.candidates(), VecDeque::from([1, 0, 2]));
+    assert!(!state.record_success(1));
+    state.record_success(2);
+    assert_eq!(state.tiers, vec![vec![1, 0], vec![2]]);
+}
+
+#[test]
+fn each_participating_tracker_starts_once() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    for index in 0..3 {
+        assert_eq!(state.take_event(index), AnnounceEvent::Started);
+        assert_eq!(state.take_event(index), AnnounceEvent::None);
+        assert_eq!(state.take_event(index), AnnounceEvent::None);
+    }
+}
+
+#[test]
+fn unknown_zero_stats_are_not_completed() {
+    let stats = TrackerCommsStats::default();
+    assert!(!stats.is_completed());
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe(&stats);
+    assert_eq!(state.take_event(0), AnnounceEvent::Started);
+    state.observe(&stats);
+    assert_eq!(state.next_completion(), None);
+    assert_eq!(state.take_event(0), AnnounceEvent::None);
+    assert!(!state.observed_incomplete);
+}
+
+#[test]
+fn initial_seeds_do_not_send_completed() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.take_event(0), AnnounceEvent::Started);
+    for stats in [live_stats(100, 100), live_stats(120, 100)] {
+        assert!(stats.is_completed());
+        state.observe(&stats);
+        assert_eq!(state.next_completion(), None);
+        assert_eq!(state.take_event(0), AnnounceEvent::None);
+    }
+}
+
+#[test]
+fn initialization_to_initial_seed_does_not_send_completed() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    let mut stats = live_stats(0, 100);
+    stats.torrent_state = TrackerCommsStatsState::Initializing;
+    state.observe(&stats);
+    state.take_event(0);
+    state.observe(&live_stats(100, 100));
+    assert!(!state.observed_incomplete);
+    assert_eq!(state.next_completion(), None);
+    assert_eq!(state.take_event(0), AnnounceEvent::None);
+}
+
+#[test]
+fn explicit_download_completion_covers_transfer_before_first_live_poll() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    let mut stats = live_stats(0, 100);
+    stats.torrent_state = TrackerCommsStatsState::Initializing;
+    state.observe(&stats);
+    state.take_event(0);
+    state.record_success(0);
+    state.observe(&live_stats(100, 100));
+    state.record_download_completion();
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+    state.record_download_completion();
+    assert_eq!(state.take_event(0), AnnounceEvent::None);
+}
+
+#[test]
+fn verified_session_download_covers_first_completed_live_snapshot() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    let mut stats = live_stats(0, 100);
+    stats.torrent_state = TrackerCommsStatsState::Initializing;
+    state.observe_download(&stats, false);
+    state.take_event(0);
+    state.record_success(0);
+    state.observe_download(&live_stats(100, 100), true);
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+    state.observe_download(&live_stats(100, 100), true);
+    assert_eq!(state.take_event(0), AnnounceEvent::None);
+}
+
+#[test]
+fn session_download_completion_before_participation_follows_started() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.observe_download(&live_stats(100, 100), true);
+    assert_eq!(state.next_completion(), None);
+    assert_eq!(state.take_event(0), AnnounceEvent::Started);
+    state.record_success(0);
+    assert_eq!(state.next_completion(), Some(0));
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+    assert_eq!(state.take_event(1), AnnounceEvent::Started);
+    assert_eq!(state.take_event(1), AnnounceEvent::None);
+}
+
+#[test]
+fn initialization_and_unknown_totals_do_not_complete_from_session_flag() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    let mut stats = live_stats(100, 100);
+    stats.torrent_state = TrackerCommsStatsState::Initializing;
+    state.take_event(0);
+    state.observe_download(&stats, true);
+    state.observe_download(&live_stats(0, 0), true);
+    assert_eq!(state.next_completion(), None);
+    assert_eq!(state.take_event(0), AnnounceEvent::None);
+}
+
+#[test]
+fn legacy_stats_provider_has_no_session_download() {
+    assert!(!().downloaded_in_session());
+}
+
+#[test]
+fn legacy_stats_providers_are_not_partial_seeds() {
+    assert!(!().is_partial_seed());
+    assert!(!FixedStats(live_stats(40, 100)).is_partial_seed());
+}
+
+#[test]
+fn initial_partial_seed_participates_without_started_or_completed_events() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.partial_seed = true;
+        let stats = live_stats(40, 100);
+        state.observe_download(&stats, true);
+        assert_eq!(state.take_event(0), AnnounceEvent::Paused);
+        assert!(state.trackers[0].started);
+        assert!(!state.trackers[0].completed);
+        assert!(!state.observed_completion);
+        assert_eq!(state.next_completion(), None);
+        assert_eq!(stats.get_left_to_download_bytes(), 60);
+    }
+}
+
+#[test]
+fn downloading_to_partial_seed_keeps_real_remaining_bytes() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.observe_download(&live_stats(20, 100), true);
+        assert_eq!(state.take_event(0), AnnounceEvent::Started);
+        state.record_success(0);
+        state.partial_seed = true;
+        let stats = live_stats(40, 100);
+        state.observe_download(&stats, true);
+        assert_eq!(state.take_event(0), AnnounceEvent::Paused);
+        assert_eq!(state.next_completion(), None);
+        assert!(!state.observed_completion);
+        assert!(!state.trackers[0].completed);
+        assert_eq!(stats.get_left_to_download_bytes(), 60);
+    }
+}
+
+#[test]
+fn repeated_partial_announces_always_pause_without_completing() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.partial_seed = true;
+        for _ in 0..8 {
+            state.observe_download(&live_stats(40, 100), true);
+            assert_eq!(state.take_event(0), AnnounceEvent::Paused);
+            state.record_success(0);
+            assert_eq!(state.next_completion(), None);
+            assert!(!state.observed_completion);
+            assert!(!state.trackers[0].completed);
+        }
+    }
+}
+
+#[test]
+fn partial_seed_resumes_downloading_then_completes_once() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.partial_seed = true;
+        state.observe_download(&live_stats(40, 100), true);
+        assert_eq!(state.take_event(0), AnnounceEvent::Paused);
+        state.record_success(0);
+        state.partial_seed = false;
+        state.observe_download(&live_stats(60, 100), true);
+        assert_eq!(state.take_event(0), AnnounceEvent::None);
+        assert_eq!(state.next_completion(), None);
+        state.observe_download(&live_stats(100, 100), true);
+        assert_eq!(state.next_completion(), Some(0));
+        assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+        state.observe_download(&live_stats(100, 100), true);
+        assert_eq!(state.next_completion(), None);
+        assert_eq!(state.take_event(0), AnnounceEvent::None);
+        assert_eq!(
+            state.take_shutdown_events(),
+            vec![(tracker_urls()[0].clone(), vec![AnnounceEvent::Stopped])]
+        );
+    }
+}
+
+#[test]
+fn public_partial_seed_pauses_after_switching_trackers() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.partial_seed = true;
+    state.observe_download(&live_stats(40, 100), true);
+    for index in [0, 2, 1, 0] {
+        assert_eq!(state.take_event(index), AnnounceEvent::Paused);
+        state.record_success(index);
+        assert!(state.trackers[index].started);
+        assert_eq!(state.next_completion(), None);
+    }
+}
+
+#[test]
+fn private_partial_seed_pauses_on_fallback_and_reactivation() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.partial_seed = true;
+    state.observe_download(&live_stats(40, 100), true);
+    assert_eq!(state.take_event(0), AnnounceEvent::Paused);
+    state.record_success(0);
+    assert!(state.retire_private(0));
+    assert_eq!(state.take_retirement_event(0), AnnounceEvent::Stopped);
+    assert_eq!(state.take_event(2), AnnounceEvent::Paused);
+    state.record_success(2);
+    assert!(state.retire_private(2));
+    assert_eq!(state.take_retirement_event(2), AnnounceEvent::Stopped);
+    assert_eq!(state.take_event(0), AnnounceEvent::Paused);
+    state.record_success(0);
+    assert!(!state.trackers[0].stopped);
+    assert_eq!(state.next_completion(), None);
+    assert_eq!(
+        state.take_shutdown_events(),
+        vec![(tracker_urls()[0].clone(), vec![AnnounceEvent::Stopped])]
+    );
+}
+
+#[test]
+fn partial_seed_stop_is_stopped_once_without_selected_completion() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.partial_seed = true;
+        state.observe_download(&live_stats(40, 100), true);
+        assert_eq!(state.take_event(0), AnnounceEvent::Paused);
+        state.record_success(0);
+        let control = control();
+        control.notify_download_completed();
+        state.observe_download(
+            &live_stats(40, 100),
+            control.download_completed.is_cancelled(),
+        );
+        assert!(!state.observed_completion);
+        assert_eq!(
+            state.take_shutdown_events(),
+            vec![(tracker_urls()[0].clone(), vec![AnnounceEvent::Stopped])]
+        );
+        assert!(state.take_shutdown_events().is_empty());
+    }
+}
+
+#[test]
+fn partial_seed_does_not_consume_pending_full_completion() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.observe_download(&live_stats(40, 100), true);
+        state.take_event(0);
+        state.record_success(0);
+        state.observe_download(&live_stats(100, 100), true);
+        assert_eq!(state.next_completion(), Some(0));
+        state.partial_seed = true;
+        assert_eq!(state.next_completion(), None);
+        assert_eq!(state.take_event(0), AnnounceEvent::Paused);
+        assert!(!state.trackers[0].completed);
+        assert!(state.trackers[0].completion_pending);
+        state.partial_seed = false;
+        assert_eq!(state.next_completion(), Some(0));
+        assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+        assert_eq!(state.take_event(0), AnnounceEvent::None);
+    }
+}
+
+#[test]
+fn partial_seed_udp_uses_none_and_preserves_lifecycle_event_numbers() {
+    for (event, expected) in [
+        (AnnounceEvent::None, 0),
+        (AnnounceEvent::Completed, 1),
+        (AnnounceEvent::Started, 2),
+        (AnnounceEvent::Stopped, 3),
+        (AnnounceEvent::Paused, 0),
+    ] {
+        assert_eq!(event.udp_event(), expected);
+    }
+}
+
+#[test]
+fn partial_seed_http_paused_preserves_other_events_and_total_left() {
+    let info_hash = Id20::new([7; 20]);
+    let peer_id = Id20::new([8; 20]);
+    for (event, expected) in [
+        (AnnounceEvent::None, None),
+        (AnnounceEvent::Started, Some("started")),
+        (AnnounceEvent::Completed, Some("completed")),
+        (AnnounceEvent::Stopped, Some("stopped")),
+        (AnnounceEvent::Paused, Some("paused")),
+    ] {
+        let request = tracker_comms_http::TrackerRequest {
+            info_hash: &info_hash,
+            peer_id: &peer_id,
+            event: event.http_event(),
+            port: 6881,
+            uploaded: 11,
+            downloaded: 40,
+            left: 60,
+            compact: true,
+            no_peer_id: false,
+            ip: None,
+            numwant: None,
+            key: Some(42),
+            trackerid: None,
+        };
+        let query = request.as_querystring();
+        let parameters = url::form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(parameters.get("event").map(String::as_str), expected);
+        assert_eq!(parameters["left"], "60");
+        assert_eq!(parameters["downloaded"], "40");
+        assert_eq!(parameters["uploaded"], "11");
+        assert_eq!(parameters["port"], "6881");
+        assert_eq!(parameters["key"], "42");
+    }
+}
+
+#[test]
+fn partial_seed_udp_wire_has_no_new_event_code_and_keeps_total_left() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.partial_seed = true;
+    let stats = live_stats(40, 100);
+    state.observe_download(&stats, true);
+    let request = tracker_comms_udp::Request::Announce(
+        5,
+        tracker_comms_udp::AnnounceFields {
+            info_hash: Id20::new([7; 20]),
+            peer_id: Id20::new([8; 20]),
+            downloaded: stats.downloaded_bytes,
+            left: stats.get_left_to_download_bytes(),
+            uploaded: stats.uploaded_bytes,
+            event: state.take_event(0).udp_event(),
+            key: 42,
+            port: 6881,
+        },
+    );
+    let mut packet = [0u8; 98];
+    assert_eq!(request.serialize(9, &mut packet).unwrap(), 98);
+    assert_eq!(&packet[56..64], &40u64.to_be_bytes());
+    assert_eq!(&packet[64..72], &60u64.to_be_bytes());
+    assert_eq!(&packet[80..84], &0u32.to_be_bytes());
+    assert_eq!(&packet[96..98], &6881u16.to_be_bytes());
+}
+
+#[test]
+fn download_transition_sends_completed_once() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe(&live_stats(50, 100));
+    assert_eq!(state.take_event(0), AnnounceEvent::Started);
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.next_completion(), Some(0));
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+    assert_eq!(state.take_event(0), AnnounceEvent::None);
+    state.observe(&live_stats(50, 100));
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.next_completion(), None);
+    assert_eq!(state.take_event(0), AnnounceEvent::None);
+}
+
+#[test]
+fn completion_waits_for_known_nonzero_total() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe(&live_stats(0, 0));
+    state.take_event(0);
+    state.observe(&live_stats(42, 0));
+    state.observe(&live_stats(42, 42));
+    assert_eq!(state.next_completion(), None);
+    assert!(!state.observed_incomplete);
+}
+
+#[test]
+fn unknown_stats_do_not_erase_download_transition() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe(&live_stats(50, 100));
+    state.take_event(0);
+    state.observe(&TrackerCommsStats::default());
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+}
+
+#[test]
+fn completed_is_only_sent_to_transition_participants() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe(&live_stats(50, 100));
+    state.take_event(0);
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+    assert_eq!(state.take_event(1), AnnounceEvent::Started);
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.take_event(1), AnnounceEvent::None);
+    assert_eq!(state.next_completion(), None);
+}
+
+#[test]
+fn every_transition_participant_completes_once() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe(&live_stats(50, 100));
+    state.take_event(0);
+    state.take_event(1);
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.next_completion(), Some(0));
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+    assert_eq!(state.next_completion(), Some(1));
+    assert_eq!(state.take_event(1), AnnounceEvent::Completed);
+    assert_eq!(state.next_completion(), None);
+    assert!(!state.trackers[2].completed);
+}
+
+#[test]
+fn seed_can_complete_after_a_real_download_transition() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.observe(&live_stats(100, 100));
+    state.take_event(0);
+    state.record_success(0);
+    state.observe(&live_stats(50, 100));
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+}
+
+#[test]
+fn private_completion_only_targets_the_active_tracker() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.observe(&live_stats(50, 100));
+    state.take_event(0);
+    state.record_success(0);
+    state.take_event(1);
+    state.record_success(1);
+    state.observe(&live_stats(100, 100));
+    assert!(!state.trackers[0].completion_pending);
+    assert_eq!(state.next_completion(), Some(1));
+    assert_eq!(state.take_event(1), AnnounceEvent::Completed);
+    assert_eq!(state.next_completion(), None);
+    assert!(!state.trackers[0].completed);
+}
+
+#[test]
+fn private_failover_clears_old_pending_completion() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.observe(&live_stats(50, 100));
+    state.take_event(0);
+    state.record_success(0);
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.next_completion(), Some(0));
+    assert!(state.retire_private(0));
+    assert_eq!(state.next_completion(), None);
+    state.take_event(1);
+    state.record_success(1);
+    assert_eq!(state.next_completion(), Some(1));
+    assert!(!state.trackers[0].completion_pending);
+    assert!(!state.trackers[0].completed);
+    assert_eq!(state.take_event(1), AnnounceEvent::Completed);
+    assert_eq!(state.next_completion(), None);
+}
+
+#[test]
+fn private_completion_does_not_repeat_after_failover() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.observe(&live_stats(50, 100));
+    state.take_event(0);
+    state.record_success(0);
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+    assert!(state.retire_private(0));
+    state.take_event(1);
+    state.record_success(1);
+    state.observe_download(&live_stats(100, 100), true);
+    assert_eq!(state.next_completion(), None);
+    assert_eq!(state.take_event(1), AnnounceEvent::None);
+}
+
+#[test]
+fn private_switch_back_restarts_activation_without_repeating_completion() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.observe(&live_stats(50, 100));
+    assert_eq!(state.take_event(0), AnnounceEvent::Started);
+    state.record_success(0);
+    assert_eq!(state.take_event(0), AnnounceEvent::None);
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+    assert!(state.retire_private(0));
+    assert_eq!(state.take_retirement_event(0), AnnounceEvent::Stopped);
+    assert!(state.trackers[0].stopped);
+
+    assert_eq!(state.take_event(1), AnnounceEvent::Started);
+    state.record_success(1);
+    assert_eq!(state.take_event(1), AnnounceEvent::None);
+    assert!(state.retire_private(1));
+    assert_eq!(state.take_retirement_event(1), AnnounceEvent::Stopped);
+
+    assert_eq!(state.take_event(0), AnnounceEvent::Started);
+    assert!(!state.trackers[0].stopped);
+    assert_eq!(state.take_event(0), AnnounceEvent::None);
+    state.record_success(0);
+    state.observe_download(&live_stats(100, 100), true);
+    assert!(state.trackers[0].completed);
+    assert_eq!(state.next_completion(), None);
+    assert_eq!(state.take_event(0), AnnounceEvent::None);
+    assert_eq!(
+        state.take_shutdown_events(),
+        vec![(tracker_urls()[0].clone(), vec![AnnounceEvent::Stopped])]
+    );
+    assert!(state.take_shutdown_events().is_empty());
+}
+
+#[test]
+fn private_retirement_is_once_and_excluded_from_final_stop() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.take_event(0);
+    state.record_success(0);
+    assert!(state.retire_private(0));
+    assert!(!state.retire_private(0));
+    assert_eq!(state.take_retirement_event(0), AnnounceEvent::Stopped);
+    state.take_event(1);
+    state.record_success(1);
+    assert_eq!(state.take_stopped(), vec![tracker_urls()[1].clone()]);
+    assert!(state.take_stopped().is_empty());
+}
+
+#[test]
+fn pending_private_retirement_is_included_in_final_stop() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.take_event(0);
+    state.record_success(0);
+    assert!(state.retire_private(0));
+    assert_eq!(state.take_stopped(), vec![tracker_urls()[0].clone()]);
+    assert!(state.take_stopped().is_empty());
+}
+
+#[test]
+fn public_failure_does_not_retire_other_trackers() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.take_event(0);
+    state.record_success(0);
+    assert!(!state.retire_private(0));
+    assert_eq!(state.active, Some(0));
+    assert_eq!(state.take_stopped(), vec![tracker_urls()[0].clone()]);
+}
+
+#[test]
+fn stopped_is_once_and_only_for_participating_trackers() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.take_event(0);
+    state.take_event(2);
+    let trackers = tracker_urls();
+    assert_eq!(
+        state.take_stopped(),
+        vec![trackers[0].clone(), trackers[2].clone()]
+    );
+    assert!(state.take_stopped().is_empty());
+}
+
+#[test]
+fn graceful_stop_drains_fresh_completion_before_stopped() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe(&live_stats(0, 98_317));
+    state.take_event(0);
+    state.take_event(1);
+    state.observe_download(&live_stats(98_317, 98_317), true);
+    let trackers = tracker_urls();
+    assert_eq!(
+        state.take_shutdown_events(),
+        vec![
+            (
+                trackers[0].clone(),
+                vec![AnnounceEvent::Completed, AnnounceEvent::Stopped],
+            ),
+            (
+                trackers[1].clone(),
+                vec![AnnounceEvent::Completed, AnnounceEvent::Stopped],
+            ),
+        ]
+    );
+    assert!(state.take_shutdown_events().is_empty());
+}
+
+#[test]
+fn graceful_stop_catches_first_completed_live_snapshot() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    let mut initializing = live_stats(0, 98_317);
+    initializing.torrent_state = TrackerCommsStatsState::Initializing;
+    state.observe(&initializing);
+    state.take_event(0);
+    state.record_success(0);
+    state.observe_download(&live_stats(98_317, 98_317), true);
+    assert_eq!(
+        state.take_shutdown_events(),
+        vec![(
+            tracker_urls()[0].clone(),
+            vec![AnnounceEvent::Completed, AnnounceEvent::Stopped],
+        )]
+    );
+}
+
+#[test]
+fn graceful_stop_does_not_complete_initial_seeds() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe_download(&live_stats(98_317, 98_317), false);
+    state.take_event(0);
+    state.observe_download(&live_stats(98_317, 98_317), false);
+    assert_eq!(
+        state.take_shutdown_events(),
+        vec![(tracker_urls()[0].clone(), vec![AnnounceEvent::Stopped])]
+    );
+}
+
+#[test]
+fn graceful_stop_does_not_repeat_completed() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe(&live_stats(0, 98_317));
+    state.take_event(0);
+    state.observe_download(&live_stats(98_317, 98_317), true);
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+    state.observe_download(&live_stats(98_317, 98_317), true);
+    assert_eq!(
+        state.take_shutdown_events(),
+        vec![(tracker_urls()[0].clone(), vec![AnnounceEvent::Stopped])]
+    );
+}
+
+#[test]
+fn graceful_private_stop_does_not_revive_retired_trackers_for_completion() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.observe(&live_stats(0, 98_317));
+    state.take_event(0);
+    state.record_success(0);
+    state.retire_private(0);
+    state.take_retirement_event(0);
+    state.take_event(1);
+    state.record_success(1);
+    state.observe_download(&live_stats(98_317, 98_317), true);
+    assert_eq!(
+        state.take_shutdown_events(),
+        vec![(
+            tracker_urls()[1].clone(),
+            vec![AnnounceEvent::Completed, AnnounceEvent::Stopped],
+        )]
+    );
+    assert!(!state.trackers[0].completed);
+}
+
+#[test]
+fn udp_resolution_retains_one_address_per_family() {
+    let first_ipv4: SocketAddr = "127.0.0.1:6969".parse().unwrap();
+    let second_ipv4: SocketAddr = "127.0.0.2:6969".parse().unwrap();
+    let first_ipv6: SocketAddr = "[::1]:6969".parse().unwrap();
+    let second_ipv6: SocketAddr = "[::2]:6969".parse().unwrap();
+    assert_eq!(
+        udp_tracker_addresses([first_ipv6, first_ipv6, second_ipv6, first_ipv4, second_ipv4,]),
+        vec![first_ipv4, first_ipv6]
+    );
+}
+
+#[test]
+fn udp_resolution_preserves_single_family_and_empty_results() {
+    let ipv4: SocketAddr = "127.0.0.1:6969".parse().unwrap();
+    let ipv6: SocketAddr = "[::1]:6969".parse().unwrap();
+    assert_eq!(udp_tracker_addresses([ipv4, ipv4]), vec![ipv4]);
+    assert_eq!(udp_tracker_addresses([ipv6, ipv6]), vec![ipv6]);
+    assert!(udp_tracker_addresses([]).is_empty());
+}
+
+#[test]
+fn tracker_change_precedes_new_peers_in_the_same_queue() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    let trackers = tracker_urls();
+    let first_peer = "127.0.0.1:1000".parse().unwrap();
+    let second_peer = "127.0.0.1:2000".parse().unwrap();
+    assert_eq!(
+        state.success_messages(0, vec![first_peer, second_peer]),
+        VecDeque::from([
+            TrackerMessage::TrackerChanged(trackers[0].clone()),
+            TrackerMessage::Peer(first_peer),
+            TrackerMessage::Peer(second_peer),
+        ])
+    );
+    assert_eq!(
+        state.success_messages(0, vec![first_peer]),
+        VecDeque::from([TrackerMessage::Peer(first_peer)])
+    );
+    assert_eq!(
+        state.success_messages(2, vec![second_peer]),
+        VecDeque::from([
+            TrackerMessage::TrackerChanged(trackers[2].clone()),
+            TrackerMessage::Peer(second_peer),
+        ])
+    );
+}
+
+#[test]
+fn tracker_change_is_emitted_even_for_an_empty_peer_response() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    let trackers = tracker_urls();
+    assert_eq!(
+        state.success_messages(0, Vec::new()),
+        VecDeque::from([TrackerMessage::TrackerChanged(trackers[0].clone())])
+    );
+    assert!(state.success_messages(0, Vec::new()).is_empty());
+}
+
+#[test]
+fn remaining_bytes_saturate() {
+    assert_eq!(live_stats(120, 100).get_left_to_download_bytes(), 0);
+    assert_eq!(live_stats(50, 100).get_left_to_download_bytes(), 50);
+    assert_eq!(live_stats(0, 0).get_left_to_download_bytes(), 0);
+}
+
+#[test]
+fn cloned_controls_share_one_shutdown_deadline() {
+    let control = control();
+    let cloned = control.clone();
+    let deadline = control.request_stop();
+    assert!(cloned.stop.is_cancelled());
+    assert_eq!(cloned.request_stop(), deadline);
+    assert_eq!(control.deadline.get(), Some(&deadline));
+}
+
+#[test]
+fn cloned_controls_share_explicit_completion_notification() {
+    let control = control();
+    let cloned = control.clone();
+    control.notify_download_completed();
+    assert!(cloned.download_completed.is_cancelled());
+    cloned.notify_download_completed();
+    assert!(!control.stop.is_cancelled());
+}
+
+#[test]
+fn unpolled_stream_drop_requests_shutdown() {
+    let control = control();
+    let guard = StopOnDrop(control.clone());
+    let stream = async_stream::stream! {
+        let _guard = guard;
+        yield TrackerMessage::Peer("127.0.0.1:1000".parse().unwrap());
+    };
+    drop(stream);
+    assert!(control.stop.is_cancelled());
+    assert!(control.deadline.get().is_some());
+}
+
+#[tokio::test]
+async fn already_finished_stop_is_idempotent() {
+    let control = control();
+    control.done.cancel();
+    assert!(control.stop().await);
+    assert!(control.clone().stop().await);
+}
+
+fn bep31_failure(retry: Option<TrackerRetry>) -> anyhow::Error {
+    return anyhow::Error::new(TrackerFailure {
+        reason: "tracker temporarily unavailable".to_owned(),
+        retry,
+    })
+    .context("tracker request failed");
+}
+
+#[test]
+fn bep31_delay_excludes_active_candidates_until_deadline() {
+    let delay = Duration::from_secs(3600);
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        for active in 0..3 {
+            let mut state = scheduler(policy);
+            state.record_success(active);
+            let original_candidates = state.candidates();
+            let earliest_deadline = Instant::now() + delay;
+            state.record_failure(active, &bep31_failure(Some(TrackerRetry::After(delay))));
+            assert!(state.trackers[active].retry_at.unwrap() >= earliest_deadline);
+            assert!(!state.trackers[active].disabled);
+            assert!(!state.is_ready(active));
+            assert_eq!(state.active, Some(active));
+            assert_eq!(
+                state.candidates(),
+                original_candidates
+                    .iter()
+                    .copied()
+                    .filter(|index| *index != active)
+                    .collect::<VecDeque<_>>()
+            );
+            state.trackers[active].retry_at = Some(Instant::now());
+            assert!(state.is_ready(active));
+            assert_eq!(state.candidates(), original_candidates);
+        }
+    }
+}
+
+#[test]
+fn bep31_delay_defers_completion_without_consuming_it() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.observe(&live_stats(50, 100));
+        assert_eq!(state.take_event(0), AnnounceEvent::Started);
+        state.record_success(0);
+        state.observe(&live_stats(100, 100));
+        assert_eq!(state.next_completion(), Some(0));
+        state.record_failure(
+            0,
+            &bep31_failure(Some(TrackerRetry::After(Duration::from_secs(3600)))),
+        );
+        assert_eq!(state.next_completion(), None);
+        assert!(state.trackers[0].completion_pending);
+        assert!(!state.trackers[0].completed);
+        assert!(!state.candidates().contains(&0));
+        state.trackers[0].retry_at = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(state.next_completion(), Some(0));
+        assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+        assert_eq!(state.next_completion(), None);
+        assert_eq!(state.take_event(0), AnnounceEvent::None);
+    }
+}
+
+#[test]
+fn bep31_delay_defers_shutdown_completion_and_stop_until_deadline() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.observe(&live_stats(50, 100));
+        state.take_event(0);
+        state.record_success(0);
+        state.observe(&live_stats(100, 100));
+        state.record_failure(
+            0,
+            &bep31_failure(Some(TrackerRetry::After(Duration::from_secs(3600)))),
+        );
+        for _ in 0..2 {
+            assert!(state.take_shutdown_events().is_empty());
+            assert!(state.trackers[0].completion_pending);
+            assert!(!state.trackers[0].completed);
+            assert!(!state.trackers[0].stopped);
+        }
+        state.trackers[0].retry_at = Some(Instant::now());
+        assert_eq!(
+            state.take_shutdown_events(),
+            vec![(
+                tracker_urls()[0].clone(),
+                vec![AnnounceEvent::Completed, AnnounceEvent::Stopped],
+            )]
+        );
+        assert!(state.take_shutdown_events().is_empty());
+    }
+}
+
+#[test]
+fn bep31_delay_defers_direct_stop_until_deadline() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.take_event(0);
+        state.record_success(0);
+        state.record_failure(
+            0,
+            &bep31_failure(Some(TrackerRetry::After(Duration::from_secs(3600)))),
+        );
+        assert!(state.take_stopped().is_empty());
+        assert!(!state.trackers[0].stopped);
+        state.trackers[0].retry_at = Some(Instant::now());
+        assert_eq!(state.take_stopped(), vec![tracker_urls()[0].clone()]);
+        assert!(state.take_stopped().is_empty());
+    }
+}
+
+#[test]
+fn bep31_delayed_active_tracker_does_not_block_fallback() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.observe(&live_stats(50, 100));
+        state.take_event(0);
+        state.record_success(0);
+        state.record_failure(
+            0,
+            &bep31_failure(Some(TrackerRetry::After(Duration::from_secs(3600)))),
+        );
+        let retry_at = state.trackers[0].retry_at;
+        assert_eq!(state.candidates(), VecDeque::from([1, 2]));
+        assert!(state.is_ready(1));
+        assert_eq!(state.take_event(1), AnnounceEvent::Started);
+        assert!(state.record_success(1));
+        assert_eq!(state.active, Some(1));
+        assert_eq!(state.candidates(), VecDeque::from([1, 2]));
+        assert_eq!(state.trackers[0].retry_at, retry_at);
+        assert!(!state.is_ready(0));
+        state.observe(&live_stats(100, 100));
+        assert_eq!(state.next_completion(), Some(1));
+        assert_eq!(
+            state.take_shutdown_events(),
+            vec![(
+                tracker_urls()[1].clone(),
+                vec![AnnounceEvent::Completed, AnnounceEvent::Stopped],
+            )]
+        );
+        assert!(!state.trackers[0].completed);
+        assert!(!state.trackers[0].stopped);
+    }
+}
+
+#[test]
+fn bep31_never_permanently_excludes_active_completion_and_shutdown() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.observe(&live_stats(50, 100));
+        state.take_event(0);
+        state.record_success(0);
+        state.observe(&live_stats(100, 100));
+        state.record_failure(0, &bep31_failure(Some(TrackerRetry::Never)));
+        assert!(state.trackers[0].disabled);
+        assert_eq!(state.active, Some(0));
+        for retry_at in [
+            Some(Instant::now() + Duration::from_secs(3600)),
+            Some(Instant::now() - Duration::from_secs(1)),
+            None,
+        ] {
+            state.trackers[0].retry_at = retry_at;
+            assert!(!state.is_ready(0));
+            assert_eq!(state.candidates(), VecDeque::from([1, 2]));
+            assert_eq!(state.next_completion(), None);
+            assert!(state.take_stopped().is_empty());
+            assert!(state.take_shutdown_events().is_empty());
+            assert!(state.trackers[0].completion_pending);
+            assert!(!state.trackers[0].completed);
+            assert!(!state.trackers[0].stopped);
+        }
+        state.record_success(0);
+        assert!(state.trackers[0].disabled);
+        assert!(!state.is_ready(0));
+        assert_eq!(state.next_completion(), None);
+        assert!(state.take_shutdown_events().is_empty());
+    }
+}
+
+#[test]
+fn bep31_never_does_not_disable_other_fallback_tiers() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.observe(&live_stats(50, 100));
+        state.take_event(0);
+        state.record_success(0);
+        state.record_failure(0, &bep31_failure(Some(TrackerRetry::Never)));
+        assert_eq!(state.candidates(), VecDeque::from([1, 2]));
+        assert!(state.is_ready(2));
+        assert_eq!(state.take_event(2), AnnounceEvent::Started);
+        assert!(state.record_success(2));
+        assert_eq!(state.active, Some(2));
+        assert_eq!(
+            state.candidates(),
+            match policy {
+                TrackerPolicy::Public => VecDeque::from([1, 2]),
+                TrackerPolicy::Private => VecDeque::from([2, 1]),
+            }
+        );
+        state.observe(&live_stats(100, 100));
+        assert_eq!(state.next_completion(), Some(2));
+        assert_eq!(
+            state.take_shutdown_events(),
+            vec![(
+                tracker_urls()[2].clone(),
+                vec![AnnounceEvent::Completed, AnnounceEvent::Stopped],
+            )]
+        );
+        assert!(state.trackers[0].disabled);
+        assert!(!state.trackers[0].completed);
+        assert!(!state.trackers[0].stopped);
+        assert!(state.take_shutdown_events().is_empty());
+    }
+}
+
+#[test]
+fn bep31_ordinary_failures_preserve_existing_scheduling() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        for error in [
+            anyhow::anyhow!("temporary transport error"),
+            bep31_failure(None),
+        ] {
+            let mut state = scheduler(policy);
+            state.observe(&live_stats(50, 100));
+            state.take_event(1);
+            state.record_success(1);
+            state.observe(&live_stats(100, 100));
+            let original_candidates = state.candidates();
+            state.record_failure(1, &error);
+            assert_eq!(state.active, Some(1));
+            assert_eq!(state.trackers[1].retry_at, None);
+            assert!(!state.trackers[1].disabled);
+            assert!(state.is_ready(1));
+            assert_eq!(state.candidates(), original_candidates);
+            assert_eq!(state.next_completion(), Some(1));
+            assert_eq!(
+                state.take_shutdown_events(),
+                vec![(
+                    tracker_urls()[1].clone(),
+                    vec![AnnounceEvent::Completed, AnnounceEvent::Stopped],
+                )]
+            );
+            assert!(state.take_shutdown_events().is_empty());
+        }
+    }
+}
+
+#[test]
+fn bep31_ordinary_failures_do_not_clear_existing_retry_restrictions() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        for error in [
+            anyhow::anyhow!("temporary transport error"),
+            bep31_failure(None),
+        ] {
+            let mut state = scheduler(policy);
+            state.record_success(0);
+            state.record_failure(
+                0,
+                &bep31_failure(Some(TrackerRetry::After(Duration::from_secs(3600)))),
+            );
+            let retry_at = state.trackers[0].retry_at;
+            state.record_failure(0, &error);
+            assert_eq!(state.trackers[0].retry_at, retry_at);
+            assert!(!state.is_ready(0));
+            assert_eq!(state.candidates(), VecDeque::from([1, 2]));
+            state.record_failure(0, &bep31_failure(Some(TrackerRetry::Never)));
+            state.record_failure(0, &error);
+            assert!(state.trackers[0].disabled);
+            state.trackers[0].retry_at = Some(Instant::now());
+            assert!(!state.is_ready(0));
+            assert_eq!(state.candidates(), VecDeque::from([1, 2]));
+        }
+    }
+}

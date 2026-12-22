@@ -1,6 +1,10 @@
+#![allow(clippy::needless_return)]
+
+#[cfg(test)]
+mod phase2_tests;
 pub mod stats;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, atomic::Ordering};
 
@@ -14,7 +18,7 @@ use tokio::sync::{
 };
 use tracing::debug;
 
-use crate::peer_connection::WriterRequest;
+use crate::peer_connection::{UploadRequestToken, WriterRequest};
 use crate::stream_connect::ConnectionKind;
 use crate::type_aliases::BF;
 
@@ -30,6 +34,7 @@ pub(crate) struct Peer {
     state: PeerState,
     pub stats: stats::atomic::PeerStats,
     pub outgoing_address: Option<SocketAddr>,
+    pub retiring_connection: Option<PeerTx>,
 }
 
 impl Peer {
@@ -40,7 +45,7 @@ impl Peer {
         counters: &PeerStates,
         connection_kind: ConnectionKind,
     ) -> Self {
-        let state = PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind));
+        let state = PeerState::Live(LivePeerState::new(peer_id, tx, false, connection_kind));
         for counter in [&counters.session_stats, &counters.stats] {
             counter.inc(&state);
         }
@@ -49,6 +54,7 @@ impl Peer {
             state,
             stats: Default::default(),
             outgoing_address: None,
+            retiring_connection: None,
         }
     }
 
@@ -58,6 +64,7 @@ impl Peer {
             outgoing_address: Some(addr),
             stats: Default::default(),
             state: Default::default(),
+            retiring_connection: None,
         }
     }
 
@@ -65,6 +72,9 @@ impl Peer {
         &mut self,
         counters: &PeerStates,
     ) -> Option<SocketAddr> {
+        if self.retiring_connection.is_some() {
+            return None;
+        }
         if let PeerState::NotNeeded = self.get_state() {
             match self.outgoing_address {
                 None => None,
@@ -189,6 +199,9 @@ impl Peer {
     }
 
     pub fn idle_to_connecting(&mut self, counters: &PeerStates) -> Option<(PeerRx, PeerTx)> {
+        if self.retiring_connection.is_some() {
+            return None;
+        }
         match &self.state {
             PeerState::Queued | PeerState::NotNeeded => {
                 let (tx, rx) = unbounded_channel();
@@ -207,13 +220,15 @@ impl Peer {
         counters: &PeerStates,
         connection_kind: ConnectionKind,
     ) -> Result<(), IncomingConnectionResult> {
-        if matches!(&self.state, PeerState::Connecting(..) | PeerState::Live(..)) {
+        if self.retiring_connection.is_some()
+            || matches!(&self.state, PeerState::Connecting(..) | PeerState::Live(..))
+        {
             return Err(IncomingConnectionResult::AlreadyActive);
         }
         match self.take_state(counters) {
             PeerState::Queued | PeerState::Dead | PeerState::NotNeeded => {
                 self.set_state(
-                    PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind)),
+                    PeerState::Live(LivePeerState::new(peer_id, tx, false, connection_kind)),
                     counters,
                 );
             }
@@ -250,13 +265,16 @@ impl Peer {
 
 #[derive(Debug)]
 pub(crate) struct LivePeerState {
+    pub fast: bool,
     pub peer_interested: bool,
+    pub local_interested: bool,
 
     // This is used to track the pieces the peer has.
     pub bitfield: BF,
 
     // When the peer sends us data this is used to track if we asked for it.
     inflight_requests: HashSet<InflightRequest>,
+    cancelled_fast_requests: HashSet<InflightRequest>,
 
     // Bounded tolerance for chunks that arrive after we cancel requests.
     // This is intentionally approximate: we track a count instead of storing every
@@ -279,14 +297,34 @@ impl LivePeerState {
         connection_kind: ConnectionKind,
     ) -> Self {
         LivePeerState {
+            fast: false,
             peer_interested: initial_interested,
+            local_interested: false,
             bitfield: BF::default(),
             inflight_requests: Default::default(),
+            cancelled_fast_requests: Default::default(),
             late_cancelled_request_tolerance: 0,
             request_slots_changed: Default::default(),
             tx,
             connection_kind,
         }
+    }
+
+    pub fn update_interest(&mut self, needed: impl Fn(usize) -> bool) -> anyhow::Result<()> {
+        let interested = self.bitfield.iter_ones().any(needed);
+        if interested != self.local_interested {
+            self.tx.send(WriterRequest::Message(if interested {
+                Message::Interested
+            } else {
+                Message::NotInterested
+            }))?;
+            self.local_interested = interested;
+        }
+        return Ok(());
+    }
+
+    pub fn set_peer_interested(&mut self, interested: bool) -> bool {
+        return std::mem::replace(&mut self.peer_interested, interested);
     }
 
     pub fn has_full_torrent(&self, total_pieces: usize) -> bool {
@@ -298,11 +336,14 @@ impl LivePeerState {
     }
 
     pub fn requested_inflight_count(&self) -> usize {
-        self.inflight_requests.len()
+        return self.inflight_requests.len() + self.cancelled_fast_requests.len();
     }
 
     pub fn add_inflight_request(&mut self, chunk: ChunkInfo) -> bool {
-        self.inflight_requests.insert(chunk)
+        if self.cancelled_fast_requests.contains(&chunk) {
+            return false;
+        }
+        return self.inflight_requests.insert(chunk);
     }
 
     pub fn remove_inflight_request(&mut self, chunk: &ChunkInfo) -> RemoveInflightRequestResult {
@@ -311,6 +352,14 @@ impl LivePeerState {
             return RemoveInflightRequestResult::Expected;
         }
 
+        if self.fast {
+            return if self.cancelled_fast_requests.remove(chunk) {
+                self.request_slots_changed.notify_waiters();
+                RemoveInflightRequestResult::LateCanceled
+            } else {
+                RemoveInflightRequestResult::Unexpected
+            };
+        }
         if self.late_cancelled_request_tolerance > 0 {
             // This may be any unexpected chunk, not necessarily the exact canceled
             // one, but the tolerance is bounded by cancels we sent.
@@ -323,6 +372,8 @@ impl LivePeerState {
 
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
         let tx = &self.tx;
+        let fast = self.fast;
+        let cancelled_fast_requests = &mut self.cancelled_fast_requests;
         let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;
         let before = self.inflight_requests.len();
         self.inflight_requests.retain(|req| {
@@ -332,7 +383,11 @@ impl LivePeerState {
                     begin: req.offset,
                     length: req.size,
                 })));
-                *late_cancelled_request_tolerance += 1;
+                if fast {
+                    cancelled_fast_requests.insert(*req);
+                } else {
+                    *late_cancelled_request_tolerance += 1;
+                }
                 false
             } else {
                 true
@@ -348,6 +403,36 @@ impl LivePeerState {
         self.inflight_requests.iter()
     }
 
+    pub fn reject_request(&mut self, chunk: &ChunkInfo) -> bool {
+        let removed =
+            self.inflight_requests.remove(chunk) || self.cancelled_fast_requests.remove(chunk);
+        if removed {
+            self.request_slots_changed.notify_waiters();
+        }
+        return removed;
+    }
+
+    pub fn forget_requests(&mut self, piece: Option<ValidPieceIndex>) -> Vec<ChunkInfo> {
+        let removed: Vec<_> = self
+            .inflight_requests
+            .iter()
+            .filter(|chunk| {
+                return piece.is_none_or(|piece| chunk.piece_index == piece);
+            })
+            .copied()
+            .collect();
+        for chunk in &removed {
+            self.inflight_requests.remove(chunk);
+        }
+        self.late_cancelled_request_tolerance = self
+            .late_cancelled_request_tolerance
+            .saturating_add(u32::try_from(removed.len()).unwrap_or(u32::MAX));
+        if !removed.is_empty() {
+            self.request_slots_changed.notify_waiters();
+        }
+        return removed;
+    }
+
     pub fn inflight_requests_debug(&self) -> &HashSet<InflightRequest> {
         &self.inflight_requests
     }
@@ -357,4 +442,188 @@ pub(crate) enum RemoveInflightRequestResult {
     Expected,
     LateCanceled,
     Unexpected,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingUploads {
+    requests: HashMap<ChunkInfo, Vec<UploadRequestToken>>,
+}
+
+impl PendingUploads {
+    pub fn cancel_fast(&mut self, request: Request) -> Vec<Request> {
+        let mut rejected = Vec::new();
+        self.requests.retain(|chunk, tokens| {
+            if chunk.piece_index.get() == request.index
+                && chunk.offset == request.begin
+                && chunk.size == request.length
+            {
+                for token in tokens {
+                    if token.try_finish() {
+                        token.cancel();
+                        rejected.push(request);
+                    }
+                }
+                return false;
+            }
+            return true;
+        });
+        return rejected;
+    }
+    pub fn register(&mut self, chunk: ChunkInfo, token: UploadRequestToken) {
+        self.requests.retain(|_, tokens| {
+            tokens.retain(|token| !token.is_finished());
+            return !tokens.is_empty();
+        });
+        self.requests.entry(chunk).or_default().push(token);
+    }
+
+    pub fn cancel(&mut self, request: Request) {
+        self.requests.retain(|chunk, tokens| {
+            if chunk.piece_index.get() == request.index
+                && chunk.offset == request.begin
+                && chunk.size == request.length
+            {
+                for token in tokens {
+                    token.cancel();
+                }
+                return false;
+            }
+            return true;
+        });
+    }
+}
+
+#[cfg(test)]
+mod phase1_tests {
+    use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    fn live_peer() -> (LivePeerState, PeerRx) {
+        let (sender, receiver) = unbounded_channel();
+        return (
+            LivePeerState::new(Id20::new([7; 20]), sender, false, ConnectionKind::Tcp),
+            receiver,
+        );
+    }
+
+    fn chunk() -> ChunkInfo {
+        let lengths = librqbit_core::lengths::Lengths::new(32768, 16384).unwrap();
+        return lengths
+            .iter_chunk_infos(lengths.validate_piece_index(0).unwrap())
+            .next()
+            .unwrap();
+    }
+
+    fn request(chunk: ChunkInfo) -> Request {
+        return Request {
+            index: chunk.piece_index.get(),
+            begin: chunk.offset,
+            length: chunk.size,
+        };
+    }
+
+    #[test]
+    fn interest_starts_false_and_requires_needed_remote_piece() {
+        let (mut live, mut receiver) = live_peer();
+        assert!(!live.peer_interested);
+        assert!(!live.local_interested);
+        live.update_interest(|_| true).unwrap();
+        live.bitfield = BF::from_boxed_slice(vec![0x80].into_boxed_slice());
+        live.update_interest(|index| index == 1).unwrap();
+        live.update_interest(|_| false).unwrap();
+        assert!(receiver.try_recv().is_err());
+        live.update_interest(|index| index == 0).unwrap();
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            WriterRequest::Message(Message::Interested)
+        ));
+        live.update_interest(|index| index == 0).unwrap();
+        assert!(receiver.try_recv().is_err());
+        live.update_interest(|_| false).unwrap();
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            WriterRequest::Message(Message::NotInterested)
+        ));
+        live.update_interest(|_| false).unwrap();
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn remote_not_interested_resets_only_remote_interest() {
+        let (mut live, mut receiver) = live_peer();
+        live.local_interested = true;
+        assert!(!live.set_peer_interested(true));
+        assert!(live.set_peer_interested(false));
+        assert!(!live.peer_interested);
+        assert!(live.local_interested);
+        assert!(!live.set_peer_interested(false));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancel_invalidates_every_duplicate_but_not_a_new_identical_request() {
+        let connection = CancellationToken::new();
+        let mut pending = PendingUploads::default();
+        let chunk = chunk();
+        let first = UploadRequestToken::new(&connection);
+        let duplicate = UploadRequestToken::new(&connection);
+        pending.register(chunk, first.clone());
+        pending.register(chunk, duplicate.clone());
+        pending.cancel(request(chunk));
+        let replacement = UploadRequestToken::new(&connection);
+        pending.register(chunk, replacement.clone());
+        assert!(first.is_cancelled());
+        assert!(duplicate.is_cancelled());
+        assert!(!replacement.is_cancelled());
+        first.finish();
+        duplicate.finish();
+        assert!(!replacement.is_finished());
+        pending.cancel(request(chunk));
+        assert!(replacement.is_cancelled());
+    }
+
+    #[test]
+    fn cancel_requires_all_three_fields_and_unknown_cancel_is_inert() {
+        let connection = CancellationToken::new();
+        let mut pending = PendingUploads::default();
+        let chunk = chunk();
+        pending.cancel(request(chunk));
+        let token = UploadRequestToken::new(&connection);
+        pending.register(chunk, token.clone());
+        for mismatch in [
+            Request {
+                index: 1,
+                ..request(chunk)
+            },
+            Request {
+                begin: 1,
+                ..request(chunk)
+            },
+            Request {
+                length: 1,
+                ..request(chunk)
+            },
+        ] {
+            pending.cancel(mismatch);
+            assert!(!token.is_cancelled());
+        }
+        connection.cancel();
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn completed_uploads_are_pruned_without_consuming_pending_replacements() {
+        let connection = CancellationToken::new();
+        let mut pending = PendingUploads::default();
+        let chunk = chunk();
+        let sent = UploadRequestToken::new(&connection);
+        pending.register(chunk, sent.clone());
+        sent.finish();
+        let replacement = UploadRequestToken::new(&connection);
+        pending.register(chunk, replacement.clone());
+        assert_eq!(pending.requests[&chunk].len(), 1);
+        pending.cancel(request(chunk));
+        assert!(!sent.is_cancelled());
+        assert!(replacement.is_cancelled());
+    }
 }

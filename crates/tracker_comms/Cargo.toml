@@ -31,3 +31,10 @@ librqbit-dualstack-sockets.workspace = true
 backon.workspace = true
 itertools.workspace = true
 serde_with.workspace = true
+hickory-proto = { version = "0.25", default-features = false, features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+ipconfig = "0.3"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }

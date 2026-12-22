@@ -1,14 +1,19 @@
 mod bprotocol;
+mod coordinator;
 mod dht;
 mod error;
+pub mod node_id;
 mod peer_store;
 mod persistence;
+#[cfg(test)]
+mod phase4_tests;
 mod routing_table;
 mod utils;
 
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use coordinator::{DhtCoordinator, DhtNodeConfig};
 pub use error::{Error, Result};
 
 pub use crate::dht::DhtStats;

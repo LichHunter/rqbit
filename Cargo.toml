@@ -14,6 +14,7 @@ members = [
     "crates/upnp",
     "crates/tracker_comms",
     "crates/upnp-serve",
+    "crates/protocol_test_support",
     "desktop/src-tauri",
 ]
 
@@ -31,6 +32,7 @@ default-members = [
     "crates/upnp",
     "crates/tracker_comms",
     "crates/upnp-serve",
+    "crates/protocol_test_support",
 ]
 
 [workspace.package]

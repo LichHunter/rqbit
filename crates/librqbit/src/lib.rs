@@ -88,6 +88,7 @@ pub use api::Api;
 pub use api_error::{ApiError, WithStatus, WithStatusError};
 pub use create_torrent_file::{CreateTorrentOptions, CreateTorrentResult, create_torrent};
 pub use dht;
+pub use dht::{DhtCoordinator, DhtNodeConfig};
 pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 pub use listen::{ListenerMode, ListenerOptions};
 pub use peer_connection::PeerConnectionOptions;
@@ -107,6 +108,10 @@ pub use clone_to_owned::CloneToOwned;
 pub use librqbit_core::magnet::*;
 pub use librqbit_core::peer_id::*;
 pub use librqbit_core::torrent_metainfo::*;
+pub use tracker_comms::{
+    ScrapeResponse, ScrapeStats, TrackerDnsResolver, TrackerExternalAddress, TrackerFailure,
+    TrackerRetry,
+};
 
 #[cfg(test)]
 mod tests;

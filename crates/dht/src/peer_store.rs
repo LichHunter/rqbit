@@ -130,12 +130,7 @@ impl PeerStore {
     }
 
     pub fn store_peer(&self, announce: &AnnouncePeer<ByteBufOwned>, mut addr: SocketAddr) -> bool {
-        // If the info_hash in announce is too far away from us, don't store it.
-        // If the token doesn't match, don't store it.
-        // If we are out of capacity, don't store it.
-        // Otherwise, store it.
-        if announce.info_hash.distance(&self.self_id) > self.max_distance {
-            trace!("peer store: info_hash too far to store");
+        if announce.implied_port == 0 && announce.port == 0 {
             return false;
         }
         if !self.tokens.read().iter().any(|t| {
@@ -195,6 +190,7 @@ impl PeerStore {
                             | (SocketAddr::V4(..), Want::V4 | Want::Both)
                     )
                 })
+                .take(20)
                 .map(|p| p.addr.into())
                 .collect();
         }

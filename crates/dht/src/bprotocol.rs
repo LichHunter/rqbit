@@ -19,6 +19,8 @@ use serde::{
     de::{IgnoredAny, Unexpected},
 };
 
+pub const MAX_DHT_PACKET_SIZE: usize = 1280;
+
 #[derive(Debug)]
 enum MessageType {
     Request,
@@ -168,6 +170,8 @@ struct RawMessage<BufT, Args = IgnoredAny, Resp = IgnoredAny> {
     version: Option<BufT>,
     #[serde(rename = "ip", skip_serializing_if = "Option::is_none")]
     ip: Option<CompactSocketAddr>,
+    #[serde(rename = "ro", skip_serializing_if = "Option::is_none")]
+    read_only: Option<bool>,
 }
 
 pub struct Node<A> {
@@ -357,6 +361,7 @@ pub struct PingRequest {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AnnouncePeer<BufT> {
     pub id: Id20,
+    #[serde(default)]
     pub implied_port: u8,
     pub info_hash: Id20,
     pub port: u16,
@@ -369,6 +374,7 @@ pub struct Message<BufT: ByteBufT> {
     pub transaction_id: BufT,
     pub version: Option<BufT>,
     pub ip: Option<SocketAddr>,
+    pub read_only: bool,
 }
 
 impl Message<ByteBufOwned> {
@@ -412,7 +418,19 @@ pub fn serialize_message<'a, W: Write, BufT: ByteBufT + From<&'a [u8]>>(
     ip: Option<SocketAddr>,
     kind: MessageKind<BufT>,
 ) -> crate::Result<()> {
+    serialize_message_with_read_only(writer, transaction_id, version, ip, kind, false)
+}
+
+pub fn serialize_message_with_read_only<'a, W: Write, BufT: ByteBufT + From<&'a [u8]>>(
+    writer: &mut W,
+    transaction_id: BufT,
+    version: Option<BufT>,
+    ip: Option<SocketAddr>,
+    kind: MessageKind<BufT>,
+    read_only: bool,
+) -> crate::Result<()> {
     let ip = ip.map(Compact);
+    let read_only = read_only.then_some(true);
     match kind {
         MessageKind::Error(e) => {
             let msg: RawMessage<BufT, (), ()> = RawMessage {
@@ -424,6 +442,7 @@ pub fn serialize_message<'a, W: Write, BufT: ByteBufT + From<&'a [u8]>>(
                 version,
                 ip,
                 arguments: None,
+                read_only: None,
             };
             Ok(bencode::bencode_serialize_to_writer(msg, writer)?)
         }
@@ -435,6 +454,7 @@ pub fn serialize_message<'a, W: Write, BufT: ByteBufT + From<&'a [u8]>>(
                 response: None,
                 method_name: Some(BufT::from(b"get_peers")),
                 arguments: Some(req),
+                read_only,
                 ip,
                 version,
             };
@@ -448,6 +468,7 @@ pub fn serialize_message<'a, W: Write, BufT: ByteBufT + From<&'a [u8]>>(
                 response: None,
                 method_name: Some(BufT::from(b"find_node")),
                 arguments: Some(req),
+                read_only,
                 ip,
                 version,
             };
@@ -459,6 +480,7 @@ pub fn serialize_message<'a, W: Write, BufT: ByteBufT + From<&'a [u8]>>(
                 transaction_id,
                 error: None,
                 response: Some(resp),
+                read_only: None,
                 method_name: None,
                 arguments: None,
                 ip,
@@ -474,6 +496,7 @@ pub fn serialize_message<'a, W: Write, BufT: ByteBufT + From<&'a [u8]>>(
                 response: None,
                 method_name: Some(BufT::from(b"ping")),
                 arguments: Some(ping),
+                read_only,
                 ip,
                 version,
             };
@@ -487,6 +510,7 @@ pub fn serialize_message<'a, W: Write, BufT: ByteBufT + From<&'a [u8]>>(
                 response: None,
                 method_name: Some(BufT::from(b"announce_peer")),
                 arguments: Some(announce),
+                read_only,
                 ip,
                 version,
             };
@@ -499,6 +523,10 @@ pub fn deserialize_message<'de, BufT>(buf: &'de [u8]) -> anyhow::Result<Message<
 where
     BufT: ByteBufT + Deserialize<'de>,
 {
+    anyhow::ensure!(
+        buf.len() <= MAX_DHT_PACKET_SIZE,
+        "DHT packet exceeds {MAX_DHT_PACKET_SIZE} bytes"
+    );
     let de: RawMessage<ByteBuf> = bencode::from_bytes(buf).map_err(|e| e.into_anyhow())?;
     match de.message_type {
         MessageType::Request => match (&de.arguments, &de.method_name, &de.response, &de.error) {
@@ -511,6 +539,7 @@ where
                         version: de.version,
                         ip: de.ip.map(|c| c.0),
                         kind: MessageKind::FindNodeRequest(de.arguments.unwrap()),
+                        read_only: de.read_only.unwrap_or(false),
                     })
                 }
                 b"get_peers" => {
@@ -521,6 +550,7 @@ where
                         version: de.version,
                         ip: de.ip.map(|c| c.0),
                         kind: MessageKind::GetPeersRequest(de.arguments.unwrap()),
+                        read_only: de.read_only.unwrap_or(false),
                     })
                 }
                 b"ping" => {
@@ -531,6 +561,7 @@ where
                         version: de.version,
                         ip: de.ip.map(|c| c.0),
                         kind: MessageKind::PingRequest(de.arguments.unwrap()),
+                        read_only: de.read_only.unwrap_or(false),
                     })
                 }
                 b"announce_peer" => {
@@ -541,6 +572,7 @@ where
                         version: de.version,
                         ip: de.ip.map(|c| c.0),
                         kind: MessageKind::AnnouncePeer(de.arguments.unwrap()),
+                        read_only: de.read_only.unwrap_or(false),
                     })
                 }
                 other => anyhow::bail!("unsupported method {:?}", ByteBuf(other)),
@@ -560,6 +592,7 @@ where
                     version: de.version,
                     ip: de.ip.map(|c| c.0),
                     kind: MessageKind::Response(de.response.unwrap()),
+                    read_only: de.read_only.unwrap_or(false),
                 })
             }
             _ => anyhow::bail!(
@@ -577,6 +610,7 @@ where
                     version: de.version,
                     ip: de.ip.map(|c| c.0),
                     kind: MessageKind::Error(de.error.unwrap()),
+                    read_only: de.read_only.unwrap_or(false),
                 })
             }
             _ => anyhow::bail!(
@@ -589,10 +623,418 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn announce_peer_without_optional_implied_port_uses_explicit_port() {
+        let wire = b"d1:ad2:id20:abcdefghij01234567899:info_hash20:0123456789abcdefghij4:porti6881e4:seedi1e5:token4:tokne1:q13:announce_peer1:t2:aa1:y1:qe";
+        let message = super::deserialize_message::<bencode::ByteBufOwned>(wire).unwrap();
+        let super::MessageKind::AnnouncePeer(announce) = message.kind else {
+            panic!("expected announce_peer");
+        };
+        assert_eq!(announce.implied_port, 0);
+        assert_eq!(announce.port, 6881);
+        assert_eq!(announce.token.as_ref(), b"tokn");
+    }
+
     use std::io::Write;
 
-    use crate::bprotocol::{self, Want};
-    use bencode::{ByteBuf, bencode_serialize_to_writer};
+    use crate::bprotocol::{self, MAX_DHT_PACKET_SIZE, MessageKind, Want};
+    use bencode::{ByteBuf, ByteBufOwned, bencode_serialize_to_writer};
+
+    const PING_QUERY: &[u8] = b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe";
+    const READ_ONLY_PING_QUERY: &[u8] =
+        b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping2:roi1e1:t2:aa1:y1:qe";
+    const READ_WRITE_PING_QUERY: &[u8] =
+        b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping2:roi0e1:t2:aa1:y1:qe";
+    const WANT_BOTH_FIND_NODE_QUERY: &[u8] = b"d1:ad2:id20:abcdefghij01234567896:target20:mnopqrstuvwxyz1234564:wantl2:n42:n6ee1:q9:find_node1:t2:aa1:y1:qe";
+    const WANT_FUTURE_GET_PEERS_QUERY: &[u8] = b"d1:ad2:id20:abcdefghij01234567899:info_hash20:mnopqrstuvwxyz1234564:wantl2:n66:future2:n42:n4ee1:q9:get_peers1:t2:aa1:y1:qe";
+    const READ_ONLY_ANNOUNCE_QUERY: &[u8] = b"d1:ad2:id20:abcdefghij012345678912:implied_porti1e9:info_hash20:mnopqrstuvwxyz1234564:porti6881e5:token8:aoeusnthe1:q13:announce_peer2:roi1e1:t2:aa1:y1:qe";
+    const IPV6_NODE_RESPONSE: &[u8] = b"d1:rd2:id20:abcdefghij01234567896:nodes638:ABCDEFGHIJKLMNOPQRST\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x1a\xe1e1:t2:aa1:y1:re";
+    const ERROR_RESPONSE: &[u8] = b"d1:eli203e14:Protocol Errore1:t2:aa1:y1:ee";
+    const COMPACT_NODE_V4: &[u8; 26] = b"ABCDEFGHIJKLMNOPQRST\x7f\x00\x00\x01\x1a\xe1";
+    const COMPACT_NODE_V6: &[u8; 38] = b"ABCDEFGHIJKLMNOPQRST\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x1a\xe1";
+    const COMPACT_PEER_V4: &[u8; 6] = b"\x7f\x00\x00\x01\x1a\xe1";
+    const COMPACT_PEER_V6: &[u8; 18] =
+        b"\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x1a\xe1";
+
+    fn response_with_field(field: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut packet = b"d1:rd2:id20:abcdefghij0123456789".to_vec();
+        write!(&mut packet, "{}:", field.len()).unwrap();
+        packet.extend_from_slice(field);
+        packet.extend_from_slice(value);
+        packet.extend_from_slice(b"e1:t2:aa1:y1:re");
+        packet
+    }
+
+    fn compact_response(field: &[u8], compact: &[u8]) -> Vec<u8> {
+        let mut value = Vec::new();
+        write!(&mut value, "{}:", compact.len()).unwrap();
+        value.extend_from_slice(compact);
+        response_with_field(field, &value)
+    }
+
+    fn with_top_level_ro(packet: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut result = packet[..packet.len() - 1].to_vec();
+        result.extend_from_slice(b"2:ro");
+        result.extend_from_slice(value);
+        result.push(b'e');
+        result
+    }
+
+    fn assert_invalid_packet(packet: &[u8]) {
+        assert!(
+            bprotocol::deserialize_message::<ByteBuf>(packet).is_err(),
+            "accepted invalid borrowed packet: {packet:?}"
+        );
+        assert!(
+            bprotocol::deserialize_message::<ByteBufOwned>(packet).is_err(),
+            "accepted invalid owned packet: {packet:?}"
+        );
+    }
+
+    #[test]
+    fn read_only_named_wire_fixtures() {
+        for (packet, expected) in [
+            (PING_QUERY, false),
+            (READ_WRITE_PING_QUERY, false),
+            (READ_ONLY_PING_QUERY, true),
+        ] {
+            let borrowed = bprotocol::deserialize_message::<ByteBuf>(packet).unwrap();
+            let owned = bprotocol::deserialize_message::<ByteBufOwned>(packet).unwrap();
+            assert_eq!(borrowed.read_only, expected);
+            assert_eq!(owned.read_only, expected);
+            assert!(matches!(borrowed.kind, MessageKind::PingRequest(_)));
+        }
+    }
+
+    #[test]
+    fn read_only_rejects_non_boolean_integers_and_other_types() {
+        for value in [
+            &b"i-1e"[..],
+            b"i2e",
+            b"i255e",
+            b"i256e",
+            b"i9223372036854775807e",
+            b"i18446744073709551616e",
+            b"1:1",
+            b"0:",
+            b"le",
+            b"de",
+        ] {
+            for packet in [PING_QUERY, IPV6_NODE_RESPONSE, ERROR_RESPONSE] {
+                assert_invalid_packet(&with_top_level_ro(packet, value));
+            }
+        }
+    }
+
+    #[test]
+    fn read_only_propagates_through_every_message_kind() {
+        for packet in [
+            PING_QUERY,
+            WANT_BOTH_FIND_NODE_QUERY,
+            WANT_FUTURE_GET_PEERS_QUERY,
+            READ_ONLY_ANNOUNCE_QUERY,
+            IPV6_NODE_RESPONSE,
+            ERROR_RESPONSE,
+        ] {
+            let packet = if packet == READ_ONLY_ANNOUNCE_QUERY {
+                packet.to_vec()
+            } else {
+                with_top_level_ro(packet, b"i1e")
+            };
+            assert!(
+                bprotocol::deserialize_message::<ByteBuf>(&packet)
+                    .unwrap()
+                    .read_only
+            );
+            assert!(
+                bprotocol::deserialize_message::<ByteBufOwned>(&packet)
+                    .unwrap()
+                    .read_only
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_serialization_is_query_only_and_default_bytes_are_unchanged() {
+        for packet in [
+            PING_QUERY,
+            WANT_BOTH_FIND_NODE_QUERY,
+            WANT_FUTURE_GET_PEERS_QUERY,
+            READ_ONLY_ANNOUNCE_QUERY,
+            IPV6_NODE_RESPONSE,
+            ERROR_RESPONSE,
+        ] {
+            for read_only in [false, true] {
+                let message = bprotocol::deserialize_message::<ByteBuf>(packet).unwrap();
+                let is_query = matches!(
+                    message.kind,
+                    MessageKind::PingRequest(_)
+                        | MessageKind::FindNodeRequest(_)
+                        | MessageKind::GetPeersRequest(_)
+                        | MessageKind::AnnouncePeer(_)
+                );
+                let mut serialized = Vec::new();
+                bprotocol::serialize_message_with_read_only(
+                    &mut serialized,
+                    message.transaction_id,
+                    message.version,
+                    message.ip,
+                    message.kind,
+                    read_only,
+                )
+                .unwrap();
+                let decoded = bprotocol::deserialize_message::<ByteBuf>(&serialized).unwrap();
+                assert_eq!(decoded.read_only, is_query && read_only);
+                let raw: super::RawMessage<ByteBuf> = bencode::from_bytes(&serialized).unwrap();
+                assert_eq!(raw.read_only, (is_query && read_only).then_some(true));
+                if !read_only {
+                    let message = bprotocol::deserialize_message::<ByteBuf>(packet).unwrap();
+                    let mut legacy = Vec::new();
+                    bprotocol::serialize_message(
+                        &mut legacy,
+                        message.transaction_id,
+                        message.version,
+                        message.ip,
+                        message.kind,
+                    )
+                    .unwrap();
+                    assert_eq!(serialized, legacy);
+                }
+            }
+        }
+        let message = bprotocol::deserialize_message::<ByteBuf>(PING_QUERY).unwrap();
+        let mut serialized = Vec::new();
+        bprotocol::serialize_message_with_read_only(
+            &mut serialized,
+            message.transaction_id,
+            None,
+            None,
+            message.kind,
+            true,
+        )
+        .unwrap();
+        assert_eq!(serialized, READ_ONLY_PING_QUERY);
+    }
+
+    #[test]
+    fn read_only_owned_serialization_preserves_version_and_ip() {
+        let mut message = bprotocol::deserialize_message::<ByteBufOwned>(PING_QUERY).unwrap();
+        message.version = Some(ByteBufOwned::from(&b"rq04"[..]));
+        message.ip = Some("[2001:db8::2]:6882".parse().unwrap());
+        let mut serialized = Vec::new();
+        bprotocol::serialize_message_with_read_only(
+            &mut serialized,
+            message.transaction_id,
+            message.version,
+            message.ip,
+            message.kind,
+            true,
+        )
+        .unwrap();
+        let decoded = bprotocol::deserialize_message::<ByteBufOwned>(&serialized).unwrap();
+        assert!(decoded.read_only);
+        assert_eq!(decoded.version.unwrap().as_ref(), b"rq04");
+        assert_eq!(decoded.ip, Some("[2001:db8::2]:6882".parse().unwrap()));
+    }
+
+    #[test]
+    fn want_named_wire_fixtures_keep_unknown_strings_forward_compatible() {
+        let message = bprotocol::deserialize_message::<ByteBuf>(WANT_BOTH_FIND_NODE_QUERY).unwrap();
+        let MessageKind::FindNodeRequest(request) = message.kind else {
+            panic!("expected find_node query");
+        };
+        assert_eq!(request.want, Some(Want::Both));
+        let message =
+            bprotocol::deserialize_message::<ByteBuf>(WANT_FUTURE_GET_PEERS_QUERY).unwrap();
+        let MessageKind::GetPeersRequest(request) = message.kind else {
+            panic!("expected get_peers query");
+        };
+        assert_eq!(request.want, Some(Want::Both));
+        for (wire, expected) in [
+            (&b"le"[..], Want::None),
+            (b"l2:n4e", Want::V4),
+            (b"l2:n6e", Want::V6),
+            (b"l6:futuree", Want::None),
+            (b"l2:n66:future2:n4e", Want::Both),
+        ] {
+            assert_eq!(bencode::from_bytes::<Want>(wire).unwrap(), expected);
+        }
+        assert!(bencode::from_bytes::<Want>(b"li4ee").is_err());
+    }
+
+    #[test]
+    fn ipv6_nodes_named_wire_fixture_and_mixed_nodes_roundtrip() {
+        test_deserialize_then_serialize(IPV6_NODE_RESPONSE, "ipv6_node_response");
+        for (field, compact, expected_addr) in [
+            (&b"nodes"[..], &COMPACT_NODE_V4[..], "127.0.0.1:6881"),
+            (&b"nodes6"[..], &COMPACT_NODE_V6[..], "[2001:db8::1]:6881"),
+        ] {
+            let compact = compact.repeat(2);
+            let packet = compact_response(field, &compact);
+            let message = bprotocol::deserialize_message::<ByteBuf>(&packet).unwrap();
+            let MessageKind::Response(response) = message.kind else {
+                panic!("expected node response");
+            };
+            let nodes: Vec<_> = if field == b"nodes" {
+                response
+                    .nodes
+                    .unwrap()
+                    .iter()
+                    .map(|node| node.as_socketaddr())
+                    .collect()
+            } else {
+                response
+                    .nodes6
+                    .unwrap()
+                    .iter()
+                    .map(|node| node.as_socketaddr())
+                    .collect()
+            };
+            assert_eq!(nodes.len(), 2);
+            for node in nodes {
+                assert_eq!(
+                    node.addr,
+                    expected_addr.parse::<std::net::SocketAddr>().unwrap()
+                );
+                assert_eq!(node.id.0, *b"ABCDEFGHIJKLMNOPQRST");
+            }
+        }
+        let mut packet = b"d1:rd2:id20:abcdefghij01234567895:nodes26:".to_vec();
+        packet.extend_from_slice(COMPACT_NODE_V4);
+        packet.extend_from_slice(b"6:nodes638:");
+        packet.extend_from_slice(COMPACT_NODE_V6);
+        packet.extend_from_slice(b"e1:t2:aa1:y1:re");
+        test_deserialize_then_serialize(&packet, "dual_stack_node_response");
+    }
+
+    #[test]
+    fn compact_nodes_reject_every_partial_record_and_wrong_wire_type() {
+        for (field, record_length) in [(&b"nodes"[..], 26), (&b"nodes6"[..], 38)] {
+            for length in 0..=2 * record_length + 1 {
+                let packet = compact_response(field, &vec![0; length]);
+                if length % record_length == 0 {
+                    bprotocol::deserialize_message::<ByteBuf>(&packet).unwrap();
+                } else {
+                    assert_invalid_packet(&packet);
+                }
+            }
+            for invalid in [&b"i26e"[..], b"le", b"de"] {
+                assert_invalid_packet(&response_with_field(field, invalid));
+            }
+        }
+    }
+
+    #[test]
+    fn compact_peer_values_accept_hybrid_families_in_either_order() {
+        for peers in [
+            [&COMPACT_PEER_V4[..], &COMPACT_PEER_V6[..]],
+            [&COMPACT_PEER_V6[..], &COMPACT_PEER_V4[..]],
+        ] {
+            let mut values = b"l".to_vec();
+            for peer in peers {
+                write!(&mut values, "{}:", peer.len()).unwrap();
+                values.extend_from_slice(peer);
+            }
+            values.push(b'e');
+            let packet = response_with_field(b"values", &values);
+            let message = bprotocol::deserialize_message::<ByteBuf>(&packet).unwrap();
+            let MessageKind::Response(response) = message.kind else {
+                panic!("expected peer response");
+            };
+            let values = response.values.unwrap();
+            assert_eq!(values.len(), 2);
+            for (value, peer) in values.iter().zip(peers) {
+                assert_eq!(super::CompactSerialize::as_slice(&value.0).as_ref(), peer);
+            }
+            test_deserialize_then_serialize(&packet, "hybrid_peer_response");
+        }
+        bprotocol::deserialize_message::<ByteBuf>(&response_with_field(b"values", b"le")).unwrap();
+    }
+
+    #[test]
+    fn compact_peer_values_reject_invalid_lengths_and_wire_types() {
+        for length in 0..=38 {
+            let mut values = b"l".to_vec();
+            write!(&mut values, "{length}:").unwrap();
+            values.resize(values.len() + length, 0);
+            values.push(b'e');
+            let packet = response_with_field(b"values", &values);
+            if matches!(length, 6 | 18) {
+                bprotocol::deserialize_message::<ByteBuf>(&packet).unwrap();
+            } else {
+                assert_invalid_packet(&packet);
+            }
+        }
+        for invalid in [&b"6:abcdef"[..], b"li6ee", b"llee", b"de"] {
+            assert_invalid_packet(&response_with_field(b"values", invalid));
+        }
+        assert_invalid_packet(&compact_response(b"nodes", COMPACT_NODE_V6));
+        assert_invalid_packet(&compact_response(b"nodes6", COMPACT_NODE_V4));
+    }
+
+    #[test]
+    fn error_named_wire_fixture_requires_exact_code_and_description_pair() {
+        test_deserialize_then_serialize(ERROR_RESPONSE, "protocol_error_response");
+        for error in [
+            &b"le"[..],
+            b"li203ee",
+            b"li203e3:badi0ee",
+            b"l3:bad3:bade",
+            b"li203ei0ee",
+            b"li2147483648e3:bade",
+        ] {
+            let mut packet = b"d1:e".to_vec();
+            packet.extend_from_slice(error);
+            packet.extend_from_slice(b"1:t2:aa1:y1:ee");
+            assert_invalid_packet(&packet);
+        }
+    }
+
+    #[test]
+    fn packet_size_accepts_exact_boundary_and_rejects_oversize_before_decode() {
+        let mut boundary_packet = None;
+        for payload_length in 0..=MAX_DHT_PACKET_SIZE {
+            let mut packet = PING_QUERY[..PING_QUERY.len() - 1].to_vec();
+            write!(&mut packet, "1:z{payload_length}:").unwrap();
+            packet.resize(packet.len() + payload_length, b'x');
+            packet.push(b'e');
+            if packet.len() == MAX_DHT_PACKET_SIZE {
+                boundary_packet = Some(packet);
+                break;
+            }
+        }
+        let packet = boundary_packet.expect("exactly bounded wire fixture");
+        assert_eq!(packet.len(), MAX_DHT_PACKET_SIZE);
+        bprotocol::deserialize_message::<ByteBuf>(&packet).unwrap();
+        bprotocol::deserialize_message::<ByteBufOwned>(&packet).unwrap();
+        let mut oversized = packet[..packet.len() - 1].to_vec();
+        oversized.extend_from_slice(b"1:k0:e");
+        assert_invalid_packet(&oversized);
+        let invalid_oversized = vec![b'x'; MAX_DHT_PACKET_SIZE + 1];
+        let error = bprotocol::deserialize_message::<ByteBuf>(&invalid_oversized).unwrap_err();
+        assert!(error.to_string().contains("1280"));
+    }
+
+    #[test]
+    fn packet_rejects_truncation_trailing_bytes_and_malformed_envelopes() {
+        for packet in [READ_ONLY_PING_QUERY, IPV6_NODE_RESPONSE, ERROR_RESPONSE] {
+            for length in 0..packet.len() {
+                assert_invalid_packet(&packet[..length]);
+            }
+            let mut trailing = packet.to_vec();
+            trailing.push(b'e');
+            assert_invalid_packet(&trailing);
+        }
+        for invalid in [
+            &b"d1:t2:aa1:y1:xe"[..],
+            b"d1:q4:ping1:t2:aa1:y1:qe",
+            b"d1:ad2:id20:abcdefghij0123456789e1:t2:aa1:y1:qe",
+            b"d1:rd2:id20:abcdefghij0123456789e1:eli203e3:bade1:t2:aa1:y1:re",
+            b"d1:rd2:id20:abcdefghij0123456789e1:t2:aa1:y1:ee",
+        ] {
+            assert_invalid_packet(invalid);
+        }
+    }
 
     // Dumped with wireshark.
     const FIND_NODE_REQUEST: &[u8] =
@@ -633,7 +1075,9 @@ mod tests {
             transaction_id,
             version,
             ip,
+            read_only,
         } = dbg!(bprotocol::deserialize_message::<ByteBuf>(data).unwrap());
+        assert!(!read_only);
         let mut buf = Vec::new();
         bprotocol::serialize_message(&mut buf, transaction_id, version, ip, kind).unwrap();
 

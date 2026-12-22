@@ -1,8 +1,10 @@
+#![allow(clippy::needless_return)]
+
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     io::Read,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -46,7 +48,10 @@ use bencode::bencode_serialize_to_writer;
 use buffers::{ByteBuf, ByteBufOwned};
 use bytes::Bytes;
 use clone_to_owned::CloneToOwned;
-use dht::{Dht, DhtBuilder, DhtConfig, DhtPersistenceConfig, Id20, PersistentDht, dht_listen_addr};
+use dht::{
+    Dht, DhtBuilder, DhtConfig, DhtCoordinator, DhtNodeConfig, DhtPersistenceConfig, Id20,
+    PersistentDht, dht_listen_addr,
+};
 use futures::{
     FutureExt, Stream, StreamExt, TryFutureExt,
     future::BoxFuture,
@@ -70,7 +75,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
-use tracker_comms::{TrackerComms, UdpTrackerClient};
+use tracker_comms::{
+    ScrapeResponse, TrackerClient, TrackerComms, TrackerControl, TrackerDnsResolver,
+    TrackerExternalAddress, TrackerMessage, TrackerPolicy, TrackerRoute, TrackerSet,
+    UdpTrackerClient,
+};
 
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
@@ -108,6 +117,11 @@ pub struct Session {
     // Core state and services
     pub(crate) db: RwLock<SessionDatabase>,
     next_id: AtomicUsize,
+    torrent_add_locks: RwLock<HashMap<Id20, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    tracker_tiers: RwLock<HashMap<Id20, Vec<Vec<url::Url>>>>,
+    private_tracker_peers: RwLock<HashMap<Id20, HashSet<SocketAddr>>>,
+    tracker_controls: RwLock<HashMap<Id20, TrackerControl>>,
+    disabled_torrent_trackers: RwLock<HashSet<Id20>>,
     pub(crate) bitv_factory: Arc<dyn BitVFactory>,
     spawner: BlockingSpawner,
 
@@ -116,9 +130,11 @@ pub struct Session {
     announce_port: Option<u16>,
     listen_addr: Option<SocketAddr>,
     dht: Option<Dht>,
+    dht_coordinator: Option<Arc<DhtCoordinator>>,
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
-    udp_tracker_client: UdpTrackerClient,
+    tracker_client: TrackerClient,
+    tracker_external_addresses: RwLock<Vec<TrackerExternalAddress>>,
     disable_trackers: bool,
 
     // Lifecycle management
@@ -149,6 +165,7 @@ pub struct Session {
     #[cfg(feature = "disable-upload")]
     _disable_upload: bool,
     pub ipv4_only: bool,
+
     pub peer_limit: Option<usize>,
     client_name_and_version: String,
 }
@@ -200,13 +217,15 @@ fn compute_only_files(
         (Some(_), Some(_)) => {
             bail!("only_files and only_files_regex are mutually exclusive");
         }
-        (Some(only_files), None) => {
+        (Some(mut only_files), None) => {
             let total_files = info.iter_file_lengths().count();
             for id in only_files.iter().copied() {
                 if id >= total_files {
                     bail!("file id {} is out of range", id);
                 }
             }
+            only_files.sort_unstable();
+            only_files.dedup();
             Ok(Some(only_files))
         }
         (None, Some(filename_re)) => {
@@ -223,6 +242,16 @@ fn compute_only_files(
         }
         (None, None) => Ok(None),
     }
+}
+
+fn union_file_selection(
+    current: Option<Vec<usize>>,
+    additional: Option<Vec<usize>>,
+    total_files: usize,
+) -> Option<HashSet<usize>> {
+    let mut selected: HashSet<usize> = current?.into_iter().collect();
+    selected.extend(additional.unwrap_or_else(|| (0..total_files).collect()));
+    return Some(selected);
 }
 
 fn merge_two_optional_streams<T>(
@@ -242,6 +271,10 @@ fn merge_two_optional_streams<T>(
 // Serialize/deserialize is for Tauri.
 #[derive(Default, Serialize, Deserialize)]
 pub struct AddTorrentOptions {
+    #[serde(default)]
+    pub enable_fast: bool,
+    #[serde(default)]
+    pub super_seeding: bool,
     /// Start in paused state.
     #[serde(default)]
     pub paused: bool,
@@ -419,6 +452,7 @@ pub struct SessionOptions {
     /// DHT configuration. Set to None to disable DHT entirely.
     /// Defaults to DHT enabled with persistence.
     pub dht: Option<DhtSessionConfig>,
+    pub dht_nodes: Option<Vec<DhtNodeConfig>>,
 
     /// What network device to bind to for DHT, BT-UDP, BT-TCP, trackers and LSD.
     /// On OSX will use IP(V6)_BOUND_IF, on Linux will use SO_BINDTODEVICE.
@@ -476,6 +510,9 @@ pub struct SessionOptions {
     /// Force IPv4 only.
     pub ipv4_only: bool,
 
+    pub tracker_bind_addresses: Vec<IpAddr>,
+    pub tracker_dns_resolver: Option<TrackerDnsResolver>,
+
     /// Override the client name and version used in User-Agent headers and
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
@@ -485,6 +522,7 @@ impl Default for SessionOptions {
     fn default() -> Self {
         Self {
             dht: Some(DhtSessionConfig::default()),
+            dht_nodes: None,
             bind_device_name: None,
             disable_trackers: false,
             fastresume: false,
@@ -506,6 +544,8 @@ impl Default for SessionOptions {
             disable_upload: false,
             disable_local_service_discovery: false,
             ipv4_only: false,
+            tracker_bind_addresses: Vec::new(),
+            tracker_dns_resolver: None,
             client_name_and_version: None,
         }
     }
@@ -543,6 +583,7 @@ struct InternalAddResult {
     info_hash: Id20,
     metadata: Option<TorrentMetadata>,
     trackers: Vec<url::Url>,
+    tracker_tiers: Vec<Vec<url::Url>>,
     name: Option<String>,
 }
 
@@ -603,7 +644,21 @@ impl Session {
                 None
             };
 
-            let dht = if let Some(dht_config) = opts.dht.take() {
+            let dht_coordinator = match opts.dht_nodes.take() {
+                Some(nodes) => {
+                    if opts.ipv4_only && nodes.iter().any(|node| node.listen_addr.is_ipv6()) {
+                        bail!("IPv6 DHT sources are disabled by IPv4-only policy");
+                    }
+                    Some(
+                        DhtCoordinator::new(nodes, bind_device.clone(), token.child_token())
+                            .await?,
+                    )
+                }
+                None => None,
+            };
+            let dht = if dht_coordinator.is_some() {
+                None
+            } else if let Some(dht_config) = opts.dht.take() {
                 let dht = if let Some(persistence_config) = dht_config.persistence {
                     PersistentDht::create(
                         persistence_config,
@@ -703,26 +758,36 @@ impl Session {
                 .client_name_and_version
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
-            let reqwest_client = {
-                let builder = if let Some(proxy_url) = proxy_url {
+            let tracker_resolver = match opts.tracker_dns_resolver.clone() {
+                Some(resolver) => resolver,
+                None => TrackerDnsResolver::system(bind_device.clone(), opts.ipv4_only)?,
+            };
+            let build_http_client = |source: Option<IpAddr>| -> anyhow::Result<reqwest::Client> {
+                #[allow(unused_mut)]
+                let mut builder = if let Some(proxy_url) = proxy_url {
                     let proxy = reqwest::Proxy::all(proxy_url)
                         .context("error creating socks5 proxy for HTTP")?;
                     reqwest::Client::builder().proxy(proxy)
                 } else {
-                    #[allow(unused_mut)]
-                    let mut b = reqwest::Client::builder();
-                    #[cfg(not(windows))]
-                    if let Some(bd) = opts.bind_device_name.as_ref() {
-                        b = b.interface(bd);
-                    }
-                    b
+                    reqwest::Client::builder()
                 };
+                #[cfg(not(windows))]
+                if let Some(device) = opts.bind_device_name.as_ref() {
+                    builder = builder.interface(device);
+                }
 
-                builder
+                let builder = builder.dns_resolver(Arc::new(tracker_resolver.clone()));
+                let builder = if let Some(source) = source {
+                    builder.local_address(source)
+                } else {
+                    builder
+                };
+                return builder
                     .user_agent(&client_name_and_version)
                     .build()
-                    .context("error building HTTP(S) client")?
+                    .context("error building HTTP(S) client");
             };
+            let reqwest_client = build_http_client(None)?;
 
             let stream_connector = Arc::new(
                 StreamConnector::new(StreamConnectorArgs {
@@ -762,6 +827,46 @@ impl Session {
                 .await
                 .context("error creating UDP tracker client")?;
 
+            let mut tracker_routes = Vec::new();
+            let tracker_sources = if opts.tracker_bind_addresses.is_empty() {
+                listen_result
+                    .as_ref()
+                    .map(|listener| listener.addr.ip())
+                    .filter(|source| !source.is_unspecified())
+                    .into_iter()
+                    .collect()
+            } else {
+                opts.tracker_bind_addresses.clone()
+            };
+            for source in tracker_sources {
+                anyhow::ensure!(
+                    !source.is_unspecified()
+                        && !source.is_multicast()
+                        && !matches!(source, IpAddr::V4(address) if address.is_broadcast()),
+                    "invalid tracker source address"
+                );
+                anyhow::ensure!(
+                    !opts.ipv4_only || source.is_ipv4(),
+                    "IPv6 tracker source excluded by IPv4-only policy"
+                );
+                if tracker_routes
+                    .iter()
+                    .any(|route: &TrackerRoute| route.source == Some(source))
+                {
+                    continue;
+                }
+                tracker_routes.push(TrackerRoute {
+                    source: Some(source),
+                    http: build_http_client(Some(source))?,
+                    udp: UdpTrackerClient::new_bound(token.clone(), bind_device.as_ref(), source)
+                        .await?,
+                });
+            }
+            let tracker_client = TrackerClient::new(reqwest_client.clone(), udp_tracker_client)
+                .with_routes(tracker_routes)
+                .with_resolver(tracker_resolver)
+                .with_ipv4_only(opts.ipv4_only);
+
             let lsd = {
                 if opts.disable_local_service_discovery {
                     None
@@ -782,10 +887,16 @@ impl Session {
                 bitv_factory,
                 peer_id,
                 dht,
+                dht_coordinator,
                 peer_opts,
                 spawner: spawner.clone(),
                 output_folder: default_output_folder,
                 next_id: AtomicUsize::new(0),
+                torrent_add_locks: RwLock::new(HashMap::new()),
+                tracker_tiers: RwLock::new(HashMap::new()),
+                private_tracker_peers: RwLock::new(HashMap::new()),
+                tracker_controls: RwLock::new(HashMap::new()),
+                disabled_torrent_trackers: RwLock::new(HashSet::new()),
                 db: RwLock::new(Default::default()),
                 _cancellation_token_drop_guard: token.clone().drop_guard(),
                 cancellation_token: token,
@@ -799,7 +910,8 @@ impl Session {
                 concurrent_initialize_semaphore: Arc::new(tokio::sync::Semaphore::new(
                     opts.concurrent_init_limit.unwrap_or(3),
                 )),
-                udp_tracker_client,
+                tracker_client,
+                tracker_external_addresses: RwLock::new(Vec::new()),
                 ratelimits: Limits::new(opts.ratelimits),
                 ipv4_only: opts.ipv4_only,
                 trackers: opts.trackers,
@@ -1002,10 +1114,12 @@ impl Session {
                         }
                     }
                 },
-                Some(Ok((live, checked))) = futs.next(), if !futs.is_empty() => {
-                    let (addr, kind) = (checked.addr, checked.kind);
-                    if let Err(e) = live.add_incoming_peer(checked) {
-                        warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");
+                Some(result) = futs.next(), if !futs.is_empty() => {
+                    if let Ok((live, checked)) = result {
+                        let (addr, kind) = (checked.addr, checked.kind);
+                        if let Err(e) = live.add_incoming_peer(checked) {
+                            warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");
+                        }
                     }
                 },
             }
@@ -1022,6 +1136,65 @@ impl Session {
 
     pub fn get_dht(&self) -> Option<&Dht> {
         self.dht.as_ref()
+    }
+
+    pub fn get_dht_nodes(&self) -> Vec<Dht> {
+        return self
+            .dht_coordinator
+            .as_ref()
+            .map(|coordinator| coordinator.nodes())
+            .unwrap_or_else(|| self.dht.iter().cloned().collect());
+    }
+
+    pub async fn add_dht_node(&self, config: DhtNodeConfig) -> anyhow::Result<SocketAddr> {
+        if self.ipv4_only && config.listen_addr.is_ipv6() {
+            bail!("IPv6 DHT sources are disabled by IPv4-only policy");
+        }
+        return self
+            .dht_coordinator
+            .as_ref()
+            .context("multi-address DHT is not configured")?
+            .add_node(config)
+            .await;
+    }
+
+    pub fn remove_dht_node(&self, address: SocketAddr) -> bool {
+        return self
+            .dht_coordinator
+            .as_ref()
+            .is_some_and(|coordinator| coordinator.remove_node(address));
+    }
+
+    pub(crate) fn dht_port_for(&self, address: std::net::IpAddr) -> Option<u16> {
+        return self
+            .get_dht_nodes()
+            .iter()
+            .find(|node| {
+                let source = node.listen_addr();
+                !node.is_read_only()
+                    && (source.ip().is_unspecified() || source.is_ipv4() == address.is_ipv4())
+            })
+            .map(|node| node.listen_addr().port());
+    }
+
+    pub(crate) async fn bootstrap_dht_candidate(&self, address: SocketAddr) -> anyhow::Result<()> {
+        if self.ipv4_only && address.is_ipv6() {
+            bail!("IPv6 DHT destinations are disabled by IPv4-only policy");
+        }
+        let mut requests = FuturesUnordered::new();
+        for node in self.get_dht_nodes() {
+            if node.listen_addr().ip().is_unspecified()
+                || node.listen_addr().is_ipv4() == address.is_ipv4()
+            {
+                requests.push(async move { node.add_bootstrap_node(address).await });
+            }
+        }
+        while let Some(result) = requests.next().await {
+            if result.is_ok() {
+                return Ok(());
+            }
+        }
+        bail!("no configured DHT node reached the candidate");
     }
 
     fn merge_peer_opts(&self, other: Option<PeerConnectionOptions>) -> PeerConnectionOptions {
@@ -1057,6 +1230,13 @@ impl Session {
 
     /// Stop the session and all managed tasks.
     pub async fn stop(&self) {
+        let controls: Vec<_> = self
+            .tracker_controls
+            .write()
+            .drain()
+            .map(|(_, control)| control)
+            .collect();
+        futures::future::join_all(controls.iter().map(TrackerControl::stop)).await;
         let torrents = self
             .db
             .read()
@@ -1070,8 +1250,6 @@ impl Session {
             }
         }
         self.cancellation_token.cancel();
-        // this sucks, but hopefully will be enough
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
     /// Run a callback given the currently managed torrents.
@@ -1105,13 +1283,15 @@ impl Session {
                         }
                     }
 
+                    let trackers: Vec<url::Url> = magnet
+                        .trackers
+                        .into_iter()
+                        .filter_map(|tracker| url::Url::parse(&tracker).ok())
+                        .collect();
                     InternalAddResult {
                         info_hash,
-                        trackers: magnet
-                            .trackers
-                            .into_iter()
-                            .filter_map(|t| url::Url::parse(&t).ok())
-                            .collect(),
+                        tracker_tiers: vec![trackers.clone()],
+                        trackers,
                         metadata: None,
                         name: magnet.name,
                     }
@@ -1134,21 +1314,81 @@ impl Session {
                         }
                     };
 
-                    let mut trackers = torrent
-                        .meta
-                        .iter_announce()
-                        .unique()
-                        .filter_map(|tracker| match std::str::from_utf8(tracker.as_ref()) {
-                            Ok(url) => Some(url.to_owned()),
-                            Err(_) => {
-                                warn!("cannot parse tracker url as utf-8, ignoring");
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    if let Some(custom_trackers) = opts.trackers.clone() {
-                        trackers.extend(custom_trackers);
+                    if !opts.list_only
+                        && !torrent.meta.info.data.private
+                        && !self.get_dht_nodes().is_empty()
+                    {
+                        let nodes = torrent
+                            .meta
+                            .nodes
+                            .iter()
+                            .map(|(host, port)| {
+                                (String::from_utf8_lossy(host.as_ref()).into_owned(), *port)
+                            })
+                            .collect::<Vec<_>>();
+                        let session = self.clone();
+                        self.spawn(
+                            debug_span!("metainfo_dht_bootstrap"),
+                            "metainfo_dht_bootstrap",
+                            async move {
+                                let mut requests = FuturesUnordered::new();
+                                for (host, port) in nodes {
+                                    let session = session.clone();
+                                    requests.push(async move {
+                                        if let Ok(addresses) =
+                                            tokio::net::lookup_host((host.as_str(), port)).await
+                                        {
+                                            for address in addresses.take(16) {
+                                                let _ =
+                                                    session.bootstrap_dht_candidate(address).await;
+                                            }
+                                        }
+                                    });
+                                }
+                                while requests.next().await.is_some() {}
+                                Ok(())
+                            },
+                        );
                     }
+
+                    let parse_tracker = |tracker: &[u8]| {
+                        return std::str::from_utf8(tracker)
+                            .ok()
+                            .and_then(|tracker| url::Url::parse(tracker).ok());
+                    };
+                    let mut tracker_tiers: Vec<Vec<url::Url>> =
+                        if torrent.meta.announce_list.iter().flatten().next().is_some() {
+                            torrent
+                                .meta
+                                .announce_list
+                                .iter()
+                                .map(|tier| {
+                                    return tier
+                                        .iter()
+                                        .filter_map(|tracker| parse_tracker(tracker.as_ref()))
+                                        .unique()
+                                        .collect();
+                                })
+                                .filter(|tier: &Vec<url::Url>| !tier.is_empty())
+                                .collect()
+                        } else {
+                            torrent
+                                .meta
+                                .announce
+                                .as_ref()
+                                .and_then(|tracker| parse_tracker(tracker.as_ref()))
+                                .map(|tracker| vec![vec![tracker]])
+                                .unwrap_or_default()
+                        };
+                    if let Some(custom_trackers) = opts.trackers.clone() {
+                        tracker_tiers.push(
+                            custom_trackers
+                                .iter()
+                                .filter_map(|tracker| url::Url::parse(tracker).ok())
+                                .collect(),
+                        );
+                    }
+                    let trackers = tracker_tiers.iter().flatten().cloned().unique().collect();
 
                     InternalAddResult {
                         info_hash: torrent.meta.info_hash,
@@ -1157,10 +1397,8 @@ impl Session {
                             torrent.torrent_bytes,
                             torrent.meta.info.raw_bytes.0,
                         )?),
-                        trackers: trackers
-                            .iter()
-                            .filter_map(|t| url::Url::parse(t).ok())
-                            .collect(),
+                        trackers,
+                        tracker_tiers,
                         name: None,
                     }
                 }
@@ -1224,10 +1462,63 @@ impl Session {
             info_hash,
             metadata,
             trackers,
+            tracker_tiers,
             name,
         } = add_res;
 
+        let add_lock = {
+            let mut locks = self.torrent_add_locks.write();
+            locks.retain(|_, lock| lock.strong_count() != 0);
+            if let Some(lock) = locks.get(&info_hash).and_then(std::sync::Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(info_hash, Arc::downgrade(&lock));
+                lock
+            }
+        };
+        let _add_guard = add_lock.lock().await;
+        if !opts.list_only
+            && let Some(handle) = self.get(TorrentIdOrHash::Hash(info_hash))
+        {
+            let metadata = handle
+                .metadata
+                .load_full()
+                .context("missing managed metadata")?;
+            let additional = compute_only_files(
+                &metadata.info,
+                opts.only_files,
+                opts.only_files_regex,
+                false,
+            )?;
+            if let Some(selected) =
+                union_file_selection(handle.only_files(), additional, metadata.file_infos.len())
+            {
+                handle.wait_until_initialized().await?;
+                self.update_only_files(&handle, &selected).await?;
+            }
+            return Ok(AddTorrentResponse::AlreadyManaged(handle.id(), handle));
+        }
+
         let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
+        self.tracker_tiers.write().insert(
+            info_hash,
+            if opts.disable_trackers {
+                Vec::new()
+            } else {
+                tracker_tiers
+            },
+        );
+        if opts.disable_trackers {
+            self.disabled_torrent_trackers.write().insert(info_hash);
+        } else {
+            self.disabled_torrent_trackers.write().remove(&info_hash);
+        }
+        if private {
+            self.private_tracker_peers
+                .write()
+                .insert(info_hash, HashSet::new());
+        }
 
         let make_peer_rx = || {
             self.make_peer_rx(
@@ -1244,13 +1535,7 @@ impl Session {
 
         let (metadata, peer_rx) = {
             match metadata {
-                Some(metadata) => {
-                    let mut peer_rx = None;
-                    if !opts.paused && !opts.list_only {
-                        peer_rx = make_peer_rx();
-                    }
-                    (metadata, peer_rx)
-                }
+                Some(metadata) => (metadata, None),
                 None => {
                     let peer_rx = make_peer_rx().context(
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
@@ -1262,13 +1547,25 @@ impl Session {
                     // Add back seen_peers into the peer stream, as we consumed some peers
                     // while resolving the magnet.
                     seen_peers = resolved_magnet.seen_peers.clone();
-                    let peer_rx = Some(
-                        merge_streams(
-                            resolved_magnet.peer_rx,
-                            futures::stream::iter(resolved_magnet.seen_peers),
+                    let peer_rx = if resolved_magnet.metadata.info.info().private {
+                        drop(resolved_magnet.peer_rx);
+                        let previous = self.tracker_controls.write().remove(&info_hash);
+                        if let Some(previous) = previous {
+                            previous.stop().await;
+                        }
+                        self.private_tracker_peers
+                            .write()
+                            .insert(info_hash, HashSet::new());
+                        None
+                    } else {
+                        Some(
+                            merge_streams(
+                                resolved_magnet.peer_rx,
+                                futures::stream::iter(resolved_magnet.seen_peers),
+                            )
+                            .boxed(),
                         )
-                        .boxed(),
-                    );
+                    };
                     (resolved_magnet.metadata, peer_rx)
                 }
             }
@@ -1347,6 +1644,8 @@ impl Session {
                 peer_id: self.peer_id,
                 storage_factory,
                 options: ManagedTorrentOptions {
+                    enable_fast: opts.enable_fast,
+                    super_seeding: opts.super_seeding,
                     force_tracker_interval: opts.force_tracker_interval,
                     peer_connect_timeout: peer_opts.connect_timeout,
                     peer_read_write_timeout: peer_opts.read_write_timeout,
@@ -1396,6 +1695,13 @@ impl Session {
 
         let _e = managed_torrent.shared.span.clone().entered();
 
+        let peer_rx = peer_rx.or_else(|| {
+            return if !opts.paused {
+                self.make_peer_rx_managed_torrent(&managed_torrent, true)
+            } else {
+                None
+            };
+        });
         managed_torrent
             .start(peer_rx, opts.paused)
             .context("error starting torrent")?;
@@ -1421,6 +1727,12 @@ impl Session {
     }
 
     pub async fn delete(&self, id: TorrentIdOrHash, delete_files: bool) -> anyhow::Result<()> {
+        if let Some(handle) = self.get(id) {
+            let control = self.tracker_controls.write().remove(&handle.info_hash());
+            if let Some(control) = control {
+                control.stop().await;
+            }
+        }
         let id = match id {
             TorrentIdOrHash::Id(id) => id,
             TorrentIdOrHash::Hash(h) => self
@@ -1443,6 +1755,13 @@ impl Session {
             .torrents
             .remove(&id)
             .with_context(|| format!("torrent with id {id} did not exist"))?;
+        self.tracker_tiers.write().remove(&removed.info_hash());
+        self.private_tracker_peers
+            .write()
+            .remove(&removed.info_hash());
+        self.disabled_torrent_trackers
+            .write()
+            .remove(&removed.info_hash());
 
         if let Err(e) = removed.pause() {
             debug!("error pausing torrent before deletion: {e:#}")
@@ -1528,17 +1847,20 @@ impl Session {
     fn make_peer_rx(
         self: &Arc<Self>,
         info_hash: Id20,
-        mut trackers: Vec<url::Url>,
+        trackers: Vec<url::Url>,
         announce: bool,
         force_tracker_interval: Option<Duration>,
         initial_peers: Vec<SocketAddr>,
         is_private: bool,
     ) -> Option<PeerStream> {
-        let dht_rx = if is_private {
+        let dht_rx: Option<PeerStream> = if is_private {
             None
+        } else if let Some(coordinator) = &self.dht_coordinator {
+            Some(coordinator.get_peers(info_hash, if announce { self.announce_port } else { None }))
         } else {
             self.dht.as_ref().map(|dht| {
                 dht.get_peers(info_hash, if announce { self.announce_port } else { None })
+                    .boxed()
             })
         };
 
@@ -1550,36 +1872,95 @@ impl Session {
             })
         };
 
-        if self.disable_trackers {
-            trackers.clear();
-        }
-
-        if is_private && trackers.len() > 1 {
-            warn!(
-                ?info_hash,
-                "private trackers are not fully implemented, so using only the first tracker"
-            );
-            trackers.truncate(1);
-        } else if !self.disable_trackers {
-            trackers.extend(self.trackers.iter().cloned());
+        let mut tiers = self
+            .tracker_tiers
+            .read()
+            .get(&info_hash)
+            .cloned()
+            .unwrap_or_else(|| vec![trackers]);
+        if self.disable_trackers || self.disabled_torrent_trackers.read().contains(&info_hash) {
+            tiers.clear();
+        } else if !is_private {
+            tiers.push(self.trackers.iter().cloned().collect());
         }
 
         let tracker_rx_stats = PeerRxTorrentInfo {
             info_hash,
-            session: self.clone(),
+            session: Arc::downgrade(self),
         };
-        let tracker_rx = TrackerComms::start(
+        let tracker_rx = TrackerComms::start_managed_with_client(
             info_hash,
             self.peer_id,
-            trackers.into_iter().collect(),
+            TrackerSet::new(
+                tiers,
+                if is_private {
+                    TrackerPolicy::Private
+                } else {
+                    TrackerPolicy::Public
+                },
+            ),
             Box::new(tracker_rx_stats),
             force_tracker_interval,
-            self.announce_port().unwrap_or(4240),
-            self.reqwest_client.clone(),
-            self.udp_tracker_client.clone(),
-        );
+            self.announce_port()
+                .or_else(|| self.listen_addr.map(|address| address.port()))
+                .unwrap_or(4240),
+            self.tracker_client.clone(),
+        )
+        .map(|(messages, control)| {
+            self.tracker_controls.write().insert(info_hash, control);
+            let session = Arc::downgrade(self);
+            return messages
+                .filter_map(move |message| {
+                    let session = session.clone();
+                    async move {
+                        let session = session.upgrade()?;
+                        match message {
+                            TrackerMessage::ExternalIp(observation) => {
+                                let mut observations = session.tracker_external_addresses.write();
+                                observations.retain(|previous| {
+                                    previous.info_hash != observation.info_hash
+                                        || previous.tracker != observation.tracker
+                                        || previous.source != observation.source
+                                });
+                                if observations.len() >= 1024 {
+                                    observations.remove(0);
+                                }
+                                observations.push(observation);
+                                return None;
+                            }
+                            TrackerMessage::TrackerChanged(_) => {
+                                if is_private {
+                                    session
+                                        .private_tracker_peers
+                                        .write()
+                                        .insert(info_hash, HashSet::new());
+                                    if let Some(handle) =
+                                        session.get(TorrentIdOrHash::Hash(info_hash))
+                                        && let Some(live) = handle.live()
+                                    {
+                                        live.retire_private_tracker_peers();
+                                    }
+                                }
+                                return None;
+                            }
+                            TrackerMessage::Peer(peer) => {
+                                if is_private {
+                                    session
+                                        .private_tracker_peers
+                                        .write()
+                                        .entry(info_hash)
+                                        .or_default()
+                                        .insert(peer);
+                                }
+                                return Some(peer);
+                            }
+                        }
+                    }
+                })
+                .boxed();
+        });
 
-        let initial_peers_rx = if initial_peers.is_empty() {
+        let initial_peers_rx = if is_private || initial_peers.is_empty() {
             None
         } else {
             Some(futures::stream::iter(initial_peers))
@@ -1602,12 +1983,19 @@ impl Session {
     }
 
     pub async fn pause(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        let control = self.tracker_controls.write().remove(&handle.info_hash());
+        if let Some(control) = control {
+            control.stop().await;
+        }
         handle.pause()?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
     }
 
     pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        if handle.live().is_some() {
+            bail!("torrent is already live");
+        }
         let peer_rx = self.make_peer_rx_managed_torrent(handle, true);
         handle.start(peer_rx, false)?;
         self.try_update_persistence_metadata(handle).await;
@@ -1628,8 +2016,29 @@ impl Session {
         self.listen_addr
     }
 
+    pub async fn scrape_tracker(
+        &self,
+        tracker: &url::Url,
+        hashes: &[Id20],
+    ) -> anyhow::Result<ScrapeResponse> {
+        anyhow::ensure!(!self.disable_trackers, "tracker communication disabled");
+        return self.tracker_client.scrape(tracker, hashes).await;
+    }
+
+    pub fn tracker_external_addresses(&self) -> Vec<TrackerExternalAddress> {
+        return self.tracker_external_addresses.read().clone();
+    }
+
     pub fn announce_port(&self) -> Option<u16> {
         self.announce_port
+    }
+
+    pub(crate) fn private_peer_allowed(&self, info_hash: Id20, peer: SocketAddr) -> bool {
+        return self
+            .private_tracker_peers
+            .read()
+            .get(&info_hash)
+            .is_none_or(|peers| peers.contains(&peer));
     }
 
     async fn resolve_magnet(
@@ -1765,12 +2174,33 @@ fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {
 // Ad adapter for converting stats into the format that tracker_comms accepts.
 struct PeerRxTorrentInfo {
     info_hash: Id20,
-    session: Arc<Session>,
+    session: std::sync::Weak<Session>,
 }
 
 impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
+    fn is_partial_seed(&self) -> bool {
+        return self
+            .session
+            .upgrade()
+            .and_then(|session| session.get(TorrentIdOrHash::Hash(self.info_hash)))
+            .and_then(|handle| handle.live())
+            .is_some_and(|live| live.is_partial_seed());
+    }
+
+    fn downloaded_in_session(&self) -> bool {
+        return self
+            .session
+            .upgrade()
+            .and_then(|session| session.get(TorrentIdOrHash::Hash(self.info_hash)))
+            .and_then(|handle| handle.stats().live)
+            .is_some_and(|live| live.snapshot.downloaded_and_checked_bytes > 0);
+    }
+
     fn get(&self) -> tracker_comms::TrackerCommsStats {
-        let mt = self.session.with_torrents(|torrents| {
+        let Some(session) = self.session.upgrade() else {
+            return Default::default();
+        };
+        let mt = session.with_torrents(|torrents| {
             for (_, mt) in torrents {
                 if mt.info_hash() == self.info_hash {
                     return Some(mt.clone());
@@ -1790,9 +2220,18 @@ impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
         use crate::torrent_state::stats::TorrentStatsState as TS;
         use tracker_comms::TrackerCommsStatsState as S;
 
+        let total_bytes = mt
+            .metadata
+            .load()
+            .as_ref()
+            .map(|metadata| metadata.lengths().total_length())
+            .unwrap_or(stats.total_bytes);
+        let downloaded_bytes = mt
+            .with_chunk_tracker(|chunks| chunks.get_hns().have_bytes)
+            .unwrap_or(stats.progress_bytes);
         tracker_comms::TrackerCommsStats {
-            downloaded_bytes: stats.progress_bytes,
-            total_bytes: stats.total_bytes,
+            downloaded_bytes,
+            total_bytes,
             uploaded_bytes: stats.uploaded_bytes,
             torrent_state: match stats.state {
                 TS::Initializing => S::Initializing,
@@ -1805,12 +2244,30 @@ impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
 }
 
 #[cfg(test)]
+mod listener_tests;
+
+#[cfg(test)]
 mod tests {
     use buffers::ByteBuf;
     use itertools::Itertools;
     use librqbit_core::torrent_metainfo::{TorrentMetaV1, torrent_from_bytes};
 
     use super::torrent_file_from_info_bytes;
+
+    #[test]
+    fn duplicate_file_selection_is_a_union() {
+        let actual = super::union_file_selection(Some(vec![2, 0]), Some(vec![1, 2]), 4).unwrap();
+        assert_eq!(actual, [0, 1, 2].into_iter().collect());
+        let empty = super::union_file_selection(Some(Vec::new()), Some(Vec::new()), 4).unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn whole_torrent_selection_never_shrinks() {
+        assert!(super::union_file_selection(None, Some(vec![2]), 4).is_none());
+        let actual = super::union_file_selection(Some(vec![2]), None, 4).unwrap();
+        assert_eq!(actual, [0, 1, 2, 3].into_iter().collect());
+    }
 
     #[test]
     fn test_torrent_file_from_info_and_bytes() {

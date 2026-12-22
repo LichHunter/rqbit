@@ -223,6 +223,7 @@ pub async fn create_torrent<'a>(
     let (info_hash, bytes) = compute_info_hash(&res.info).context("error computing info hash")?;
     Ok(CreateTorrentResult {
         meta: TorrentMetaV1Owned {
+            nodes: Vec::new(),
             announce: None,
             announce_list: vec![trackers],
             info: WithRawBytes {

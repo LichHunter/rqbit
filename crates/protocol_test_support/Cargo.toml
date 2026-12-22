@@ -1,0 +1,13 @@
+[package]
+name = "librqbit-protocol-test-support"
+version.workspace = true
+edition = "2024"
+publish = false
+description = "Independent local fixtures for rqbit protocol acceptance tests"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow.workspace = true
+aws-lc-rs.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "process"] }

@@ -1,8 +1,12 @@
-use std::str::FromStr;
+#![allow(clippy::needless_return)]
+
+use std::{collections::BTreeSet, str::FromStr};
 
 use anyhow::Context;
 
 use crate::hash_id::{Id20, Id32};
+
+const MAX_SELECT_ONLY_ENTRIES: usize = 65_536;
 
 /// A parsed magnet link.
 pub struct Magnet {
@@ -31,13 +35,21 @@ impl Magnet {
         self.select_only.clone()
     }
 
+    fn canonicalize_select_only(select_only: Option<Vec<usize>>) -> Option<Vec<usize>> {
+        return select_only.map(|mut files| {
+            files.sort_unstable();
+            files.dedup();
+            return files;
+        });
+    }
+
     pub fn from_id20(id20: Id20, trackers: Vec<String>, select_only: Option<Vec<usize>>) -> Self {
         Self {
             id20: Some(id20),
             id32: None,
             trackers,
             name: None,
-            select_only,
+            select_only: Self::canonicalize_select_only(select_only),
         }
     }
 
@@ -55,7 +67,7 @@ impl Magnet {
             id32,
             trackers,
             name: None,
-            select_only,
+            select_only: Self::canonicalize_select_only(select_only),
         })
     }
 
@@ -81,7 +93,7 @@ impl Magnet {
         let mut id32: Option<Id32> = None;
         let mut name: Option<String> = None;
         let mut trackers = Vec::<String>::new();
-        let mut files = Vec::<usize>::new();
+        let mut files = BTreeSet::<usize>::new();
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
                 "xt" => {
@@ -101,24 +113,34 @@ impl Magnet {
                 "dn" if !value.is_empty() => name = Some(value.into_owned()),
                 "dn" => {}
                 "so" => {
-                    // Process 'so' values, but silently ignore any which fail parsing
                     for file_desc in value.split(',') {
-                        if file_desc.is_empty() {
+                        let (start_idx, end_idx) =
+                            if let Some((start, end)) = file_desc.split_once('-') {
+                                let (Ok(start_idx), Ok(end_idx)) =
+                                    (start.parse::<usize>(), end.parse::<usize>())
+                                else {
+                                    continue;
+                                };
+                                (start_idx, end_idx)
+                            } else {
+                                let Ok(index) = file_desc.parse::<usize>() else {
+                                    continue;
+                                };
+                                (index, index)
+                            };
+                        if start_idx > end_idx {
                             continue;
                         }
-                        // Handling ranges of file indices
-                        if let Some((start, end)) = file_desc.split_once('-') {
-                            let maybe_start_idx: Result<usize, _> = start.parse();
-                            let maybe_end_idx: Result<usize, _> = end.parse();
-                            if let (Ok(start_idx), Ok(end_idx)) = (maybe_start_idx, maybe_end_idx) {
-                                files.extend(start_idx..=end_idx);
-                            }
-                        } else {
-                            // Handling single file index
-                            let idx = file_desc.parse();
-                            if let Ok(idx) = idx {
-                                files.push(idx);
-                            }
+                        anyhow::ensure!(
+                            end_idx - start_idx < MAX_SELECT_ONLY_ENTRIES,
+                            "magnet select-only selection exceeds limit of {MAX_SELECT_ONLY_ENTRIES} entries"
+                        );
+                        for index in start_idx..=end_idx {
+                            anyhow::ensure!(
+                                files.len() < MAX_SELECT_ONLY_ENTRIES || files.contains(&index),
+                                "magnet select-only selection exceeds limit of {MAX_SELECT_ONLY_ENTRIES} entries"
+                            );
+                            files.insert(index);
                         }
                     }
                 }
@@ -131,7 +153,11 @@ impl Magnet {
                 id32,
                 trackers,
                 name,
-                select_only: if files.is_empty() { None } else { Some(files) },
+                select_only: if files.is_empty() {
+                    None
+                } else {
+                    Some(files.into_iter().collect())
+                },
             }),
             false => {
                 anyhow::bail!("did not find infohash")
@@ -187,9 +213,173 @@ impl std::fmt::Display for Magnet {
 mod tests {
     use std::str::FromStr;
 
-    use crate::Id20;
+    use crate::{Id20, Id32};
 
-    use super::Magnet;
+    use super::{MAX_SELECT_ONLY_ENTRIES, Magnet};
+
+    const TEST_MAGNET: &str = "magnet:?xt=urn:btih:a621779b5e3d486e127c3efbca9b6f8d135f52e5";
+
+    #[test]
+    fn test_select_only_spec_example_roundtrip() {
+        let magnet = Magnet::parse(&format!("{TEST_MAGNET}&so=0,2,4,6-8")).unwrap();
+        assert_eq!(magnet.get_select_only(), Some(vec![0, 2, 4, 6, 7, 8]));
+        assert_eq!(magnet.to_string(), format!("{TEST_MAGNET}&so=0,2,4,6,7,8"));
+        let reparsed = Magnet::parse(&magnet.to_string()).unwrap();
+        assert_eq!(reparsed.get_select_only(), magnet.get_select_only());
+    }
+
+    #[test]
+    fn test_select_only_repeated_parameters_union() {
+        let magnet =
+            Magnet::parse(&format!("{TEST_MAGNET}&so=8,2,2,6-8&so=0,2-4,7&so=4-6")).unwrap();
+        assert_eq!(magnet.get_select_only(), Some(vec![0, 2, 3, 4, 5, 6, 7, 8]));
+    }
+
+    #[test]
+    fn test_select_only_ignores_malformed_tokens() {
+        let magnet = Magnet::parse(&format!(
+            "{TEST_MAGNET}&so=invalid,,-1,1-,2--3,4-5-6,{}0,3,7-8&so=bad&so=3",
+            usize::MAX
+        ))
+        .unwrap();
+        assert_eq!(magnet.get_select_only(), Some(vec![3, 7, 8]));
+    }
+
+    #[test]
+    fn test_select_only_absent_empty_or_malformed_is_none() {
+        for suffix in [
+            "",
+            "&so=",
+            "&so=,,",
+            "&so=bad,-1,2-,3--4,1-2-3",
+            "&so=bad&so=&so=also-bad",
+            "&so=9-4",
+        ] {
+            let magnet = Magnet::parse(&format!("{TEST_MAGNET}{suffix}")).unwrap();
+            assert_eq!(magnet.get_select_only(), None, "{suffix}");
+        }
+    }
+
+    #[test]
+    fn test_select_only_reverse_range_ignored() {
+        let magnet = Magnet::parse(&format!("{TEST_MAGNET}&so={}-0,9-4,0", usize::MAX)).unwrap();
+        assert_eq!(magnet.get_select_only(), Some(vec![0]));
+    }
+
+    #[test]
+    fn test_select_only_usize_max_endpoints_roundtrip() {
+        for (selection, expected) in [
+            (usize::MAX.to_string(), vec![usize::MAX]),
+            (format!("{0}-{0}", usize::MAX), vec![usize::MAX]),
+            (
+                format!("{}-{}", usize::MAX - 1, usize::MAX),
+                vec![usize::MAX - 1, usize::MAX],
+            ),
+        ] {
+            let magnet = Magnet::parse(&format!("{TEST_MAGNET}&so={selection}")).unwrap();
+            assert_eq!(magnet.get_select_only(), Some(expected));
+            let reparsed = Magnet::parse(&magnet.to_string()).unwrap();
+            assert_eq!(reparsed.get_select_only(), magnet.get_select_only());
+        }
+    }
+
+    #[test]
+    fn test_select_only_huge_ranges_rejected() {
+        for selection in [
+            format!("0-{}", usize::MAX),
+            format!("1-{}", usize::MAX),
+            format!("0-{MAX_SELECT_ONLY_ENTRIES}"),
+            format!("{}-{}", usize::MAX - MAX_SELECT_ONLY_ENTRIES, usize::MAX),
+        ] {
+            let error = Magnet::parse(&format!("{TEST_MAGNET}&so={selection}"))
+                .err()
+                .expect("oversized selection must fail");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "magnet select-only selection exceeds limit of {MAX_SELECT_ONLY_ENTRIES} entries"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn test_select_only_limit_counts_unique_entries() {
+        let last_index = MAX_SELECT_ONLY_ENTRIES - 1;
+        let magnet = Magnet::parse(&format!(
+            "{TEST_MAGNET}&so=0-{last_index}&so=0-{last_index},0,{last_index}"
+        ))
+        .unwrap();
+        assert_eq!(
+            magnet.get_select_only(),
+            Some((0..MAX_SELECT_ONLY_ENTRIES).collect())
+        );
+        let reparsed = Magnet::parse(&magnet.to_string()).unwrap();
+        assert_eq!(reparsed.get_select_only(), magnet.get_select_only());
+    }
+
+    #[test]
+    fn test_select_only_union_over_limit_rejected() {
+        let last_index = MAX_SELECT_ONLY_ENTRIES - 1;
+        for suffix in [
+            format!(",{MAX_SELECT_ONLY_ENTRIES}"),
+            format!("&so={MAX_SELECT_ONLY_ENTRIES}"),
+            format!("&so={last_index}-{MAX_SELECT_ONLY_ENTRIES}"),
+        ] {
+            let error = Magnet::parse(&format!("{TEST_MAGNET}&so=0-{last_index}{suffix}"))
+                .err()
+                .expect("oversized union must fail");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "magnet select-only selection exceeds limit of {MAX_SELECT_ONLY_ENTRIES} entries"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn test_select_only_from_id20_canonical_roundtrip() {
+        let info_hash = Id20::from_str("a621779b5e3d486e127c3efbca9b6f8d135f52e5").unwrap();
+        let magnet = Magnet::from_id20(info_hash, Vec::new(), Some(vec![8, 0, 2, 8, 4, 2]));
+        assert_eq!(magnet.get_select_only(), Some(vec![0, 2, 4, 8]));
+        assert_eq!(magnet.to_string(), format!("{TEST_MAGNET}&so=0,2,4,8"));
+        let reparsed = Magnet::parse(&magnet.to_string()).unwrap();
+        assert_eq!(reparsed.as_id20(), Some(info_hash));
+        assert_eq!(reparsed.get_select_only(), magnet.get_select_only());
+    }
+
+    #[test]
+    fn test_select_only_new_canonical_roundtrip_preserves_identity() {
+        let v1_hash = Id20::from_str("a621779b5e3d486e127c3efbca9b6f8d135f52e5").unwrap();
+        let v2_hash =
+            Id32::from_str("caf1e1c30e81cb361b9ee167c4aa64228a7fa4fa9f6105232b28ad099f3a302e")
+                .unwrap();
+        for (id20, id32) in [
+            (Some(v1_hash), None),
+            (None, Some(v2_hash)),
+            (Some(v1_hash), Some(v2_hash)),
+        ] {
+            let magnet = Magnet::new(id20, id32, Vec::new(), Some(vec![8, 0, 2, 8, 4, 2])).unwrap();
+            assert_eq!(magnet.get_select_only(), Some(vec![0, 2, 4, 8]));
+            let reparsed = Magnet::parse(&magnet.to_string()).unwrap();
+            assert_eq!(reparsed.as_id20(), id20);
+            assert_eq!(reparsed.as_id32(), id32);
+            assert_eq!(reparsed.get_select_only(), magnet.get_select_only());
+        }
+    }
+
+    #[test]
+    fn test_select_only_empty_constructors_preserve_selection() {
+        let info_hash = Id20::from_str("a621779b5e3d486e127c3efbca9b6f8d135f52e5").unwrap();
+        for magnet in [
+            Magnet::from_id20(info_hash, Vec::new(), Some(Vec::new())),
+            Magnet::new(Some(info_hash), None, Vec::new(), Some(Vec::new())).unwrap(),
+        ] {
+            assert_eq!(magnet.get_select_only(), Some(Vec::new()));
+            assert_eq!(magnet.to_string(), TEST_MAGNET);
+        }
+    }
 
     #[test]
     fn test_parse_magnet_as_url() {

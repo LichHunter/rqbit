@@ -1,11 +1,17 @@
+#![allow(clippy::needless_return)]
+
 use std::{
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use crate::{Error, Result, session::CheckedIncomingConnection, stream_connect::ConnectionKind};
-use buffers::{ByteBuf, ByteBufOwned};
+use buffers::{ByteBuf, ByteBufOwned, ByteBufT};
+use clone_to_owned::CloneToOwned;
 use futures::TryFutureExt;
 use librqbit_core::{
     hash_id::Id20,
@@ -24,6 +30,7 @@ use peer_binary_protocol::{
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, trace, trace_span};
 
 use crate::{
@@ -34,10 +41,17 @@ use crate::{
 };
 
 pub trait PeerConnectionHandler {
+    fn dht_port(&self) -> Option<u16> {
+        return None;
+    }
+    fn fast_extension_enabled(&self) -> bool {
+        return false;
+    }
     fn on_connected(&self, _connection_time: Duration) {}
     fn should_send_bitfield(&self) -> bool;
     fn serialize_bitfield_message_to_buf(&self, buf: &mut [u8]) -> anyhow::Result<usize>;
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()>;
+    fn on_dht_negotiated(&self, _enabled: bool) {}
     fn on_extended_handshake(
         &self,
         extended_handshake: &ExtendedHandshake<ByteBuf>,
@@ -62,8 +76,421 @@ pub enum WriterRequest {
     Message(Message<'static>),
     UtMetadata(UtMetadata<ByteBufOwned>),
     UtPex(UtPex<ByteBufOwned>),
+    UtPexWithCompletion(UtPex<ByteBufOwned>, tokio::sync::oneshot::Sender<bool>),
     ReadChunkRequest(ChunkInfo),
+    ReadChunkRequestCancellable(ChunkInfo, UploadRequestToken),
     Disconnect(anyhow::Result<()>),
+}
+
+fn map_handshake_buffer<'buffer, Buffer: ByteBufT, Target: ByteBufT>(
+    handshake: &'buffer ExtendedHandshake<Buffer>,
+    convert: impl FnOnce(&'buffer Buffer) -> Target,
+) -> ExtendedHandshake<Target> {
+    return ExtendedHandshake {
+        m: handshake.m,
+        p: handshake.p,
+        v: handshake.v.as_ref().map(convert),
+        yourip: handshake.yourip,
+        ipv6: handshake.ipv6,
+        ipv4: handshake.ipv4,
+        reqq: handshake.reqq,
+        metadata_size: handshake.metadata_size,
+        complete_ago: handshake.complete_ago,
+        upload_only: handshake.upload_only,
+    };
+}
+
+fn writer_extension_enabled(request: &WriterRequest, messages: PeerExtendedMessageIds) -> bool {
+    return match request {
+        WriterRequest::UtMetadata(_)
+        | WriterRequest::Message(Message::Extended(ExtendedMessage::UtMetadata(_))) => messages
+            .ut_metadata
+            .is_some_and(|identifier| identifier != 0),
+        WriterRequest::UtPex(_)
+        | WriterRequest::UtPexWithCompletion(..)
+        | WriterRequest::Message(Message::Extended(ExtendedMessage::UtPex(_))) => {
+            messages.ut_pex.is_some_and(|identifier| identifier != 0)
+        }
+        WriterRequest::Message(Message::Extended(ExtendedMessage::LtDontHave(_))) => {
+            return messages
+                .lt_donthave
+                .is_some_and(|identifier| identifier != 0);
+        }
+        _ => true,
+    };
+}
+
+#[cfg(test)]
+mod extension_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn merged_handshake_preserves_omissions_and_honors_explicit_disables() {
+        let mut merged: ExtendedHandshake<ByteBufOwned> = Default::default();
+        let mut identifiers = PeerExtendedMessageIds::default();
+        for encoded in [
+            b"d1:md11:ut_metadatai7e6:ut_pexi9ee4:reqqi12ee".as_slice(),
+            b"d1:v4:teste",
+            b"d1:md6:ut_pexi0eee",
+        ] {
+            let update: ExtendedHandshake<ByteBuf<'_>> = bencode::from_bytes(encoded).unwrap();
+            identifiers.apply_update(update.m);
+            merged.merge_from(&map_handshake_buffer(&update, |buffer| {
+                buffer.clone_to_owned(None)
+            }));
+            assert_eq!(identifiers, merged.m);
+        }
+        let borrowed = map_handshake_buffer(&merged, |buffer| ByteBuf(buffer.as_ref()));
+        assert_eq!(borrowed.m.ut_metadata, Some(7));
+        assert_eq!(borrowed.m.ut_pex, None);
+        assert_eq!(borrowed.reqq, Some(12));
+        assert_eq!(borrowed.v.unwrap().as_ref(), b"test");
+    }
+
+    #[test]
+    fn disabled_queued_extensions_are_skipped_without_affecting_other_messages() {
+        let metadata = WriterRequest::UtMetadata(UtMetadata::Request(0));
+        let pex = WriterRequest::UtPex(UtPex::default());
+        let unchoke = WriterRequest::Message(Message::Unchoke);
+        let mut identifiers = PeerExtendedMessageIds::default();
+        assert!(!writer_extension_enabled(&metadata, identifiers));
+        assert!(!writer_extension_enabled(&pex, identifiers));
+        assert!(writer_extension_enabled(&unchoke, identifiers));
+        identifiers.apply_update(PeerExtendedMessageIds {
+            ut_metadata: Some(7),
+            ut_pex: Some(9),
+            ..Default::default()
+        });
+        assert!(writer_extension_enabled(&metadata, identifiers));
+        assert!(writer_extension_enabled(&pex, identifiers));
+        identifiers.apply_update(PeerExtendedMessageIds {
+            ut_metadata: None,
+            ut_pex: Some(0),
+            ..Default::default()
+        });
+        assert!(writer_extension_enabled(&metadata, identifiers));
+        assert!(!writer_extension_enabled(&pex, identifiers));
+    }
+}
+
+#[cfg(test)]
+mod dht_negotiation_tests {
+    use super::*;
+    use crate::{
+        stream_connect::StreamConnectorArgs, vectored_traits::AsyncReadVectoredIntoCompat,
+    };
+    use anyhow::Context;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::{broadcast, mpsc},
+    };
+
+    struct DhtTestHandler {
+        port: Option<u16>,
+        fast: bool,
+        fast_negotiated: AtomicBool,
+        dht_negotiated: Arc<RwLock<Option<bool>>>,
+    }
+
+    impl PeerConnectionHandler for DhtTestHandler {
+        fn dht_port(&self) -> Option<u16> {
+            return self.port;
+        }
+
+        fn fast_extension_enabled(&self) -> bool {
+            return self.fast;
+        }
+
+        fn should_send_bitfield(&self) -> bool {
+            return true;
+        }
+
+        fn serialize_bitfield_message_to_buf(&self, buffer: &mut [u8]) -> anyhow::Result<usize> {
+            assert!(self.dht_negotiated.read().is_some());
+            let availability = if self.fast_negotiated.load(Ordering::Relaxed) {
+                Message::HaveNone
+            } else {
+                Message::Bitfield(ByteBuf(&[0]))
+            };
+            return Ok(availability.serialize(buffer, &Default::default)?);
+        }
+
+        fn on_handshake(&self, handshake: Handshake, _kind: ConnectionKind) -> anyhow::Result<()> {
+            assert!(self.dht_negotiated.read().is_none());
+            self.fast_negotiated
+                .store(self.fast && handshake.supports_fast(), Ordering::Relaxed);
+            return Ok(());
+        }
+
+        fn on_dht_negotiated(&self, enabled: bool) {
+            let mut negotiated = self.dht_negotiated.write();
+            assert!(negotiated.is_none());
+            *negotiated = Some(enabled);
+        }
+
+        fn on_extended_handshake(
+            &self,
+            _handshake: &ExtendedHandshake<ByteBuf>,
+        ) -> anyhow::Result<()> {
+            return Ok(());
+        }
+
+        async fn on_received_message(&self, _message: Message<'_>) -> anyhow::Result<()> {
+            anyhow::bail!("unexpected inbound message in DHT negotiation test");
+        }
+
+        fn should_transmit_have(&self, _index: ValidPieceIndex) -> bool {
+            return false;
+        }
+
+        fn on_uploaded_bytes(&self, _bytes: u32) {}
+
+        fn read_chunk(&self, _chunk: &ChunkInfo, _buffer: &mut [u8]) -> anyhow::Result<()> {
+            anyhow::bail!("unexpected upload in DHT negotiation test");
+        }
+    }
+
+    async fn connection_transcript(
+        incoming: bool,
+        local_port: Option<u16>,
+        remote_dht: bool,
+        local_fast: bool,
+        remote_fast: bool,
+        remote_extended: bool,
+    ) -> anyhow::Result<(Handshake, Vec<Vec<u8>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let info_hash = Id20::new([0x11; 20]);
+        let connector = StreamConnector::new(StreamConnectorArgs {
+            enable_tcp: true,
+            ..Default::default()
+        })
+        .await?;
+        let dht_negotiated = Arc::new(RwLock::new(None));
+        let peer = PeerConnection::new(
+            address,
+            info_hash,
+            Id20::new([0x22; 20]),
+            DhtTestHandler {
+                port: local_port,
+                fast: local_fast,
+                fast_negotiated: AtomicBool::new(false),
+                dht_negotiated: dht_negotiated.clone(),
+            },
+            Some(PeerConnectionOptions {
+                connect_timeout: Some(Duration::from_secs(5)),
+                read_write_timeout: Some(Duration::from_secs(5)),
+                ..Default::default()
+            }),
+            BlockingSpawner::new(1),
+            Arc::new(connector),
+        );
+        let (outgoing_sender, outgoing_receiver) = mpsc::unbounded_channel();
+        let (_have_sender, have_receiver) = broadcast::channel(1);
+        let connection = async {
+            let result = if incoming {
+                let (stream, remote_address) = listener.accept().await?;
+                stream.set_nodelay(true)?;
+                let (reader, writer) = stream.into_split();
+                let mut reader: BoxAsyncReadVectored = Box::new(reader.into_vectored_compat());
+                let mut read_buf = ReadBuf::new();
+                let handshake = read_buf
+                    .read_handshake(&mut reader, Duration::from_secs(5))
+                    .await?;
+                peer.manage_peer_incoming(
+                    outgoing_receiver,
+                    CheckedIncomingConnection {
+                        kind: ConnectionKind::Tcp,
+                        addr: remote_address,
+                        reader,
+                        writer: Box::new(writer),
+                        read_buf,
+                        handshake,
+                    },
+                    have_receiver,
+                )
+                .await
+            } else {
+                peer.manage_peer_outgoing(outgoing_receiver, have_receiver)
+                    .await
+            };
+            return match result {
+                Err(Error::Disconnect) => Ok(()),
+                Err(error) => Err(anyhow::Error::from(error)),
+                Ok(()) => anyhow::bail!("connection stopped before requested test disconnect"),
+            };
+        };
+        let observer = async {
+            let mut stream = if incoming {
+                TcpStream::connect(address).await?
+            } else {
+                listener.accept().await?.0
+            };
+            stream.set_nodelay(true)?;
+            let mut remote = Handshake::new(info_hash, Id20::new([0x33; 20]))
+                .with_dht(remote_dht)
+                .with_fast(remote_fast);
+            if !remote_extended {
+                remote.reserved &= !(1 << 20);
+            }
+            let mut handshake_bytes = [0; 68];
+            let handshake_length = remote.serialize_unchecked_len(&mut handshake_bytes);
+            stream
+                .write_all(&handshake_bytes[..handshake_length])
+                .await?;
+            stream.read_exact(&mut handshake_bytes).await?;
+            let (local, consumed) = Handshake::deserialize(&handshake_bytes)?;
+            anyhow::ensure!(consumed == 68, "incorrect handshake size");
+            let mut frames = Vec::new();
+            loop {
+                anyhow::ensure!(frames.len() < 8, "unexpected startup frame count");
+                let length = stream.read_u32().await? as usize;
+                anyhow::ensure!(
+                    (1..=MAX_MSG_LEN - 4).contains(&length),
+                    "invalid startup frame length {length}"
+                );
+                let mut frame = vec![0; 4 + length];
+                frame[..4].copy_from_slice(
+                    &u32::try_from(length)
+                        .expect("startup frame length is bounded by MAX_MSG_LEN")
+                        .to_be_bytes(),
+                );
+                stream.read_exact(&mut frame[4..]).await?;
+                let (message, consumed) = Message::deserialize(&frame, &[])?;
+                anyhow::ensure!(consumed == frame.len(), "incorrect frame consumption");
+                let unchoke = matches!(message, Message::Unchoke);
+                drop(message);
+                frames.push(frame);
+                if unchoke {
+                    break;
+                }
+            }
+            outgoing_sender.send(WriterRequest::Disconnect(Ok(())))?;
+            return Ok::<_, anyhow::Error>((local, frames, stream));
+        };
+        let (_, (handshake, frames, _stream)) = timeout(Duration::from_secs(5), async {
+            return tokio::try_join!(connection, observer);
+        })
+        .await
+        .context("DHT negotiation connection deadline")??;
+        assert_eq!(
+            *dht_negotiated.read(),
+            Some(local_port.is_some_and(|port| port != 0) && remote_dht)
+        );
+        return Ok((handshake, frames));
+    }
+
+    async fn assert_negotiation_matrix(incoming: bool) {
+        for local_port in [None, Some(0), Some(51413)] {
+            for remote_dht in [false, true] {
+                for local_fast in [false, true] {
+                    for remote_fast in [false, true] {
+                        for remote_extended in [false, true] {
+                            let (handshake, frames) = connection_transcript(
+                                incoming,
+                                local_port,
+                                remote_dht,
+                                local_fast,
+                                remote_fast,
+                                remote_extended,
+                            )
+                            .await
+                            .unwrap();
+                            let active_port = local_port.filter(|port| *port != 0);
+                            assert_eq!(handshake.supports_dht(), active_port.is_some());
+                            assert_eq!(handshake.supports_fast(), local_fast);
+                            assert!(handshake.supports_extended());
+                            let port_frames: Vec<_> =
+                                frames.iter().filter(|frame| frame[4] == 9).collect();
+                            if let Some(port) = active_port.filter(|_| remote_dht) {
+                                assert_eq!(port_frames.len(), 1);
+                                let [high, low] = port.to_be_bytes();
+                                assert_eq!(port_frames[0].as_slice(), &[0, 0, 0, 3, 9, high, low]);
+                            } else {
+                                assert!(port_frames.is_empty());
+                            }
+                            let availability = if local_fast && remote_fast { 15 } else { 5 };
+                            let availability_position = frames
+                                .iter()
+                                .position(|frame| frame[4] == availability)
+                                .unwrap();
+                            assert_eq!(
+                                frames
+                                    .iter()
+                                    .filter(|frame| matches!(frame[4], 5 | 14 | 15))
+                                    .count(),
+                                1
+                            );
+                            assert_eq!(
+                                frames.iter().filter(|frame| frame[4] == 20).count(),
+                                usize::from(remote_extended)
+                            );
+                            if let Some(port_position) =
+                                frames.iter().position(|frame| frame[4] == 9)
+                            {
+                                assert!(port_position > availability_position);
+                            }
+                            assert_eq!(frames.last().unwrap().as_slice(), &[0, 0, 0, 1, 1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn incoming_dht_port_requires_nonzero_local_port_and_both_capability_bits() {
+        assert_negotiation_matrix(true).await;
+    }
+
+    #[tokio::test]
+    async fn outgoing_dht_port_requires_nonzero_local_port_and_both_capability_bits() {
+        assert_negotiation_matrix(false).await;
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct UploadRequestToken {
+    cancellation: CancellationToken,
+    finished: Arc<AtomicBool>,
+}
+
+impl UploadRequestToken {
+    pub(crate) fn new(connection: &CancellationToken) -> Self {
+        return Self {
+            cancellation: connection.child_token(),
+            finished: Arc::new(AtomicBool::new(false)),
+        };
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        return self.cancellation.is_cancelled();
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        self.cancellation.cancelled().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish(&self) {
+        self.finished.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn try_finish(&self) -> bool {
+        return self
+            .finished
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        return self.finished.load(Ordering::Relaxed) || self.is_cancelled();
+    }
 }
 
 #[serde_as]
@@ -112,6 +539,8 @@ pub(crate) async fn with_timeout<T>(
 
 struct ManagePeerArgs {
     handshake_supports_extended: bool,
+    fast_negotiated: bool,
+    dht_port: Option<u16>,
     read_buf: ReadBuf,
     write_buf: Box<[u8; MAX_MSG_LEN]>,
     read: BoxAsyncReadVectored,
@@ -170,7 +599,10 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         );
 
         let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
-        let handshake = Handshake::new(self.info_hash, self.peer_id);
+        let dht_port = self.handler.dht_port().filter(|port| *port != 0);
+        let handshake = Handshake::new(self.info_hash, self.peer_id)
+            .with_fast(self.handler.fast_extension_enabled())
+            .with_dht(dht_port.is_some());
         let hlen = handshake.serialize_unchecked_len(&mut *write_buf);
         with_timeout(
             "writing handshake",
@@ -182,14 +614,19 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         )
         .await?;
 
-        let handshake_supports_extended = handshake.supports_extended();
+        let handshake_supports_extended = incoming.handshake.supports_extended();
+        let fast_negotiated = handshake.supports_fast() && incoming.handshake.supports_fast();
+        let dht_port = dht_port.filter(|_| incoming.handshake.supports_dht());
 
         self.handler
-            .on_handshake(handshake, incoming.kind)
+            .on_handshake(incoming.handshake, incoming.kind)
             .map_err(Error::Anyhow)?;
+        self.handler.on_dht_negotiated(dht_port.is_some());
 
         self.manage_peer(ManagePeerArgs {
             handshake_supports_extended,
+            fast_negotiated,
+            dht_port,
             read_buf: incoming.read_buf,
             write_buf,
             read: incoming.reader,
@@ -228,7 +665,10 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             self.handler.on_connected(now.elapsed());
 
             let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
-            let handshake = Handshake::new(self.info_hash, self.peer_id);
+            let dht_port = self.handler.dht_port().filter(|port| *port != 0);
+            let handshake = Handshake::new(self.info_hash, self.peer_id)
+                .with_fast(self.handler.fast_extension_enabled())
+                .with_dht(dht_port.is_some());
             let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
             with_timeout(
                 "writing",
@@ -242,6 +682,8 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             let mut read_buf = ReadBuf::new();
             let h = read_buf.read_handshake(&mut read, rwtimeout).await?;
             let handshake_supports_extended = h.supports_extended();
+            let fast_negotiated = handshake.supports_fast() && h.supports_fast();
+            let dht_port = dht_port.filter(|_| h.supports_dht());
             trace!(
                 peer_id=?h.peer_id,
                 decoded_id=?try_decode_peer_id(h.peer_id),
@@ -256,9 +698,12 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             }
 
             self.handler.on_handshake(h, ckind).map_err(Error::Anyhow)?;
+            self.handler.on_dht_negotiated(dht_port.is_some());
 
             self.manage_peer(ManagePeerArgs {
                 handshake_supports_extended,
+                fast_negotiated,
+                dht_port,
                 read_buf,
                 write_buf,
                 read,
@@ -275,6 +720,8 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
     async fn manage_peer(&self, args: ManagePeerArgs) -> Result<()> {
         let ManagePeerArgs {
             handshake_supports_extended,
+            fast_negotiated,
+            dht_port,
             mut read_buf,
             mut write_buf,
             mut read,
@@ -290,9 +737,22 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .read_write_timeout
             .unwrap_or_else(|| Duration::from_secs(10));
 
-        let extended_handshake: RwLock<Option<PeerExtendedMessageIds>> = RwLock::new(None);
+        let extended_handshake: RwLock<PeerExtendedMessageIds> = RwLock::new(Default::default());
         let extended_handshake_ref = &extended_handshake;
         let supports_extended = handshake_supports_extended;
+
+        if fast_negotiated {
+            let length = self
+                .handler
+                .serialize_bitfield_message_to_buf(&mut *write_buf)
+                .map_err(Error::Anyhow)?;
+            with_timeout(
+                "writing initial availability",
+                rwtimeout,
+                write.write_all(&write_buf[..length]).map_err(Error::Write),
+            )
+            .await?;
+        }
 
         if supports_extended {
             let mut my_extended = ExtendedHandshake::new();
@@ -318,7 +778,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 .keep_alive_interval
                 .unwrap_or_else(|| Duration::from_secs(120));
 
-            if self.handler.should_send_bitfield() {
+            if !fast_negotiated && self.handler.should_send_bitfield() {
                 let len = self
                     .handler
                     .serialize_bitfield_message_to_buf(&mut *write_buf)
@@ -330,6 +790,16 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 )
                 .await?;
                 trace!("sent bitfield");
+            }
+
+            if let Some(port) = dht_port {
+                let length = Message::Port(port).serialize(&mut *write_buf, &Default::default)?;
+                with_timeout(
+                    "writing DHT port",
+                    rwtimeout,
+                    write.write_all(&write_buf[..length]).map_err(Error::Write),
+                )
+                .await?;
             }
 
             let len = Message::Unchoke.serialize(&mut *write_buf, &Default::default)?;
@@ -373,16 +843,32 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
 
                 tokio::task::yield_now().await;
 
+                let (req, pex_completion) = match req {
+                    WriterRequest::UtPexWithCompletion(message, completion) => {
+                        (WriterRequest::UtPex(message), Some(completion))
+                    }
+                    request => (request, None),
+                };
+                let messages = *extended_handshake_ref.read();
+                if !writer_extension_enabled(&req, messages) {
+                    if let Some(completion) = pex_completion {
+                        let _ = completion.send(false);
+                    }
+                    continue;
+                }
+                let (req, upload_token) = match req {
+                    WriterRequest::ReadChunkRequestCancellable(chunk, token) => {
+                        if token.is_cancelled() {
+                            continue;
+                        }
+                        (WriterRequest::ReadChunkRequest(chunk), Some(token))
+                    }
+                    request => (request, None),
+                };
                 let mut uploaded_add = None;
 
                 trace!("about to send: {:?}", &req);
-                let ext_msg_ids = &|| {
-                    extended_handshake_ref
-                        .read()
-                        .as_ref()
-                        .map(|e| *e)
-                        .unwrap_or_default()
-                };
+                let ext_msg_ids = &|| messages;
 
                 let len = match req {
                     WriterRequest::Message(msg) => msg.serialize(&mut *write_buf, ext_msg_ids)?,
@@ -430,13 +916,19 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                         let preamble_len = serialize_piece_preamble(&chunk, &mut *write_buf);
                         let full_len = preamble_len + chunk.size as usize;
                         if !skip_reading_for_e2e_tests {
-                            self.spawner
-                                .block_in_place_with_semaphore(|| {
-                                    self.handler
-                                        .read_chunk(&chunk, &mut write_buf[preamble_len..])
-                                })
-                                .await
-                                .map_err(Error::ReadChunk)?;
+                            let reading = self.spawner.block_in_place_with_semaphore(|| {
+                                self.handler
+                                    .read_chunk(&chunk, &mut write_buf[preamble_len..])
+                            });
+                            if let Some(token) = upload_token.as_ref() {
+                                tokio::select! {
+                                    biased;
+                                    _ = token.cancelled() => continue,
+                                    result = reading => result.map_err(Error::ReadChunk)?,
+                                }
+                            } else {
+                                reading.await.map_err(Error::ReadChunk)?;
+                            }
                         }
 
                         uploaded_add = Some(chunk.size);
@@ -449,17 +941,34 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                             Err(e) => return Err(Error::DisconnectWithSource(e)),
                         }
                     }
+                    WriterRequest::ReadChunkRequestCancellable(..) => unreachable!(),
+                    WriterRequest::UtPexWithCompletion(..) => unreachable!(),
                 };
 
-                with_timeout(
-                    "writing",
-                    rwtimeout,
-                    write.write_all(&write_buf[..len]).map_err(Error::Write),
-                )
-                .await?;
+                if let Some(token) = upload_token {
+                    if token.is_cancelled() || !token.try_finish() {
+                        continue;
+                    }
+                    with_timeout(
+                        "writing",
+                        rwtimeout,
+                        write.write_all(&write_buf[..len]).map_err(Error::Write),
+                    )
+                    .await?;
+                } else {
+                    with_timeout(
+                        "writing",
+                        rwtimeout,
+                        write.write_all(&write_buf[..len]).map_err(Error::Write),
+                    )
+                    .await?;
+                }
 
                 if let Some(uploaded_add) = uploaded_add {
                     self.handler.on_uploaded_bytes(uploaded_add)
+                }
+                if let Some(completion) = pex_completion {
+                    let _ = completion.send(true);
                 }
             }
 
@@ -469,6 +978,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         };
 
         let reader = async move {
+            let mut merged_handshake: ExtendedHandshake<ByteBufOwned> = Default::default();
             loop {
                 let message = read_buf.read_message(&mut read, rwtimeout).await?;
                 trace!("received: {:?}", &message);
@@ -476,9 +986,15 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 tokio::task::yield_now().await;
 
                 if let Message::Extended(ExtendedMessage::Handshake(h)) = &message {
-                    *extended_handshake_ref.write() = Some(h.peer_extended_messages());
+                    let update = map_handshake_buffer(h, |buffer| buffer.clone_to_owned(None));
+                    merged_handshake.merge_from(&update);
+                    extended_handshake_ref
+                        .write()
+                        .apply_update(h.peer_extended_messages());
+                    let merged =
+                        map_handshake_buffer(&merged_handshake, |buffer| ByteBuf(buffer.as_ref()));
                     self.handler
-                        .on_extended_handshake(h)
+                        .on_extended_handshake(&merged)
                         .map_err(Error::Anyhow)?;
                 } else {
                     self.handler

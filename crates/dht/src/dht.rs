@@ -1,7 +1,6 @@
 use std::{
     cmp::Reverse,
-    net::{Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    str::FromStr,
+    net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::{
         Arc,
         atomic::{AtomicU16, Ordering},
@@ -17,7 +16,7 @@ use crate::{
         FindNodeRequest, GetPeersRequest, Message, MessageKind, Node, PingRequest, Response, Want,
     },
     peer_store::PeerStore,
-    routing_table::{InsertResult, NodeStatus, RoutingTable},
+    routing_table::{NodeStatus, RoutingTable},
 };
 use backon::{ExponentialBuilder, Retryable};
 use bencode::ByteBufOwned;
@@ -29,9 +28,7 @@ use futures::{
 use leaky_bucket::RateLimiter;
 use librqbit_core::{
     compact_ip::{CompactSerialize, CompactSerializeFixedLen},
-    crate_version,
     hash_id::Id20,
-    peer_id::generate_azereus_style,
     spawn_utils::{spawn, spawn_with_cancel},
 };
 use librqbit_dualstack_sockets::{BindDevice, UdpSocket};
@@ -58,6 +55,17 @@ pub struct DhtStats {
 
 struct OutstandingRequest {
     done: tokio::sync::oneshot::Sender<crate::Result<ResponseOrError>>,
+}
+
+struct RequestGuard<'state> {
+    requests: &'state DashMap<(u16, SocketAddr), OutstandingRequest>,
+    key: (u16, SocketAddr),
+}
+
+impl Drop for RequestGuard<'_> {
+    fn drop(&mut self) {
+        self.requests.remove(&self.key);
+    }
 }
 
 pub struct WorkerSendRequest {
@@ -106,8 +114,6 @@ trait RecursiveRequestCallbacks: Sized + Send + Sync + 'static {
 }
 
 struct RecursiveRequestCallbacksGetPeers {
-    // Id20::from_str("00000fffffffffffffffffffffffffffffffffff").unwrap()
-    min_distance_to_announce: Id20,
     announce_port: Option<u16>,
 }
 
@@ -133,40 +139,48 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksGetPeers {
             Some(token) => token,
             None => return,
         };
-        if req.info_hash.distance(&target_node) > self.min_distance_to_announce {
-            trace!(
-                "not announcing, {:?} is too far from {:?}",
-                target_node, req.info_hash
-            );
+        let closer_nodes = req
+            .useful_nodes
+            .read()
+            .iter()
+            .filter(|node| {
+                node.last_response.is_some()
+                    && node.id.distance(&req.info_hash) < target_node.distance(&req.info_hash)
+            })
+            .count();
+        if closer_nodes >= 8 {
             return;
         }
-        let (tid, message) = req.dht.create_request(
-            Request::Announce {
-                info_hash: req.info_hash,
-                token: token.clone(),
-                port: announce_port,
+        let dht = req.dht.clone();
+        let info_hash = req.info_hash;
+        let token = token.clone();
+        spawn_with_cancel(
+            debug_span!("announce_peer"),
+            "announce_peer",
+            dht.cancellation_token.clone(),
+            async move {
+                dht.request(
+                    Request::Announce {
+                        info_hash,
+                        token,
+                        port: announce_port,
+                    },
+                    addr,
+                )
+                .await?;
+                Ok::<(), crate::Error>(())
             },
-            addr,
         );
-
-        let _ = req.dht.worker_sender.send(WorkerSendRequest {
-            our_tid: Some(tid),
-            message,
-            addr,
-        });
     }
 }
 
 struct RecursiveRequestCallbacksFindNodes {}
 impl RecursiveRequestCallbacks for RecursiveRequestCallbacksFindNodes {
     fn on_request_start(&self, req: &RecursiveRequest<Self>, target_node: Id20, addr: SocketAddr) {
-        let mut rt = req.dht.get_table_for_addr(addr).write();
-        match rt.add_node(target_node, addr) {
-            InsertResult::WasExisting | InsertResult::ReplacedBad(_) | InsertResult::Added => {
-                rt.mark_outgoing_request(&target_node, now());
-            }
-            InsertResult::Ignored => {}
-        }
+        req.dht
+            .get_table_for_addr(addr)
+            .write()
+            .mark_outgoing_request(&target_node, now());
     }
 
     fn on_request_end(
@@ -217,13 +231,7 @@ impl RequestPeersStream {
                 useful_nodes: RwLock::new(Vec::new()),
                 peer_tx,
                 node_tx,
-                callbacks: RecursiveRequestCallbacksGetPeers {
-                    min_distance_to_announce: Id20::from_str(
-                        "0000ffffffffffffffffffffffffffffffffffff",
-                    )
-                    .unwrap(),
-                    announce_port,
-                },
+                callbacks: RecursiveRequestCallbacksGetPeers { announce_port },
             });
             rp.request_peers_forever(node_rx, is_v4)
         };
@@ -437,7 +445,7 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
             self.callbacks.on_request_end(self, id, addr, &response);
         }
 
-        let response = match self.dht.request(self.request.clone(), addr).await {
+        let response = match response {
             Ok(ResponseOrError::Response(r)) => r,
             Ok(ResponseOrError::Error(e)) => {
                 debug!("error response: {e:?}");
@@ -465,7 +473,9 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
                     .iter()
                     .flat_map(|n| n.iter().map(|n| n.as_socketaddr())),
             )
-            .filter(|node| addr.is_ipv4() == node.addr.is_ipv4());
+            .filter(|node| self.dht.supports_address(node.addr))
+            .filter(|node| node.id != self.dht.node_id())
+            .filter(|node| crate::node_id::is_valid(node.id, node.addr.ip()));
 
         let now = now();
 
@@ -571,7 +581,9 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
 }
 
 pub struct DhtState {
-    id: Id20,
+    id: RwLock<Id20>,
+    observed_address: RwLock<Option<IpAddr>>,
+    read_only: bool,
     next_transaction_id: AtomicU16,
 
     // Created requests: (transaction_id, addr) => Requests.
@@ -593,6 +605,7 @@ pub struct DhtState {
 }
 
 impl DhtState {
+    #[allow(clippy::too_many_arguments)]
     fn new_internal(
         id: Id20,
         sender: UnboundedSender<WorkerSendRequest>,
@@ -601,11 +614,14 @@ impl DhtState {
         listen_addr: SocketAddr,
         peer_store: PeerStore,
         cancellation_token: CancellationToken,
+        read_only: bool,
     ) -> Self {
         let routing_table_v4 = routing_table_v4.unwrap_or_else(|| RoutingTable::new(id, None));
         let routing_table_v6 = routing_table_v6.unwrap_or_else(|| RoutingTable::new(id, None));
         Self {
-            id,
+            id: RwLock::new(id),
+            observed_address: RwLock::new(None),
+            read_only,
             next_transaction_id: AtomicU16::new(0),
             inflight_by_transaction_id: Default::default(),
             routing_table_v4: RwLock::new(routing_table_v4),
@@ -619,12 +635,19 @@ impl DhtState {
     }
 
     async fn request(&self, request: Request, addr: SocketAddr) -> crate::Result<ResponseOrError> {
+        if !self.supports_address(addr) {
+            return Err(Error::AddressFamily);
+        }
         self.rate_limiter.acquire_one().await;
         let (tid, message) = self.create_request(request, addr);
         let key = (tid, addr);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.inflight_by_transaction_id
             .insert(key, OutstandingRequest { done: tx });
+        let _guard = RequestGuard {
+            requests: &self.inflight_by_transaction_id,
+            key,
+        };
         trace!("sending {message:?}");
         match self.worker_sender.send(WorkerSendRequest {
             our_tid: Some(tid),
@@ -665,38 +688,42 @@ impl DhtState {
 
         let message = match request {
             Request::GetPeers(info_hash) => Message {
+                read_only: self.read_only,
                 transaction_id: ByteBufOwned::from(transaction_id_buf.as_ref()),
                 version: None,
                 ip: None,
                 kind: MessageKind::GetPeersRequest(GetPeersRequest {
-                    id: self.id,
+                    id: self.node_id(),
                     info_hash,
                     want,
                 }),
             },
             Request::FindNode(target) => Message {
+                read_only: self.read_only,
                 transaction_id: ByteBufOwned::from(transaction_id_buf.as_ref()),
                 version: None,
                 ip: None,
                 kind: MessageKind::FindNodeRequest(FindNodeRequest {
-                    id: self.id,
+                    id: self.node_id(),
                     target,
                     want,
                 }),
             },
             Request::Ping => Message {
+                read_only: self.read_only,
                 transaction_id: ByteBufOwned::from(transaction_id_buf.as_ref()),
                 version: None,
                 ip: None,
-                kind: MessageKind::PingRequest(PingRequest { id: self.id }),
+                kind: MessageKind::PingRequest(PingRequest { id: self.node_id() }),
             },
             Request::Announce {
                 info_hash,
                 token,
                 port,
             } => Message {
+                read_only: self.read_only,
                 kind: MessageKind::AnnouncePeer(AnnouncePeer {
-                    id: self.id,
+                    id: self.node_id(),
                     implied_port: 0,
                     info_hash,
                     port,
@@ -772,6 +799,9 @@ impl DhtState {
         msg: Message<ByteBufOwned>,
         addr: SocketAddr,
     ) -> crate::Result<()> {
+        if !self.supports_address(addr) {
+            return Err(Error::AddressFamily);
+        }
         match &msg.kind {
             // If it's a response to a request we made, find the request task, notify it with the response,
             // and let it handle it.
@@ -791,6 +821,16 @@ impl DhtState {
                     }
                 };
 
+                if let MessageKind::Response(response) = &msg.kind {
+                    if !crate::node_id::is_valid(response.id, addr.ip()) {
+                        let _ = request.done.send(Err(Error::InvalidNodeId));
+                        return Err(Error::InvalidNodeId);
+                    }
+                    self.observe_external_address(msg.ip);
+                    let mut table = self.get_table_for_addr(addr).write();
+                    table.add_node(response.id, addr);
+                    table.mark_response(&response.id, now());
+                }
                 let response_or_error = match msg.kind {
                     MessageKind::Error(e) => ResponseOrError::Error(e),
                     MessageKind::Response(r) => ResponseOrError::Response(r),
@@ -810,17 +850,37 @@ impl DhtState {
             _ => {}
         };
 
+        if self.read_only {
+            return Ok(());
+        }
+        let sender_id = match &msg.kind {
+            MessageKind::PingRequest(request) => request.id,
+            MessageKind::FindNodeRequest(request) => request.id,
+            MessageKind::GetPeersRequest(request) => request.id,
+            MessageKind::AnnouncePeer(request) => request.id,
+            _ => unreachable!(),
+        };
+        if !crate::node_id::is_valid(sender_id, addr.ip()) {
+            return Err(Error::InvalidNodeId);
+        }
+        if !msg.read_only {
+            let mut table = self.get_table_for_addr(addr).write();
+            table.add_node(sender_id, addr);
+            table.mark_last_query(&sender_id, now());
+        }
+
         trace!("received query from {addr}: {msg:?}");
 
         match &msg.kind {
             // Otherwise, respond to a query.
             MessageKind::PingRequest(req) => {
                 let message = Message {
+                    read_only: false,
                     transaction_id: msg.transaction_id,
                     version: None,
                     ip: Some(addr),
                     kind: MessageKind::Response(bprotocol::Response {
-                        id: self.id,
+                        id: self.node_id(),
                         ..Default::default()
                     }),
                 };
@@ -843,14 +903,23 @@ impl DhtState {
                     .mark_last_query(&ann.id, now());
                 let added = self.peer_store.store_peer(ann, addr);
                 trace!("{addr}: added_peer={added}, announce={ann:?}");
+                let kind = if added {
+                    MessageKind::Response(bprotocol::Response {
+                        id: self.node_id(),
+                        ..Default::default()
+                    })
+                } else {
+                    MessageKind::Error(ErrorDescription {
+                        code: 203,
+                        description: ByteBufOwned::from(&b"invalid announce"[..]),
+                    })
+                };
                 let message = Message {
+                    read_only: false,
                     transaction_id: msg.transaction_id,
                     version: None,
                     ip: Some(addr),
-                    kind: MessageKind::Response(bprotocol::Response {
-                        id: self.id,
-                        ..Default::default()
-                    }),
+                    kind,
                 };
                 self.worker_sender
                     .send(WorkerSendRequest {
@@ -872,11 +941,12 @@ impl DhtState {
                     .write()
                     .mark_last_query(&req.id, now());
                 let message = Message {
+                    read_only: false,
                     transaction_id: msg.transaction_id,
                     version: None,
                     ip: Some(addr),
                     kind: MessageKind::Response(bprotocol::Response {
-                        id: self.id,
+                        id: self.node_id(),
                         nodes,
                         nodes6,
                         values: Some(compact_peer_info),
@@ -904,11 +974,12 @@ impl DhtState {
                     .write()
                     .mark_last_query(&req.id, now());
                 let message = Message {
+                    read_only: false,
                     transaction_id: msg.transaction_id,
                     version: None,
                     ip: Some(addr),
                     kind: MessageKind::Response(bprotocol::Response {
-                        id: self.id,
+                        id: self.node_id(),
                         nodes,
                         nodes6,
                         ..Default::default()
@@ -930,7 +1001,7 @@ impl DhtState {
 
     pub fn get_stats(&self) -> DhtStats {
         DhtStats {
-            id: self.id,
+            id: self.node_id(),
             outstanding_requests: self.inflight_by_transaction_id.len(),
             routing_table_size: self.routing_table_v4.read().len(),
             routing_table_size_v6: self.routing_table_v6.read().len(),
@@ -985,15 +1056,21 @@ impl DhtWorker {
             .collect::<Vec<_>>();
         let v4 = RecursiveRequest::find_node_for_routing_table(
             self.dht.clone(),
-            self.dht.id,
-            addrs.iter().copied().filter(|a| a.is_ipv4()),
+            self.dht.node_id(),
+            addrs
+                .iter()
+                .copied()
+                .filter(|a| a.is_ipv4() && self.dht.supports_address(*a)),
         )
         .instrument(debug_span!("v4"));
 
         let v6 = RecursiveRequest::find_node_for_routing_table(
             self.dht.clone(),
-            self.dht.id,
-            addrs.iter().copied().filter(|a| a.is_ipv6()),
+            self.dht.node_id(),
+            addrs
+                .iter()
+                .copied()
+                .filter(|a| a.is_ipv6() && self.dht.supports_address(*a)),
         )
         .instrument(debug_span!("v6"));
 
@@ -1018,6 +1095,9 @@ impl DhtWorker {
     }
 
     async fn bootstrap(&self, bootstrap_addrs: &[String]) -> crate::Result<()> {
+        if bootstrap_addrs.is_empty() {
+            return Ok(());
+        }
         let mut futs = FuturesUnordered::new();
 
         for addr in bootstrap_addrs.iter() {
@@ -1163,14 +1243,30 @@ impl DhtWorker {
                     trace!("{}: sending {:?}", addr, &message);
                 }
                 buf.clear();
-                bprotocol::serialize_message(
-                    &mut buf,
-                    message.transaction_id,
-                    message.version,
-                    message.ip,
-                    message.kind,
-                )
-                .unwrap();
+                if message.read_only {
+                    bprotocol::serialize_message_with_read_only(
+                        &mut buf,
+                        message.transaction_id,
+                        message.version,
+                        message.ip,
+                        message.kind,
+                        true,
+                    )?;
+                } else {
+                    bprotocol::serialize_message(
+                        &mut buf,
+                        message.transaction_id,
+                        message.version,
+                        message.ip,
+                        message.kind,
+                    )?;
+                }
+                if buf.len() > bprotocol::MAX_DHT_PACKET_SIZE {
+                    if let Some(tid) = our_tid {
+                        self.on_send_error(tid, addr, Error::PacketTooLarge);
+                    }
+                    continue;
+                }
                 if let Err(e) = socket.send_to(&buf, addr).await {
                     debug!("error sending to {addr}: {e:#}");
                     if let Some(tid) = our_tid {
@@ -1181,7 +1277,7 @@ impl DhtWorker {
             Err(Error::DhtDead)
         };
         let reader = async {
-            let mut buf = vec![0u8; 16384];
+            let mut buf = vec![0u8; bprotocol::MAX_DHT_PACKET_SIZE + 1];
             loop {
                 let (size, addr) = socket.recv_from(&mut buf).await.map_err(Error::Recv)?;
                 match bprotocol::deserialize_message::<ByteBufOwned>(&buf[..size]) {
@@ -1275,6 +1371,7 @@ impl DhtWorker {
 
 #[derive(Default)]
 pub struct DhtConfig<'a> {
+    pub read_only: bool,
     pub peer_id: Option<Id20>,
     pub bootstrap_addrs: Option<Vec<String>>,
     pub routing_table: Option<RoutingTable>,
@@ -1302,7 +1399,7 @@ impl DhtState {
             let socket = UdpSocket::bind_udp(
                 addr,
                 librqbit_dualstack_sockets::BindOpts {
-                    request_dualstack: true,
+                    request_dualstack: addr.ip().is_unspecified(),
                     reuseport: false,
                     device: config.bind_device,
                 },
@@ -1314,7 +1411,12 @@ impl DhtState {
 
             let peer_id = config
                 .peer_id
-                .unwrap_or_else(|| generate_azereus_style(*b"rQ", crate_version!()));
+                .unwrap_or_else(|| crate::node_id::generate(listen_addr.ip(), rand::random()));
+            if !listen_addr.ip().is_unspecified()
+                && !crate::node_id::is_valid(peer_id, listen_addr.ip())
+            {
+                return Err(Error::InvalidNodeId);
+            }
             info!("starting up DHT with peer id {:?}", peer_id);
             let bootstrap_addrs = config
                 .bootstrap_addrs
@@ -1331,6 +1433,7 @@ impl DhtState {
                 listen_addr,
                 config.peer_store.unwrap_or_else(|| PeerStore::new(peer_id)),
                 token,
+                config.read_only,
             ));
 
             spawn_with_cancel(
@@ -1360,6 +1463,61 @@ impl DhtState {
 
     pub fn listen_addr(&self) -> SocketAddr {
         self.listen_addr
+    }
+
+    pub fn node_id(&self) -> Id20 {
+        return *self.id.read();
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        return self.read_only;
+    }
+
+    fn supports_address(&self, address: SocketAddr) -> bool {
+        return address.port() != 0
+            && (self.listen_addr.ip().is_unspecified()
+                || self.listen_addr.is_ipv4() == address.is_ipv4());
+    }
+
+    fn observe_external_address(&self, address: Option<SocketAddr>) {
+        if !self.listen_addr.ip().is_unspecified() {
+            return;
+        }
+        let Some(address) = address else { return };
+        let address = address.ip().to_canonical();
+        if address.is_unspecified() || address.is_multicast() {
+            return;
+        }
+        let mut previous = self.observed_address.write();
+        if *previous == Some(address) {
+            return;
+        }
+        let new_id = crate::node_id::generate(address, rand::random());
+        *self.id.write() = new_id;
+        for table in [&self.routing_table_v4, &self.routing_table_v6] {
+            let mut table = table.write();
+            let contacts = table
+                .iter()
+                .map(|node| (node.id(), node.addr()))
+                .collect::<Vec<_>>();
+            *table = RoutingTable::new(new_id, None);
+            for (id, address) in contacts {
+                table.add_node(id, address);
+            }
+        }
+        *previous = Some(address);
+    }
+
+    pub async fn add_bootstrap_node(self: &Arc<Self>, address: SocketAddr) -> crate::Result<()> {
+        if !self.supports_address(address) {
+            return Err(Error::AddressFamily);
+        }
+        return RecursiveRequest::find_node_for_routing_table(
+            self.clone(),
+            self.node_id(),
+            std::iter::once(address),
+        )
+        .await;
     }
 
     pub fn stats(&self) -> DhtStats {

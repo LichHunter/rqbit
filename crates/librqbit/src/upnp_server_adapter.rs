@@ -392,6 +392,7 @@ mod tests {
 
     fn create_torrent(name: Option<&str>, files: &[&str]) -> TorrentMetaV1Owned {
         TorrentMetaV1Owned {
+            nodes: Vec::new(),
             announce: None,
             announce_list: vec![],
             info: bencode::WithRawBytes {

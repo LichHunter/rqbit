@@ -1,4 +1,9 @@
-use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
+#![allow(clippy::needless_return)]
+
+use std::{
+    collections::HashSet,
+    net::{SocketAddr, SocketAddrV4, SocketAddrV6},
+};
 
 use buffers::{ByteBuf, ByteBufOwned, ByteBufT};
 use librqbit_core::compact_ip::{
@@ -6,6 +11,7 @@ use librqbit_core::compact_ip::{
 };
 use serde_derive::{Deserialize, Serialize};
 
+#[derive(Clone, Copy)]
 pub struct PexPeerInfo {
     pub flags: u8,
     pub addr: SocketAddr,
@@ -97,6 +103,47 @@ impl<B: ByteBufT> UtPex<B> {
 }
 
 impl<'a> UtPex<ByteBuf<'a>> {
+    pub fn validate(&self, initial: bool) -> Result<(), &'static str> {
+        for (peers, flags) in [
+            (
+                self.added.as_ref().map(|peers| peers.iter().count()),
+                self.added_f.as_ref(),
+            ),
+            (
+                self.added6.as_ref().map(|peers| peers.iter().count()),
+                self.added6_f.as_ref(),
+            ),
+        ] {
+            if let Some(flags) = flags
+                && flags.iter().count() != peers.unwrap_or_default()
+            {
+                return Err("PEX flag count does not match address count");
+            }
+        }
+        let mut added = HashSet::new();
+        for peer in self.added_peers() {
+            if !added.insert(peer.addr) {
+                return Err("duplicate added PEX contact");
+            }
+        }
+        let mut dropped = HashSet::new();
+        for peer in self.dropped_peers() {
+            if added.contains(&peer.addr) {
+                return Err("PEX contact both added and dropped");
+            }
+            if !dropped.insert(peer.addr) {
+                return Err("duplicate dropped PEX contact");
+            }
+        }
+        if added.is_empty() && dropped.is_empty() {
+            return Err("empty PEX update");
+        }
+        if !initial && (added.len() > 50 || dropped.len() > 50) {
+            return Err("PEX update exceeds 50 added or dropped contacts");
+        }
+        return Ok(());
+    }
+
     fn added_peers_inner<T: CompactSerialize + CompactSerializeFixedLen + Into<SocketAddr>>(
         &self,
         buf: &Option<CompactListInBuffer<ByteBuf<'a>, T>>,
@@ -126,6 +173,29 @@ impl<'a> UtPex<ByteBuf<'a>> {
 }
 
 impl UtPex<ByteBufOwned> {
+    pub fn from_peers(
+        peers: impl Iterator<Item = PexPeerInfo> + Clone,
+        dropped: impl Iterator<Item = SocketAddr> + Clone,
+    ) -> Self {
+        let mut message = Self::from_addrs(peers.clone().map(|peer| peer.addr), dropped);
+        if message.added.is_some() {
+            message.added_f = Some(CompactListInBufferOwned::new_from_iter(
+                peers
+                    .clone()
+                    .filter(|peer| peer.addr.is_ipv4())
+                    .map(|peer| Flags(peer.flags)),
+            ));
+        }
+        if message.added6.is_some() {
+            message.added6_f = Some(CompactListInBufferOwned::new_from_iter(
+                peers
+                    .filter(|peer| peer.addr.is_ipv6())
+                    .map(|peer| Flags(peer.flags)),
+            ));
+        }
+        return message;
+    }
+
     pub fn from_addrs(
         addrs_live: impl Iterator<Item = SocketAddr> + Clone,
         addrs_closed: impl Iterator<Item = SocketAddr> + Clone,
@@ -175,6 +245,68 @@ mod tests {
     use buffers::ByteBuf;
 
     use super::*;
+
+    #[test]
+    fn validates_empty_and_overlapping_updates() {
+        let empty = UtPex::<ByteBufOwned>::default();
+        assert!(empty.as_borrowed().validate(true).is_err());
+        let address: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let overlap = UtPex::from_addrs([address].into_iter(), [address].into_iter());
+        assert!(overlap.as_borrowed().validate(true).is_err());
+        let duplicates = UtPex::from_addrs([address, address].into_iter(), std::iter::empty());
+        assert!(duplicates.as_borrowed().validate(true).is_err());
+        let duplicates = UtPex::from_addrs(std::iter::empty(), [address, address].into_iter());
+        assert!(duplicates.as_borrowed().validate(true).is_err());
+    }
+
+    #[test]
+    fn flags_follow_their_address_family_and_preserve_unknown_bits() {
+        let ipv4 = PexPeerInfo {
+            addr: "127.0.0.1:1234".parse().unwrap(),
+            flags: 0x16,
+        };
+        let ipv6 = PexPeerInfo {
+            addr: "[::1]:5678".parse().unwrap(),
+            flags: 0x82,
+        };
+        let message = UtPex::from_peers([ipv6, ipv4].into_iter(), std::iter::empty());
+        let borrowed = message.as_borrowed();
+        assert_eq!(borrowed.validate(false), Ok(()));
+        let peers: Vec<_> = borrowed.added_peers().collect();
+        assert_eq!(peers[0].addr, ipv4.addr);
+        assert_eq!(peers[0].flags, ipv4.flags);
+        assert_eq!(peers[1].addr, ipv6.addr);
+        assert_eq!(peers[1].flags, ipv6.flags);
+    }
+
+    #[test]
+    fn validates_flag_cardinality_and_compact_address_lengths() {
+        let short_flags = b"d5:added12:\x7f\0\0\x01\x04\xd2\x7f\0\0\x01\x16\x2e7:added.f1:\0e";
+        let message = from_bytes::<UtPex<ByteBuf>>(short_flags).unwrap();
+        assert!(message.validate(true).is_err());
+        assert!(from_bytes::<UtPex<ByteBuf>>(b"d5:added5:abcdee").is_err());
+        assert!(from_bytes::<UtPex<ByteBuf>>(b"d6:added617:abcdefghijklmnopqe").is_err());
+    }
+
+    #[test]
+    fn enforces_combined_family_limits_after_initial_message() {
+        let addresses: Vec<SocketAddr> = (1..=51)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .collect();
+        let initial = UtPex::from_addrs(addresses.iter().copied(), std::iter::empty());
+        assert_eq!(initial.as_borrowed().validate(true), Ok(()));
+        assert!(initial.as_borrowed().validate(false).is_err());
+        let update = UtPex::from_addrs(addresses[..50].iter().copied(), std::iter::empty());
+        assert_eq!(update.as_borrowed().validate(false), Ok(()));
+        let dropped = UtPex::from_addrs(std::iter::empty(), addresses.iter().copied());
+        assert!(dropped.as_borrowed().validate(false).is_err());
+        let ipv6: SocketAddr = "[::1]:6789".parse().unwrap();
+        let mixed = UtPex::from_addrs(
+            addresses[..50].iter().copied().chain([ipv6]),
+            std::iter::empty(),
+        );
+        assert!(mixed.as_borrowed().validate(false).is_err());
+    }
 
     fn decode_hex(s: &str) -> Vec<u8> {
         assert!(s.len().is_multiple_of(2));

@@ -260,6 +260,20 @@ impl PieceTracker {
         count
     }
 
+    #[allow(clippy::needless_return)]
+    pub fn release_piece_owned_by(&mut self, peer: PeerHandle, piece: ValidPieceIndex) -> bool {
+        if self
+            .inflight
+            .get(&piece)
+            .is_some_and(|inflight| inflight.peer == peer)
+        {
+            self.inflight.remove(&piece);
+            self.chunks.mark_piece_broken_if_not_have(piece);
+            return true;
+        }
+        return false;
+    }
+
     // === QUERIES ===
 
     /// Get the inflight info for a piece, if it's currently being downloaded.

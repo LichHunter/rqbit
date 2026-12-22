@@ -1,0 +1,616 @@
+# Protocol acceptance
+
+This implements the foundation and the first three phases of the approved BEP roadmap.
+It does **not** claim that the roadmap's 40 outstanding BEPs are implemented.
+Later phases remain gated on their predecessors and their own packet acceptance.
+
+AI assistance was used for the engine changes, fixtures, acceptance tests and
+documentation in these packets.
+
+## Packet boundaries
+
+| Packet | Implementation | Acceptance evidence |
+| --- | --- | --- |
+| P0.1 | Stable seeded content, independently encoded v1 torrents, byte verification, temporary seed storage, bounded child cleanup and timeouts | `unit` job |
+| P0.2 | Transcript-recording scripted TCP peer with named barriers; local recording HTTP and UDP trackers | `unit` job, including deliberately malformed requests |
+| P0.3 | Real TCP and uTP transfers, metadata-only magnet acquisition over each transport, HTTP and UDP compact tracker discovery | `loopback` job |
+| P0.4 | Pinned Python/libtorrent process controller; TCP/uTP downloads in both directions and metadata acquisition | `oracle` provisioning and `interop` job |
+| P0.5 | Independent unit, loopback, Linux namespace, interoperability and compatibility acceptance entry points | Each corresponding job must pass; job availability is not evidence of success |
+
+The support crate is unpublished and has no dependency on `librqbit` or any
+engine codec. It computes fixture hashes with an established digest library
+and encodes test messages independently so implementation mistakes cannot be
+hidden by shared encoders. It is only a development dependency of the engine.
+Existing v1 engine interfaces remain available through compatibility adapters;
+new tracker controls and extension-state operations are additive. Tora sources
+are unchanged by these protocol packets.
+
+## Phase 1 packets
+
+| BEP | Implementation | Acceptance target |
+| --- | --- | --- |
+| 3 | Availability-driven interest, remote not-interested, generation-safe queued upload cancellation; one-shot tracker completion and bounded graceful stop | `protocol_phase1_peer`, `protocol_phase1_trackers` |
+| 10 | Per-connection additive extension maps, explicit disable/re-enable, merged optional fields and retained metadata pieces | `protocol_phase1_extensions`, `protocol_phase1_pex` |
+| 53 | Inclusive bounded selection ranges, duplicate-add union before metadata resolution, saved selection and restart | `protocol_phase1_selection` |
+| 12 | Metainfo tier preservation, randomized intra-tier order, successful-tracker promotion and sequential fallback through one shared HTTP/UDP scheduler | Tracker scheduler units, `protocol_phase1_trackers` |
+| 27 | Sticky private tracker policy, tracker-only initiation, old-peer retirement on failover; no global trackers, DHT, LSD or PEX | `protocol_phase1_trackers`, `protocol_linux` |
+| 11 | Added/dropped validation, optional per-family flags, bounded deltas, one sender per connection and minute pacing | Protocol/runtime units, `protocol_phase1_pex` |
+
+Tracker tasks have independent lifetimes and bounded stop controls rather than
+depending on the consumer continuously polling a peer stream. Known metainfo
+waits for disk initialization before announcing; metadata-only magnets can
+still discover peers before a managed torrent exists. Initial seeds do not
+announce a download completion. Tracker tiers survive JSON restart through the
+saved original metainfo without changing the existing persistence schema.
+
+The local UDP fixture accepts independently decoded BEP 41 URL-data options
+because the pinned oracle sends them; the engine's sender is covered separately
+by Phase 3.
+
+## Phase 2 packets
+
+| BEP | Implementation | Acceptance target |
+| --- | --- | --- |
+| 6 | Opt-in mutual Fast negotiation, strict codecs, initial availability, IPv4 allowed-fast sets, exact request/reject/cancel accounting and legacy fallback | Protocol/runtime units, `protocol_phase2_fast`, `protocol_interop` |
+| 54 | Independently negotiated `lt_donthave` receiver, immediate availability removal, legacy implicit cancellation versus Fast explicit rejection and alternate-peer recovery | Codec/runtime units, `protocol_phase2_donthave` |
+| 21 | Selected versus whole-torrent completion, changing `upload_only` on existing connections, HTTP `event=paused`, positive whole-torrent remaining bytes and continued verified uploads | Scheduler/runtime units, `protocol_phase2_partial`, `protocol_interop` |
+| 16 | Opt-in fully verified superseeding, empty initial availability, controlled per-peer advertisements, redistribution evidence and disconnected-owner reassignment | Policy units, `protocol_phase2_superseed`, `protocol_interop` |
+
+`AddTorrentOptions::enable_fast` and `AddTorrentOptions::super_seeding` both
+default to false. Superseeding requires complete, verified content; initialization
+failures remain visible in the managed torrent error state. Ordinary upload and
+storage implementations remain shared with normal seeding. Partial-seed uploads
+read exactly the requested chunk, including at the boundary of a selected file
+followed by an unavailable file.
+
+Superseeding hides `upload_only` in both initial and subsequent extended
+handshakes: advertising upload-only with deliberately empty availability causes
+independent clients to disconnect before the next directed piece advertisement.
+Legacy peers may omit their initial bitmap; provisional grants are repaired when
+their first availability arrives, without treating existing pieces as new
+redistribution evidence. Previously advertised pieces remain uploadable after a
+peer advances to its next grant.
+
+BEP 6 defines its canonical allowed-fast algorithm for IPv4 only. IPv6 connections
+can negotiate Fast without this implementation inventing an IPv6 allowed-fast
+set. BEP 15 defines no UDP `paused` event number: partial UDP announces retain
+the actual whole-torrent remaining bytes and use event zero; BEP 21's explicit
+`paused` signaling is provided over HTTP. The engine does not routinely evict
+verified pieces, so BEP 54's receiver is integrated; its sender codec is available
+without adding a speculative piece-eviction policy.
+
+## Phase 3 packets
+
+| BEP | Implementation | Acceptance target |
+| --- | --- | --- |
+| 15 | Correlated UDP connect/announce/scrape, expiring connection IDs, exponential retransmission and cancellation | UDP transport units, `protocol_phase3_trackers` |
+| 48 | Bounded HTTP multihash scrape, binary keys, unsigned counters and typed failures | HTTP codec units, `protocol_phase3_trackers` |
+| 31 | Positive-minute retry embargoes and permanent `never`, respected by the shared scheduler and explicit scrape requests | HTTP/client/scheduler units, `protocol_phase3_trackers` |
+| 24 | Packed external address decoding and bounded per-infohash/tracker/source observations, without routing changes | HTTP/client units, `protocol_phase3_trackers` |
+| 41 | UDP URLData chunking preserving encoded path, query and passkeys; sanitized transport diagnostics | UDP/client units, `protocol_phase3_trackers` |
+| 7 | Per-configured-address HTTP/UDP routes, IPv6 peer decoding and stable peer ID/key across addresses | Transport units, `protocol_phase3_trackers` |
+| 34 | Ordered DNS TXT preferences, explicit denial, TTL caching and original-URL fallback on absent or failed preferences | DNS units, `protocol_phase3_trackers` |
+
+`Session::scrape_tracker` queries statistics without adding a torrent or joining
+a swarm. It shares the tracker transport client and its retry embargoes. The
+existing announce scheduler still owns tier selection and lifecycle events.
+HTTP requests and bodies are bounded; UDP retransmission starts at 15 seconds,
+doubles through exponent eight, and remains cancellable. Session shutdown keeps
+the existing two-second tracker deadline rather than awaiting retransmissions.
+Explicit scrapes accept at most 64 distinct hashes. Retry guards retain at most
+256 active or embargoed endpoints; capacity exhaustion rejects new endpoints
+rather than forgetting a permanent `never` response.
+Embargoes live with the shared tracker client/session; they are not persisted
+across a process restart.
+
+`SessionOptions::tracker_bind_addresses` explicitly selects tracker source IPs;
+each route retains the configured device policy. An empty list uses a concrete
+listener address when available, otherwise the existing OS-selected source.
+Wildcard listeners do not enumerate or publish unrelated interfaces. Resolver
+injection through `tracker_dns_resolver` supports controlled DNS environments;
+the default reads the platform's configured name servers. No public DNS fallback
+is hardcoded. IPv4-only policy excludes IPv6 tracker routes and peers.
+
+`Session::tracker_external_addresses` returns observations with their torrent,
+tracker and local-source provenance. Reports never modify listeners, DHT node
+identity, peer routing or announced IP parameters. Unspecified, multicast and
+IPv4 broadcast hints are ignored. URL paths, credentials and queries are omitted
+from automatic tracker failure diagnostics.
+
+## Acceptance jobs
+
+From the rqbit directory, with Python 3, Rust and `loglense` available:
+
+```sh
+python3 scripts/protocol_acceptance.py unit
+python3 scripts/protocol_acceptance.py loopback
+python3 scripts/protocol_acceptance.py phase1
+python3 scripts/protocol_acceptance.py phase2
+python3 scripts/protocol_acceptance.py phase3
+python3 scripts/protocol_acceptance.py check
+python3 scripts/protocol_acceptance.py clippy
+python3 scripts/protocol_acceptance.py component-regressions
+python3 scripts/protocol_acceptance.py linux
+python3 scripts/protocol_acceptance.py oracle
+python3 scripts/protocol_acceptance.py interop --oracle-python /nix/store/RESOLVED-python3-env/bin/python3
+python3 scripts/protocol_acceptance.py compatibility --compatibility-root ..
+python3 scripts/protocol_acceptance.py compatibility-tests --compatibility-root ..
+```
+
+The runner uses the loglense MCP protocol, starts each command with an explicit
+working directory, waits in at most 30-second slices, and returns nonzero for
+failed commands, missing tools, interrupted runs or malformed MCP responses.
+Interrupted or indeterminate runs are terminated through a fresh MCP connection
+before the runner exits.
+The `oracle` job prints the interpreter path used by the `interop` job. Nix
+provisioning uses the `nixpkgs-src` revision and content hash already locked in
+the parent project's `devenv.lock`, not a moving package version.
+
+The `linux` job requires Linux, `unshare`, `iproute2`, and permission to create
+unprivileged user/network namespaces. It re-executes the test binary inside a
+new namespace with only loopback enabled. It never requires sudo and fails,
+rather than skipping, when namespace setup is unavailable. The private-swarm
+case enables real locally bootstrapped DHT and multicast LSD in that isolated
+namespace. Packet and multicast captures must first observe a public torrent's
+get-peers, announce-peer and BT-SEARCH traffic, then observe no private torrent
+discovery traffic during a tracker-discovered transfer. NAT scenarios remain
+gated on their later BEPs.
+
+The `interop` job requires the pinned oracle interpreter; it never substitutes
+an arbitrary system installation or a running external client. Capability
+status lives in `scripts/protocol-oracle-capabilities.json`; only successful
+independent-client scenarios justify marking a capability demonstrated.
+
+Portable tests are independent of the opt-in `protocol-linux-tests` and
+`protocol-interop-tests` features. Each scenario generates its own deterministic
+torrent, uses temporary directories and ephemeral ports, disables DHT and LSD,
+and verifies the downloaded bytes. Tracker-discovery scenarios provide no
+explicit peer addresses. Session cancellation guards and bounded waits clean
+up failures as well as successful runs. Tracker announces use the actual bound
+listener port, including loopback tests, while the existing loopback suppression
+of public DHT/LSD port advertisement remains unchanged outside explicit test
+configuration.
+
+Component regressions select library unit tests; they do not try to build
+unrelated examples with disabled default features. Existing Tora PostgreSQL
+tests retain their pre-existing opt-in database requirement. The default
+compatibility job does not claim those database tests ran.
+
+## Scope and gates
+
+Foundation tests alone do not establish the Phase 1 milestones. Run the dedicated
+`phase1` job, component regressions, namespace capture tests and pinned-oracle
+interop scenarios together before accepting the Phase 1 gate.
+Do not weaken assertions or change Tora callers to accommodate an engine
+regression. The oracle demonstrates supported negotiation, HTTP/UDP tracker
+discovery and private transfers; scripted peers cover extension renegotiation
+and local trackers cover tier ordering and private failover. No independent-client
+extension-renegotiation, tier-failover or private-uTP conformance claim is made.
+
+## Recorded validation
+
+Local acceptance on 2026-12-20, using the pinned libtorrent 2.1.2 oracle:
+
+| Check | Result | Loglense run |
+| --- | --- | --- |
+| Support fixtures | 51 passed, no skips | `20261220-W40QJJ` |
+| Portable protocol transfers | 6 passed, no skips | `20261220-NK5XT4` |
+| Independent TCP/uTP transfers and metadata | 6 passed, no skips | `20261220-WMYA8T` |
+| Unprivileged namespace transfer | Passed, including child-process execution | `20261220-F3NB56` |
+| Core, peer, tracker and DHT component units | 80 passed; 1 pre-existing ignored test | `20261220-5DWG16` |
+| Existing engine library units | 27 passed; 2 ignored, 6 filtered | `20261220-HMVT2T` |
+| Tora compile compatibility | Passed, all daemon targets | `20261220-590QQ1` |
+| Existing Tora CLI/daemon/integration tests | 142 passed; 3 pre-existing PostgreSQL tests ignored | `20261220-6RW4J3` |
+| Check, all new test targets | Passed | `20261220-0H46AD` |
+| Clippy, all new test targets | Passed; existing engine/DHT warnings remain | `20261220-DVBVHB` |
+| Acceptance-runner interruption cleanup | Passed; detached child reached terminal state | `20261220-J36W72` |
+
+The engine-library unit command explicitly excludes legacy E2Es and the
+public-URL test. New isolated E2Es run in the separate acceptance targets;
+none of their cases are ignored. These results establish the P0 foundation,
+not Phase 1 or full conformance of any outstanding BEP.
+
+## Phase 1 validation
+
+The six Phase 1 packets pass their accumulated acceptance gate on 2026-12-20:
+
+| Check | Result | Loglense run |
+| --- | --- | --- |
+| Phase 1 scripted/loopback scenarios | 21 passed, no skips: 2 peer, 3 extension, 5 selection, 9 tracker/private, 2 PEX | `20261220-REEZY1` |
+| Support fixtures | 64 passed, no skips | `20261220-9XJEFN` |
+| Existing P0 portable transfers | 6 passed, no skips | `20261220-4P4ZG8` |
+| Core, peer, tracker and DHT component units | 158 passed; 1 pre-existing ignored test | `20261220-EZBQNK` |
+| Engine library units | 45 passed; 2 pre-existing ignored, 6 legacy/public-network cases filtered | `20261220-K28XKM` |
+| Unprivileged Linux namespace scenarios | 2 passed, including real private transfer and positive-control discovery captures | `20261220-9Q5TWV` |
+| Independent libtorrent interoperability and oracle safety | 16 passed, no skips | `20261220-BHHDHR` |
+| Tora compile compatibility | Passed, all daemon targets | `20261220-1WDF22` |
+| Existing Tora CLI/daemon/integration tests | 142 passed; 3 pre-existing PostgreSQL tests ignored | `20261220-DNHCNB` |
+| Check, all protocol targets | Passed | `20261220-HYRNRK` |
+| Clippy, all protocol targets | Passed; existing engine/DHT warnings only | `20261220-76724Z` |
+
+The tracker scenarios include a never-replying HTTP tracker: session stop must
+return within three seconds, and repeated stop within one second. A separate
+private failover scenario requires immediate re-connection to a contact shared
+by both trackers, without waiting for a repeated advertisement. PEX scenarios
+require bytes from the independently discovered seed and an untouched
+dropped-contact canary after repeated/unrelated extension updates.
+
+Namespace capture evidence also passes independently in `20261220-F5N5Y1` and
+`20261220-2Z8572`: the public control produces two get-peers queries, one
+announce-peer and one LSD BT-SEARCH; all corresponding private counters are zero.
+The implementation does not claim full conformance beyond these tested Phase 1
+scenarios, nor completion of any later roadmap phase.
+
+## Phase 2 validation
+
+The four Phase 2 packets pass their accumulated acceptance gate on 2026-12-20:
+
+| Check | Result | Loglense run |
+| --- | --- | --- |
+| Phase 2 scripted/loopback scenarios | 30 passed, no skips: 9 Fast, 2 availability withdrawal, 2 partial-seed, 17 superseed | `20261220-5RK740` |
+| Independent libtorrent interoperability and oracle safety | 23 passed, no skips; includes Fast transfers in both directions, partial uploads and two-leecher superseeding with Fast enabled and disabled | `20261220-65WR3W` |
+| Independent interoperability repeat | All 23 passed again, no skips | `20261220-E9TACS` |
+| Engine library units | 85 passed; 2 pre-existing ignored, 6 legacy/public-network cases filtered | `20261220-WX8HFD` |
+| Core, peer, tracker and DHT component units | 194 passed; 1 pre-existing ignored test | `20261220-VHQ03G` |
+| Accumulated Phase 1 scenarios | 21 passed, no skips | `20261220-F81PNG` |
+| Support fixtures | 64 passed, no skips | `20261220-6VY4B2` |
+| Existing P0 portable transfers | 6 passed, no skips | `20261220-JW5S4T` |
+| Unprivileged Linux namespace scenarios | 2 passed, including private discovery suppression with public positive controls | `20261220-XAWN5W` |
+| Tora compile compatibility | Passed, all daemon targets | `20261220-XCSX91` |
+| Existing Tora CLI/daemon/integration tests | 142 passed; 3 pre-existing PostgreSQL tests ignored | `20261220-Q12JJM` |
+| Check, all protocol targets | Passed | `20261220-WQXM8X` |
+| Clippy, all protocol targets | Passed; existing engine/DHT warnings remain | `20261220-0NX3DB` |
+
+Fast tests check exact negotiated frames, exclusive initial availability,
+choke/reject/cancel accounting, unavailable-piece rejection and legacy fallback.
+Availability-withdrawal tests require an actual pending request and recovery
+through a second real seed; Fast retains that reservation until an exact reject.
+Partial-seed tests verify selected-file uploads, positive whole-torrent tracker
+remaining bytes, repeated HTTP paused events, existing-connection upload-only
+transitions and exactly one whole-torrent completion.
+
+Superseed tests include known pieces, disconnect/reconnect, old-piece re-requests
+and quiet BEP 10 peers waiting for grants before expressing interest. Independent
+tests use two separate pinned libtorrent processes, disjoint directed grants and
+real bidirectional inter-leecher Piece payloads. Both outputs must finish, undergo
+independent disk rechecks and match every fixture byte and hash. Recording links
+are finalized only after verified completion; only normal transport closure
+errors are accepted at that stage, never framing errors, timeouts or transcript
+bound violations.
+
+These results cover the implemented Phase 2 behavior, not universal BEP
+conformance or completion of any later roadmap phase. The IPv6 allowed-fast,
+UDP paused-event and availability-eviction boundaries stated above remain explicit.
+
+## Phase 3 validation
+
+The seven tracker-capability packets have local acceptance evidence on
+2026-12-22, using the same pinned libtorrent 2.1.2 oracle:
+
+| Check | Result | Loglense run |
+| --- | --- | --- |
+| Phase 3 engine tracker scenarios | 12 passed, no skips | `20261222-YJDTWE` |
+| Phase 3 repeatability | Five complete runs, 60 passed | `20261222-SM0KVS` |
+| Tracker codec, client, scheduler and DNS units | 141 passed; 1 existing public-tracker test ignored | `20261222-1MBX65` |
+| Bencode bounds and unsigned-count regressions | 26 passed, no skips | `20261222-1MBX65` |
+| Support fixtures, including independent HTTP/UDP/DNS | 75 passed, no skips | `20261222-GP96JN` |
+| Pinned independent-client interoperability | 25 passed, including both new scrape comparisons | `20261222-SAX7AA` |
+| Accumulated Phase 1 scenarios | 21 passed, no skips | `20261222-Q5VVT8` |
+| Accumulated Phase 2 scripted scenarios | 30 passed, no skips | `20261222-YP9HKS` |
+| Bencode, core, peer, tracker and DHT component units | 298 passed; 1 existing ignored | `20261222-9VX8FD` |
+| Existing engine library units | 85 passed; 2 existing ignored, 6 legacy/public-network cases filtered | `20261222-PHFZPB` |
+| Portable protocol transfers | 6 passed, no skips | `20261222-R96GV7` |
+| Linux namespace scenarios | 2 distinct scenarios passed, including reexecuted child checks | `20261222-X1B8BY` |
+| Existing Tora compile compatibility | Passed, all daemon targets | `20261222-Z9PPVR` |
+| Existing Tora CLI/daemon/integration tests | 142 passed; 3 existing PostgreSQL tests ignored | `20261222-KD3CCV` |
+| Check, all protocol test targets | Passed | `20261222-79KTCB` |
+| Clippy, all protocol test targets | Passed; existing engine/DHT warnings remain | `20261222-91ENF0` |
+| Standalone tracker and bencode Clippy | Passed without warnings, including test targets | `20261222-AJ0ZSS` |
+
+The scrape comparisons verify all three counters against paused independent
+clients and assert no swarm announces before or after shutdown. Their validated
+loopback-only mode disables libtorrent's SSRF path restriction because it would
+otherwise reject its own generated loopback `/scrape` URL. The previous 23
+interop cases retain their original settings and assertions.
+
+Retry expiry/recovery and positive DNS TTL expiry are covered with controlled
+unit state. Engine E2Es prove no premature one-minute retry, permanent suppression,
+real fallback transfers, retained positive TTL entries, zero-TTL queries and fresh
+DNS denial. They do not wait a full minute for retry expiry. Simultaneous
+multi-address source/identity checks use HTTP, while native IPv6 UDP discovery
+has its own real-byte transfer gate. No independent-client retry, external-IP,
+DNS-preference or source-binding policy conformance is claimed. Windows name
+server discovery is implemented but this acceptance was run on Linux.
+
+Earlier full interop attempts exposed intermittent failures in unchanged Phase 2
+superseed cases: a final cross-peer transfer timeout (`20261222-6884Q6`) and
+overlapping lifetime grants after completed transfers (`20261222-1Z6576`). Both
+modes then passed three targeted repetitions (`20261222-22YVPX`), followed by the
+complete passing gate above. No Phase 2 production policy, deadlines or assertions
+were changed to obtain that result; these observations are retained rather than
+claimed as a resolved stability defect.
+
+### Superseed root-cause investigation
+
+Investigation on 2026-12-22 reproduced both failure shapes. The initiating
+failure is in the pinned **libtorrent 2.1.2 oracle's redundant-connection
+handling**, not an unsolicited `upload_only=1` update from rqbit.
+
+When an otherwise idle downloader receives the HAVE for its last missing piece,
+libtorrent's `peer_connection::incoming_have()` marks the remote peer as a seed
+and calls `disconnect_if_redundant()` **before** updating local interest for that
+new piece. `upload_only()` is true for a seed even without an extended handshake.
+If local interest was false, the connection is closed as
+`libtorrent:38: uninteresting upload-only peer`. The final piece is never
+requested on that link. The relevant pinned upstream code is
+[`incoming_have` and `disconnect_if_redundant`](https://github.com/arvidn/libtorrent/blob/v2.1.2/src/peer_connection.cpp)
+and [`upload_only`](https://github.com/arvidn/libtorrent/blob/v2.1.2/include/libtorrent/aux_/peer_connection.hpp).
+
+An isolated two-piece, ordinary legacy-wire probe reproduced this without
+rqbit: announce only piece 0, serve its verified bytes, wait for NotInterested,
+then announce piece 1. With the default redundant-connection policy, libtorrent
+disconnects without requesting piece 1. Changing only
+`close_redundant_connections=false` makes it request piece 1 and finish with
+exact file bytes. Three paired repetitions gave the same result.
+
+The downstream symptoms depend on rqbit's existing superseed state:
+
+- **Duplicate final piece:** `task_peer_chunk_requester()` disconnects a full,
+  uninterested peer at its next five-second poll. `peer_disconnected_filtered()`
+  intentionally releases that peer's unconfirmed piece and assigns it to a
+  waiting peer. The captured final-piece upload occurs again at that exact
+  disconnect, failing the test's lifetime-disjointness assertion. This is
+  legitimate disconnect recovery, not two simultaneous owners.
+- **Timeout:** the second oracle can receive piece 0 over the crosslink before
+  its seed connection opens. Its initial Bitfield then contains piece 0 rather
+  than HaveNone. Initial availability deliberately does not earn redistribution
+  credit, so the first owner's grant of piece 0 stays outstanding. When the
+  completed second owner disconnects after the broken final relay, the first
+  peer is not a grant-free waiter and receives no replacement grant. A controlled
+  delayed second handshake reproduced the original `{0}` / `{1,2,3,4,5}` upload
+  split and the 30-second timeout. The initial-empty crosslink gate does not
+  guarantee initial-empty seed connections.
+
+| Investigation | Result | Loglense run |
+| --- | --- | --- |
+| Unmodified superseed repetition | Duplicate piece 5 on repetition 3 | `20261222-800H72` |
+| Timestamped rqbit and oracle trace | Both modes: final-HAVE oracle disconnect, then five-second rqbit cleanup and duplicate piece 5 | `20261222-J751SF` |
+| Isolated two-piece oracle A/B probe | Three default-policy failures and three exact-byte control completions, all expected assertions passed | `20261222-B5P510` |
+| Delayed second seed handshake, default oracle policy | Fast case times out; initial Bitfield `80`, final piece never relayed | `20261222-9CCVQV` |
+| Same delayed handshake, only oracle redundant cleanup disabled | Fast case finishes and independently rechecks | `20261222-FFP3T4` |
+| Both original modes with only oracle redundant cleanup disabled | 15 repetitions, 30 passes with original transfer/grant/recheck assertions | `20261222-P0PEY1` |
+| Original settings restored, recorder diagnostics retained | 17 scripted superseed cases and all 25 interop cases pass once; not a stability fix | `20261222-3FKT2M` |
+| Interop-target check and Clippy | Passed; existing engine/DHT warnings only | `20261222-AXHW9F` |
+
+At the close of that investigation these controls identified the trigger, but
+were **not a shipped fix**. Temporary oracle settings, peer logging and
+handshake-delay instrumentation were removed.
+Only bounded timestamp/EOF/Bitfield diagnostics were retained in the wire
+recorder, including both seed and crosslink summaries on overlap failures. At
+that point production superseed policy, oracle defaults, test assertions and
+deadlines had not changed. The follow-up below explicitly scopes the pinned-oracle
+workaround and keeps real disconnect recovery; blindly forbidding regrants or
+extending deadlines would hide the failure rather than address it. The rqbit
+late-initial-availability liveness case still needs its own policy/regression
+decision before being changed.
+
+### Scoped superseed oracle workaround
+
+The follow-up adds explicit `--superseed-leecher` mode to the pinned oracle.
+Only this mode sets the concrete libtorrent option
+`close_redundant_connections=false`, preventing its final-HAVE interest-ordering
+bug from severing redistribution links. It requires TCP download mode, explicit
+numeric loopback peers, plaintext recording and deferred independent disk
+verification. Tracker discovery, scraping and selected-file priorities cannot
+be combined with it. Invalid combinations fail before readiness or peer contact.
+The existing superseed cases opt in for both leechers; ordinary transfers,
+partial seeds and tracker cases retain libtorrent's default cleanup policy.
+
+Readiness reports the mode and actual session cleanup setting, which Rust
+checks against the requested scope. Two new legacy/Fast probes reproduce the
+exact idle-to-final-HAVE sequence: piece 0 is served, NotInterested is observed,
+then piece 1 is revealed and must be requested, downloaded and independently
+rechecked with exact bytes. Two more graph regressions deliberately delay the
+second seed connection until its leecher has verified relayed piece 0, require
+its initial Bitfield `80`, and retain all disjoint-grant, bidirectional payload
+and full-file recheck assertions. A scope-validation matrix covers eight invalid
+mode combinations and verifies that none becomes ready or contacts a peer.
+
+This is a harness-side workaround for the pinned independent client, not a
+change to rqbit's superseed algorithm or a repair of libtorrent itself. Production
+disconnect recovery, grant rules, transfer assertions and deadlines are unchanged.
+It does not claim to solve the separate rqbit liveness case for real peers that
+disconnect before redistribution is confirmed.
+
+Validation through Loglense MCP on 2026-12-22:
+
+| Check | Result | Loglense run |
+| --- | --- | --- |
+| Targeted workaround and regression cases | 7 passed, no skips | `20261222-CJN6AW` |
+| Repeatability, including both original modes and all new regressions | 20 runs of 7 cases, 140 passes, no failures or skips | `20261222-XTE88T` |
+| Existing raw/scripted superseed scenarios | 17 passed, no skips | `20261222-XTE88T` |
+| Complete independent-client suite, all previous 25 cases preserved | 30 passed, no skips | `20261222-XTE88T` |
+| Interop-target check and Clippy | Passed; existing engine/DHT warnings only | `20261222-SGAM4Q` |
+
+The repeat and complete suites use the checked-in explicit mode, not temporary
+environment overrides. The final complete suite verifies ordinary oracle
+readiness still reports `close_redundant_connections=true` and superseed mode
+reports `false`. Earlier failing runs remain recorded above as historical
+evidence rather than being overwritten by this workaround.
+
+## Phase 4: discovery and DHT foundations
+
+Discovery acceptance uses only local bootstrap nodes. `phase4` runs portable DHT
+and constrained-peer admission tests; `phase4-linux` separately requires an
+unprivileged user/network namespace with multicast loopback. Missing namespace
+tools or permissions fail that explicit job rather than silently skipping it.
+Run both through `scripts/protocol_acceptance.py`; the runner uses Loglense MCP.
+
+- BEP 14 uses one session-wide scheduler: at most one multicast batch per minute,
+  five-minute torrent targets, bounded replies/deduplication, round-robin batches
+  no larger than 1400 bytes, opaque cookies and generation-safe deregistration.
+- BEP 5 adds negotiated DHT handshake/PORT messages, bounded validated metainfo
+  bootstrap nodes, and correlated lookup/announce handling. Bootstrap responses
+  admit the actual responding node; empty explicit bootstrap configurations
+  remain serving nodes. Recursive requests no longer send duplicate queries.
+- BEP 32 validates compact IPv4/IPv6 records and caps packets at 1280 bytes.
+  Concrete source sockets reject cross-family destinations. Local tests require
+  hash-only magnet metadata acquisition and full verified transfers on IPv4,
+  IPv6 and independently configured dual-family nodes.
+- BEP 43 read-only nodes signal outgoing queries, ignore incoming queries and
+  are not admitted from their read-only requests. They can still discover peers.
+- BEP 45 exposes additive `SessionOptions.dht_nodes`, `get_dht_nodes`,
+  `add_dht_node` and `remove_dht_node`. Each source owns its socket, ID, routing
+  tables, transactions and cancellation lifetime. Existing discovery streams
+  refresh on membership changes and reject removed-node results. Legacy
+  `DhtSessionConfig` and single-node `get_dht` remain source-compatible.
+- BEP 42 generation/validation uses established CRC32C and all five published
+  functional vectors. IPv4 hashes four masked bytes; IPv6 hashes eight. The
+  final random byte is preserved, with its low three bits selecting the mask,
+  following the specification's sample and vectors rather than contradictory
+  prose. Only the five explicitly listed private/local IPv4 ranges are exempt.
+- BEP 40 priorities use the published CRC32C vectors, family masks and sorted
+  same-address port rule. Admission coverage must additionally demonstrate
+  bounded selection and replacement; utility vectors alone are not the gate.
+  Incoming and outgoing peers share the per-torrent connection budget and a
+  bounded pending set. Only a strictly higher known priority retires a connected
+  incumbent; the new connection waits for the old lease to release its slot.
+  Equal priorities are stable. Unknown canonical local addresses retain bounded
+  FIFO behavior rather than guessing an external address or changing routing.
+
+Private torrents exclude LSD, DHT, bootstrap-node hints and peer-wire DHT
+advertisements. Tracker external-IP observations do not change routing policy.
+Multi-address DHT configuration is explicit and independent of the legacy
+single-socket persistence API; this is not a rewrite of persisted DHT formats.
+
+Initial validation on 2026-12-22 (later final gates are recorded separately):
+
+| Check | Result | Loglense run |
+| --- | --- | --- |
+| Core utilities and metainfo regressions | 57 passed | `20261222-31FAMW` |
+| DHT codecs, node IDs, coordinator and raw-wire regressions | 62 passed | `20261222-G9R8D4` |
+| Peer codecs including PORT and unchanged legacy frames | 71 passed | `20261222-Y2TB7F` |
+| LSD parser, pacing and registration units | 30 passed | `20261222-GCH7JG` |
+| Local DHT-only transfer, read-only and address lifecycle | 8 passed | `20261222-8RKVF4` |
+| Isolated multicast plus LSD-only magnet metadata and bytes | Parent and child passed, no skips | `20261222-KV2T80` |
+
+Independent-client testing exposed a pre-existing BEP 5 decoder defect:
+`announce_peer.implied_port` was treated as mandatory. Pinned libtorrent
+legitimately omitted that optional zero-valued field, so the root discarded
+otherwise valid announcements. The decoder now defaults it to zero, with a
+named wire regression preserving the explicit peer port and accepting unrelated
+extension fields. The fix is in the engine, not an injected peer, delayed test
+or oracle workaround. Both genuine DHT-only directions and the unsafe/mixed
+discovery rejection matrix pass in `20261222-71SS0D`.
+
+Final portable Phase 4 runner `20261222-65Y3WJ` passes all 13 DHT/PORT and
+constrained-swarm scenarios. Earlier protocol phases and loopback tests pass
+all 69 cases in `20261222-DT49JN`. Existing private-discovery namespace capture
+still observes public DHT get_peers, announce_peer and LSD traffic, with zero
+private-hash packets (`20261222-K25P68`). Tora remains unchanged: its all-target
+check passes in `20261222-8XS8AM`, and its compatibility tests pass 142 cases
+with three pre-existing ignored tests in `20261222-3XB07R`.
+
+| Final gate | Result | Loglense run |
+| --- | --- | --- |
+| DHT components, including cancellation cleanup and omitted implied_port | 66 passed | `20261222-VYRT1Q` |
+| Frozen per-connection DHT negotiation | 5 passed | `20261222-XH4Y8B` |
+| Complete pinned independent-client suite | 33 passed, no failures or skips | `20261222-YXA26F` |
+| All affected targets: check | Passed, no compiler warnings | `20261222-EZBKAM` |
+| All affected targets: Clippy | Passed, style warnings remain | `20261222-2SFDDJ` |
+| Complete engine library | 98 passed, five pre-existing ignored tests | `20261222-29K7AB` |
+
+One earlier complete-library run (`20261222-60DB6K`) transferred and verified
+content but failed the legacy TCP test's final task-count assertion: 32 tasks
+were still alive after its existing 15-second cleanup deadline. The isolated
+unchanged test passed in `20261222-476M91`, and the unchanged complete library
+passed in `20261222-29K7AB`. No teardown fix, timeout extension or assertion
+relaxation is claimed; retain this observation if auditing repeatability.
+Two further unchanged complete-library repetitions passed 98 tests each, with
+the same five existing ignored tests, in `20261222-SRGA1K` (8.19s and 9.76s).
+Independent DHT interoperability currently covers public IPv4 TCP torrents,
+including rqbit magnet metadata acquisition; IPv6-oracle and DHT/uTP combinations
+remain explicit untested matrix extensions rather than claimed coverage.
+
+### Legacy listener teardown investigation
+
+The cleanup failure is reproducible, not merely a slow-transfer observation.
+With temporary named task tracing, `20261222-BAAX67` passed five complete-library
+iterations, then the sixth TCP E2E transferred and verified its content but
+failed the unchanged 15-second cleanup check with 256 surviving tasks. A
+filtered post-transfer snapshot identifies 32 TCP listeners, 64 UDP tracker
+workers, 32 session speed estimators, and 32 each of the torrent fatal-error,
+upload, peer-admission and speed-estimator workers. These are whole retained
+seed sessions, not just slow peer disconnections.
+
+The root cause is `Session::task_listener` matching only
+`Some(Ok((live, checked)))` from `futs.next()` inside `tokio::select!`. A failed
+handshake produces `Some(Err(_))`, which disables that select branch until the
+select expression is re-entered. If no further connection arrives, the listener
+waits on accept and never polls its remaining handshake checks, including their
+timeouts. Those checks own strong session references. The session therefore
+cannot drop, and its drop-triggered cancellation cannot stop the listener or
+the other session/torrent workers. This branch already exists in upstream
+commit `65c69f57` (2023-12-05); it was not introduced by Phase 4's DHT, LSD or
+peer-admission changes.
+
+A temporary deterministic loopback regression starts three pending handshake
+checks, closes one and waits for its EOF to be consumed, then closes the other
+two and drops the external session reference without making another connection.
+The uncorrected listener retains two session references after the regression's
+two-second observation window (`20261222-BRZFWV`). Accepting `Some(result)` and
+handling success/error inside the branch makes the same regression pass ten
+consecutive times (`20261222-EWMGSF`), without changing the legacy cleanup
+deadline or assertions. The original `20261222-60DB6K` run has no named task
+snapshot, so its exact 32 task identities cannot be recovered retrospectively;
+the later full-library reproduction and deterministic regression establish the
+listener lifetime defect independently.
+
+The temporary correction also passed eight complete-library repetitions in
+`20261222-EWMGSF`: each passed the existing 98 tests plus the new regression
+(99 passed, five existing ignored), including both legacy TCP/uTP teardown
+assertions. Candidate `cargo check` and `cargo clippy` passed in
+`20261222-BCGYYH`; existing style warnings remain. Repetition is supporting
+evidence, not a claim of universal teardown stability.
+
+Restoring the original listener reproduces the identical two-retained-reference
+failure in `20261222-Y93QYP`, completing the before/correction/revert control.
+At the end of that investigation, the temporary correction, reproducer and named
+tracing were removed. The following implementation now applies the verified fix
+and retains broader regression coverage.
+
+### Listener teardown fix
+
+`Session::task_listener` now consumes both successful and failed handshake
+results before continuing its select loop. Failed checks retain the existing
+debug logging; successful checks retain the existing live-peer handover. No
+cleanup deadline, task-count assertion or handshake validation was relaxed.
+
+Seven real-loopback tests in `crates/librqbit/src/session/listener_tests.rs` cover:
+
+- EOF and malformed handshakes followed by other EOFs, with no new connections.
+- Remaining handshake timeouts after an earlier check fails.
+- Capacity recovery with one slot and with a full two-slot listener.
+- Successful handover of an already-pending valid handshake after another fails.
+- Explicit stop while handshake checks are still pending.
+
+The tests observe actual accept counts and session references, join the listener
+task, and require the existing zero-background-task assertion at teardown. All
+connections use numeric loopback addresses, with DHT, LSD and trackers disabled.
+Before the correction, six regression tests fail in `20261222-BYGB91`; the
+explicit-stop control passes. Both full-capacity cases also expose the old
+`select!` panic when its success-only completion arm and its full-capacity
+accept arm are both disabled.
+
+Post-fix validation is recorded through Loglense:
+
+| Gate | Result | Run |
+| --- | --- | --- |
+| Seven listener regressions, five repetitions | 35 passed, no failures or skips | `20261222-WQGQV2` |
+| Complete engine library, three repetitions | 105 passed each, five existing ignored | `20261222-WQGQV2` |
+| Final retained state, including stronger explicit-stop assertions | 105 passed, five existing ignored | `20261222-8FR6GV` |
+| Library and tests: check and Clippy | Passed; existing style warnings, none in the new listener tests | `20261222-8FR6GV` |
+
+The explicit-stop regression requires listener completion and release of all
+handshake references while the client sockets remain open. The full-library
+runs retain both legacy TCP/uTP cleanup assertions and their original deadlines.

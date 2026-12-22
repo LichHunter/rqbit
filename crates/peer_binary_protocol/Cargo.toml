@@ -9,7 +9,13 @@ repository = "https://github.com/ikatson/rqbit"
 readme = "README.md"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[features]
+default = ["sha1-crypto-hash"]
+sha1-crypto-hash = ["dep:sha1w", "sha1w/sha1-crypto-hash"]
+sha1-ring = ["dep:sha1w", "sha1w/sha1-ring"]
+
 [dependencies]
+sha1w = { workspace = true, optional = true }
 serde.workspace = true
 serde_derive.workspace = true
 byteorder.workspace = true

@@ -19,15 +19,22 @@ use self::{handshake::ExtendedHandshake, ut_metadata::UtMetadata};
 use super::MessageDeserializeError;
 
 pub mod handshake;
+pub mod lt_donthave;
 pub mod ut_metadata;
 pub mod ut_pex;
 
 use super::MY_EXTENDED_UT_METADATA;
 
+pub const MY_EXTENDED_LT_DONTHAVE: u8 = 4;
+
 #[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub struct PeerExtendedMessageIds {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ut_metadata: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ut_pex: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lt_donthave: Option<u8>,
 }
 
 impl PeerExtendedMessageIds {
@@ -35,6 +42,19 @@ impl PeerExtendedMessageIds {
         Self {
             ut_metadata: Some(MY_EXTENDED_UT_METADATA),
             ut_pex: Some(MY_EXTENDED_UT_PEX),
+            lt_donthave: Some(MY_EXTENDED_LT_DONTHAVE),
+        }
+    }
+
+    pub fn apply_update(&mut self, update: Self) {
+        if let Some(message_id) = update.ut_metadata {
+            self.ut_metadata = (message_id != 0).then_some(message_id);
+        }
+        if let Some(message_id) = update.ut_pex {
+            self.ut_pex = (message_id != 0).then_some(message_id);
+        }
+        if let Some(message_id) = update.lt_donthave {
+            self.lt_donthave = (message_id != 0).then_some(message_id);
         }
     }
 }
@@ -44,6 +64,7 @@ pub enum ExtendedMessage<ByteBuf: ByteBufT> {
     Handshake(ExtendedHandshake<ByteBuf>),
     UtMetadata(UtMetadata<ByteBuf>),
     UtPex(UtPex<ByteBuf>),
+    LtDontHave(u32),
     Dyn(u8, BencodeValue<ByteBuf>),
 }
 
@@ -66,6 +87,7 @@ impl<'a> ExtendedMessage<ByteBuf<'a>> {
             ExtendedMessage::UtMetadata(u) => {
                 let emsg_id = peer_extended_msg_ids()
                     .ut_metadata
+                    .filter(|message_id| *message_id != 0)
                     .ok_or(SerializeError::NeedUtMetadata)?;
                 out.write_u8(emsg_id)?;
                 u.serialize(&mut out)?;
@@ -73,9 +95,18 @@ impl<'a> ExtendedMessage<ByteBuf<'a>> {
             ExtendedMessage::UtPex(m) => {
                 let emsg_id = peer_extended_msg_ids()
                     .ut_pex
+                    .filter(|message_id| *message_id != 0)
                     .ok_or(SerializeError::NeedPex)?;
                 out.write_u8(emsg_id)?;
                 bencode_serialize_to_writer(m, &mut out)?;
+            }
+            ExtendedMessage::LtDontHave(piece_index) => {
+                let message_id = peer_extended_msg_ids()
+                    .lt_donthave
+                    .filter(|message_id| *message_id != 0)
+                    .ok_or(SerializeError::NeedLtDontHave)?;
+                out.write_u8(message_id)?;
+                lt_donthave::serialize(*piece_index, &mut out)?;
             }
         }
         Ok(out.position() as usize)
@@ -106,6 +137,9 @@ impl<'a> ExtendedMessage<ByteBuf<'a>> {
                 Ok(ExtendedMessage::UtMetadata(UtMetadata::deserialize(buf)?))
             }
             MY_EXTENDED_UT_PEX => Ok(ExtendedMessage::UtPex(from_bytes_contig(&buf)?)),
+            MY_EXTENDED_LT_DONTHAVE => {
+                return Ok(ExtendedMessage::LtDontHave(lt_donthave::deserialize(buf)?));
+            }
             _ => Ok(ExtendedMessage::Dyn(emsg_id, from_bytes_contig(&buf)?)),
         }
     }
@@ -116,12 +150,131 @@ mod tests {
     use buffers::ByteBuf;
 
     use crate::{
-        DoubleBufHelper, MessageDeserializeError,
+        DoubleBufHelper, MessageDeserializeError, SerializeError,
         extended::{
             ExtendedMessage, PeerExtendedMessageIds,
+            handshake::ExtendedHandshake,
             ut_metadata::{UtMetadata, UtMetadataData},
+            ut_pex::UtPex,
         },
     };
+
+    #[test]
+    fn test_message_id_updates_from_default_state() {
+        let mut state = PeerExtendedMessageIds::default();
+        for fixture in [b"de".as_slice(), b"d8:xx_extrai7ee"] {
+            state.apply_update(bencode::from_bytes(fixture).unwrap());
+            assert_eq!(state, PeerExtendedMessageIds::default());
+        }
+
+        state.apply_update(bencode::from_bytes(b"d11:ut_metadatai0e6:ut_pexi9ee").unwrap());
+        assert_eq!(state.ut_metadata, None);
+        assert_eq!(state.ut_pex, Some(9));
+
+        state.apply_update(bencode::from_bytes(b"d11:ut_metadatai8ee").unwrap());
+        assert_eq!(state.ut_metadata, Some(8));
+        assert_eq!(state.ut_pex, Some(9));
+    }
+
+    #[test]
+    fn test_per_peer_mapping_and_outgoing_ids_are_independent() {
+        let mut first_peer = PeerExtendedMessageIds::default();
+        first_peer.apply_update(bencode::from_bytes(b"d11:ut_metadatai42e6:ut_pexi43ee").unwrap());
+        let mut second_peer = PeerExtendedMessageIds::default();
+        second_peer.apply_update(bencode::from_bytes(b"d11:ut_metadatai44e6:ut_pexi45ee").unwrap());
+        first_peer.apply_update(bencode::from_bytes(b"d8:xx_extrai7ee").unwrap());
+
+        let mut output = [0u8; 100];
+        for (message, first_id, second_id) in [
+            (ExtendedMessage::UtMetadata(UtMetadata::Request(1)), 42, 44),
+            (ExtendedMessage::UtPex(UtPex::default()), 43, 45),
+        ] {
+            message.serialize(&mut output, &|| first_peer).unwrap();
+            assert_eq!(output[0], first_id);
+            message.serialize(&mut output, &|| second_peer).unwrap();
+            assert_eq!(output[0], second_id);
+        }
+
+        first_peer.apply_update(bencode::from_bytes(b"d11:ut_metadatai0e6:ut_pexi99ee").unwrap());
+        assert_eq!(first_peer.ut_metadata, None);
+        assert_eq!(first_peer.ut_pex, Some(99));
+        assert_eq!(second_peer.ut_metadata, Some(44));
+        assert_eq!(second_peer.ut_pex, Some(45));
+        assert_eq!(
+            PeerExtendedMessageIds::my(),
+            PeerExtendedMessageIds {
+                ut_metadata: Some(crate::MY_EXTENDED_UT_METADATA),
+                ut_pex: Some(crate::MY_EXTENDED_UT_PEX),
+                lt_donthave: Some(super::MY_EXTENDED_LT_DONTHAVE),
+            }
+        );
+    }
+
+    #[test]
+    fn test_incoming_extensions_use_our_message_ids() {
+        let metadata = ExtendedMessage::deserialize(DoubleBufHelper::new(
+            b"\x03d8:msg_typei0e5:piecei1ee",
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(
+            metadata,
+            ExtendedMessage::UtMetadata(UtMetadata::Request(1))
+        );
+
+        let pex = ExtendedMessage::deserialize(DoubleBufHelper::new(b"\x01de", &[])).unwrap();
+        assert_eq!(pex, ExtendedMessage::UtPex(UtPex::default()));
+    }
+
+    #[test]
+    fn test_zero_and_absent_extension_ids_reject_serialization() {
+        for message_id in [None, Some(0)] {
+            let peer_ids = PeerExtendedMessageIds {
+                ut_metadata: message_id,
+                ut_pex: message_id,
+                lt_donthave: message_id,
+            };
+            let mut output = [0xaa; 100];
+            let metadata = ExtendedMessage::UtMetadata(UtMetadata::Request(1));
+            assert!(matches!(
+                metadata.serialize(&mut output, &|| peer_ids),
+                Err(SerializeError::NeedUtMetadata)
+            ));
+            assert_eq!(output, [0xaa; 100]);
+
+            let pex = ExtendedMessage::UtPex(UtPex::default());
+            assert!(matches!(
+                pex.serialize(&mut output, &|| peer_ids),
+                Err(SerializeError::NeedPex)
+            ));
+            assert_eq!(output, [0xaa; 100]);
+        }
+    }
+
+    #[test]
+    fn test_handshake_decodes_without_mapping_dictionary() {
+        let message = ExtendedMessage::deserialize(DoubleBufHelper::new(
+            b"\x00d1:pi6881e10:xx_unknownd3:fooi1eee",
+            &[],
+        ))
+        .unwrap();
+        let ExtendedMessage::Handshake(handshake) = message else {
+            panic!("expected extended handshake");
+        };
+        assert_eq!(handshake.m, PeerExtendedMessageIds::default());
+        assert_eq!(handshake.port(), Some(6881));
+    }
+
+    #[test]
+    fn test_handshake_keeps_reserved_zero_id() {
+        let handshake: ExtendedHandshake<ByteBuf<'_>> =
+            bencode::from_bytes(b"d1:md11:ut_metadatai0eee").unwrap();
+        let mut output = [0u8; 100];
+        let size = ExtendedMessage::Handshake(handshake)
+            .serialize(&mut output, &|| panic!("handshake does not use remote IDs"))
+            .unwrap();
+        assert_eq!(&output[..size], b"\x00d1:md11:ut_metadatai0eee");
+    }
 
     #[track_caller]
     fn ut_metadata_trailing_bytes_is_error(msg: ExtendedMessage<ByteBuf>) {
