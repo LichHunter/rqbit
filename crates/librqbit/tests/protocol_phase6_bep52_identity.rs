@@ -41,6 +41,53 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     return digest.finish();
 }
 
+/// The torrent bytes with `meta version` 2 replaced by `version`.
+fn with_meta_version(torrent: &IdentityTorrent, version: u8) -> Vec<u8> {
+    let from = b"12:meta versioni2e";
+    let at = torrent
+        .torrent
+        .windows(from.len())
+        .position(|w| w == from)
+        .expect("torrent declares meta version 2");
+    let mut out = torrent.torrent.clone();
+    out[at + from.len() - 2] = b'0' + version;
+    return out;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newer_meta_version_without_v1_fields_is_refused_as_such() -> Result<()> {
+    let session = TestSession::new().await?;
+    let torrent = IdentityTorrent::new("v3-only.bin", 7, Kind::V2Only);
+    let bytes = with_meta_version(&torrent, 3);
+    let error = match session
+        .add(AddTorrent::TorrentFileBytes(bytes.into()))
+        .await
+    {
+        Ok(_) => anyhow::bail!("a meta version 3 torrent must be refused"),
+        Err(error) => error,
+    };
+    let text = error_text(&error);
+    assert!(text.contains("meta version 3"), "{text}");
+    assert!(!text.contains(V2_ONLY_MESSAGE), "{text}");
+    assert_eq!(session.torrent_count(), 0);
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newer_meta_version_with_v1_fields_falls_back_to_v1() -> Result<()> {
+    let session = TestSession::new().await?;
+    let torrent = IdentityTorrent::new("v3-hybrid.bin", 8, Kind::Hybrid);
+    let bytes = with_meta_version(&torrent, 3);
+    let handle = session
+        .add(AddTorrent::TorrentFileBytes(bytes.into()))
+        .await?
+        .into_handle()
+        .context("torrent should be added")?;
+    assert_eq!(handle.version(), TorrentVersion::V1);
+    assert_eq!(handle.info_hashes().v2(), None);
+    return Ok(());
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     V1,

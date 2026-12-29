@@ -102,13 +102,31 @@ fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
         "all fields in torrent: {:#?}",
         bencode::dyn_from_bytes::<ByteBuf>(&bytes)
     );
+    // BEP 52: check `meta version` first, so a torrent from a newer revision of the spec is
+    // reported as such and not as a generic parse error.
+    let unsupported_meta_version = librqbit_core::torrent_metainfo::info_meta_version(&bytes)
+        .filter(|v| *v != librqbit_core::info_hash::META_VERSION_V2);
     let parsed = match librqbit_core::torrent_metainfo::torrent_from_bytes(&bytes) {
         Ok(parsed) => parsed,
+        Err(e) if unsupported_meta_version.is_some() => {
+            let v = unsupported_meta_version.unwrap_or_default();
+            return Err(anyhow::Error::new(e).context(format!(
+                "torrent has meta version {v}, which this client does not support (supported: {})",
+                librqbit_core::info_hash::META_VERSION_V2
+            )));
+        }
         Err(e) if librqbit_core::torrent_metainfo::is_v2_only_torrent(&bytes) => {
             return Err(anyhow::Error::new(e).context(V2_ONLY_NOT_SUPPORTED));
         }
         Err(e) => return Err(e.into()),
     };
+    if let Some(v) = unsupported_meta_version {
+        // The v1 fields still describe the content, so the torrent works as plain v1.
+        warn!(
+            meta_version = v,
+            "torrent declares an unsupported meta version, using only its v1 (BEP 3) part"
+        );
+    }
     // The v1 fields are mandatory to get here, `meta version` makes it a hybrid.
     let info_hashes = InfoHashes::from_info_bytes(
         parsed.info.raw_bytes.as_ref(),

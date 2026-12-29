@@ -43,6 +43,27 @@ pub fn torrent_from_bytes<'de>(
 /// [`TorrentMetaV1`], this tells a v2-only torrent apart from a corrupt one.
 #[allow(clippy::needless_return)]
 pub fn is_v2_only_torrent(buf: &[u8]) -> bool {
+    return match probe_info(buf) {
+        Some((meta_version, has_pieces)) => {
+            meta_version == Some(crate::info_hash::META_VERSION_V2) && !has_pieces
+        }
+        None => false,
+    };
+}
+
+/// The info dict's `meta version`, if `buf` is a metainfo file that declares one.
+///
+/// BEP 52: implementations must check this field first and say that a torrent is of a
+/// newer version than they can handle, before other validations produce more general
+/// errors. This probe only needs `info` to be a dictionary.
+#[allow(clippy::needless_return)]
+pub fn info_meta_version(buf: &[u8]) -> Option<u32> {
+    return probe_info(buf).and_then(|(meta_version, _)| meta_version);
+}
+
+/// `(meta version, has pieces)` of the info dict in `buf`, or `None` if it can't be read.
+#[allow(clippy::needless_return)]
+fn probe_info(buf: &[u8]) -> Option<(Option<u32>, bool)> {
     #[derive(Deserialize)]
     struct Probe<'a> {
         #[serde(borrow)]
@@ -55,13 +76,8 @@ pub fn is_v2_only_torrent(buf: &[u8]) -> bool {
         #[serde(default = "none", borrow)]
         pieces: Option<ByteBuf<'a>>,
     }
-    return match bencode::from_bytes::<Probe<'_>>(buf) {
-        Ok(probe) => {
-            probe.info.meta_version == Some(crate::info_hash::META_VERSION_V2)
-                && probe.info.pieces.is_none()
-        }
-        Err(_) => false,
-    };
+    let probe = bencode::from_bytes::<Probe<'_>>(buf).ok()?;
+    return Some((probe.info.meta_version, probe.info.pieces.is_some()));
 }
 
 #[allow(clippy::needless_return)]
@@ -1539,6 +1555,18 @@ mod tests {
             assert!(!is_v2_only_torrent(&torrent_with_info(HYBRID_INFO)));
             assert!(!is_v2_only_torrent(TORRENT_BYTES));
             assert!(!is_v2_only_torrent(b"not bencode"));
+        }
+
+        #[test]
+        fn info_meta_version_is_probed_without_full_validation() {
+            assert_eq!(info_meta_version(&torrent_with_info(V1_INFO)), None);
+            assert_eq!(info_meta_version(&torrent_with_info(HYBRID_INFO)), Some(2));
+            assert_eq!(info_meta_version(&torrent_with_info(V2_ONLY_INFO)), Some(2));
+            assert_eq!(
+                info_meta_version(&torrent_with_info(b"d12:meta versioni3ee")),
+                Some(3)
+            );
+            assert_eq!(info_meta_version(b"not bencode"), None);
         }
     }
 }
