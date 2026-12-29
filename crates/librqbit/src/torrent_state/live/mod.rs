@@ -60,7 +60,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use buffers::{ByteBuf, ByteBufOwned};
 use clone_to_owned::CloneToOwned;
 use librqbit_core::{
@@ -3189,33 +3189,31 @@ impl PeerHandler {
     }
 
     fn send_metadata_piece(&self, piece_id: u32) -> anyhow::Result<()> {
+        // BEP 9: peers that do not have the (entire) metadata, or that get a request for a
+        // piece that does not exist, must answer with a reject carrying the same piece.
+        // Disconnecting the peer is not part of the protocol.
         let data = &self.state.metadata.info_bytes;
-        let metadata_size = data.len();
-        if metadata_size == 0 {
-            anyhow::bail!("peer requested for info metadata but we don't have it")
-        }
-        let total_pieces: usize = (metadata_size as u64)
-            .div_ceil(CHUNK_SIZE as u64)
-            .try_into()?;
-
-        if piece_id as usize > total_pieces {
-            bail!("piece out of bounds")
-        }
-
-        let offset = piece_id * CHUNK_SIZE;
-        let end = (offset + CHUNK_SIZE).min(data.len().try_into()?);
+        let range = match metadata_piece_range(data.len(), piece_id) {
+            Some(range) => range,
+            None => {
+                self.tx
+                    .send(WriterRequest::UtMetadata(UtMetadata::Reject(piece_id)))
+                    .context("error sending UtMetadata reject: channel closed")?;
+                return Ok(());
+            }
+        };
         let total_size: u32 = data
             .len()
             .try_into()
             .context("can't send metadata: len doesn't fit into u32")?;
-        let data = data.slice(offset as usize..end as usize);
+        let data = data.slice(range);
 
         self.tx
             .send(WriterRequest::UtMetadata(UtMetadata::Data(
                 UtMetadataData::from_bytes(piece_id, total_size, data.into()),
             )))
             .context("error sending UtMetadata: channel closed")?;
-        Ok(())
+        return Ok(());
     }
 
     fn on_pex_message(&self, msg: UtPex<ByteBuf<'_>>) -> anyhow::Result<()> {
@@ -3290,5 +3288,58 @@ impl PeerHandler {
         if let Some(notify) = self.request_slots_changed() {
             notify.notify_waiters();
         }
+    }
+}
+
+/// Byte range of metadata piece `piece` (BEP 9, 16 KiB pieces) within `metadata_len` bytes of
+/// info dict. `None` if there is no metadata or the piece is out of range. Never panics.
+fn metadata_piece_range(metadata_len: usize, piece: u32) -> Option<std::ops::Range<usize>> {
+    if metadata_len == 0 {
+        return None;
+    }
+    let chunk = CHUNK_SIZE as usize;
+    let offset = (piece as usize).checked_mul(chunk)?;
+    if offset >= metadata_len {
+        return None;
+    }
+    let end = offset.saturating_add(chunk).min(metadata_len);
+    return Some(offset..end);
+}
+
+#[cfg(test)]
+mod metadata_piece_range_tests {
+    use super::metadata_piece_range;
+
+    #[test]
+    fn partial_last_piece() {
+        // 20000 bytes -> 2 pieces: 16384 + 3616.
+        assert_eq!(metadata_piece_range(20000, 0), Some(0..16384));
+        assert_eq!(metadata_piece_range(20000, 1), Some(16384..20000));
+        assert_eq!(metadata_piece_range(20000, 2), None);
+        assert_eq!(metadata_piece_range(20000, u32::MAX), None);
+    }
+
+    #[test]
+    fn exact_multiple() {
+        // 32768 bytes -> exactly 2 full pieces; piece 2 == total_pieces is out of range.
+        assert_eq!(metadata_piece_range(32768, 0), Some(0..16384));
+        assert_eq!(metadata_piece_range(32768, 1), Some(16384..32768));
+        assert_eq!(metadata_piece_range(32768, 2), None);
+        assert_eq!(metadata_piece_range(32768, 3), None);
+        assert_eq!(metadata_piece_range(32768, u32::MAX), None);
+    }
+
+    #[test]
+    fn single_byte() {
+        assert_eq!(metadata_piece_range(1, 0), Some(0..1));
+        assert_eq!(metadata_piece_range(1, 1), None);
+        assert_eq!(metadata_piece_range(1, 2), None);
+        assert_eq!(metadata_piece_range(1, u32::MAX), None);
+    }
+
+    #[test]
+    fn no_metadata() {
+        assert_eq!(metadata_piece_range(0, 0), None);
+        assert_eq!(metadata_piece_range(0, u32::MAX), None);
     }
 }

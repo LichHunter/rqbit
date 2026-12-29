@@ -7,7 +7,8 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use bencode::ByteBufOwned;
-use librqbit_core::compact_ip::CompactListInBufferOwned;
+use futures::StreamExt;
+use librqbit_core::compact_ip::{Compact, CompactListInBufferOwned};
 use tokio::{net::UdpSocket, task::JoinHandle, time::timeout};
 
 use crate::{
@@ -370,58 +371,98 @@ async fn read_only_node_marks_outgoing_queries_but_ignores_incoming_queries() ->
 }
 
 #[tokio::test]
-async fn invalid_bep42_correlated_response_and_advertised_contact_are_not_trusted() -> Result<()> {
+async fn non_compliant_correlated_response_is_used_but_not_admitted() -> Result<()> {
     let family = IpAddr::V6(Ipv6Addr::LOCALHOST);
     let node = RunningNode::new(family, false).await?;
     let bootstrap = UdpSocket::bind(SocketAddr::new(family, 0)).await?;
     let address = bootstrap.local_addr()?;
     let valid_id = node_id::generate(family, [0x65; 20]);
-    let mut invalid_id = valid_id;
-    invalid_id.0[0] ^= 0x80;
+    let invalid_id = invalid_id(family, 0x65);
     assert!(!node_id::is_valid(invalid_id, family));
     let original_id = node.state.node_id();
+
+    // BEP 42: a non-compliant response is not an error, its contacts are followed, but
+    // the responder is not admitted to the routing table.
+    let advertised = UdpSocket::bind(SocketAddr::new(family, 0)).await?;
+    let advertised_id = node_id::generate(family, [0x69; 20]);
     let lookup = Lookup::new(&node.state, address);
     let (query, source, _) = receive(&bootstrap).await?;
     reply(
         &bootstrap,
         source,
         &query,
-        Response {
-            id: invalid_id,
-            ..Default::default()
-        },
+        with_nodes(
+            Response {
+                id: invalid_id,
+                ..Default::default()
+            },
+            &[(advertised_id, advertised.local_addr()?)],
+        ),
     )
     .await?;
-    assert!(lookup.finish().await?.is_err());
-    assert!(contacts(&node.state).is_empty());
-    assert_eq!(node.state.node_id(), original_id);
-    assert_eq!(node.state.stats().outstanding_requests, 0);
-    let lookup = Lookup::new(&node.state, address);
-    let (query, source, _) = receive(&bootstrap).await?;
-    let SocketAddr::V6(ipv6) = address else {
-        anyhow::bail!("IPv6 fixture required");
-    };
-    let untrusted_nodes = CompactListInBufferOwned::new_from_iter(
-        [Node {
-            id: invalid_id,
-            addr: ipv6,
-        }]
-        .into_iter(),
-    );
+    let (advertised_query, source, _) = receive(&advertised).await?;
+    assert!(matches!(
+        advertised_query.kind,
+        MessageKind::FindNodeRequest(_)
+    ));
     reply(
-        &bootstrap,
+        &advertised,
         source,
-        &query,
+        &advertised_query,
         Response {
-            id: valid_id,
-            nodes6: Some(untrusted_nodes),
+            id: advertised_id,
             ..Default::default()
         },
     )
     .await?;
     lookup.finish().await??;
-    assert_eq!(contacts(&node.state), vec![(valid_id, address)]);
+    assert_eq!(
+        contacts(&node.state),
+        vec![(advertised_id, advertised.local_addr()?)]
+    );
     assert_eq!(node.state.node_id(), original_id);
+    assert_eq!(node.state.stats().outstanding_requests, 0);
+
+    // A valid responder that advertises a non-compliant contact: the contact is queried
+    // (not blocked) but never admitted.
+    let lookup = Lookup::new(&node.state, address);
+    let (query, source, _) = receive(&bootstrap).await?;
+    reply(
+        &bootstrap,
+        source,
+        &query,
+        with_nodes(
+            Response {
+                id: valid_id,
+                ..Default::default()
+            },
+            &[(invalid_id, address)],
+        ),
+    )
+    .await?;
+    let (second_query, source, _) = receive(&bootstrap).await?;
+    assert!(matches!(second_query.kind, MessageKind::FindNodeRequest(_)));
+    reply(
+        &bootstrap,
+        source,
+        &second_query,
+        Response {
+            id: invalid_id,
+            ..Default::default()
+        },
+    )
+    .await?;
+    lookup.finish().await??;
+    let mut admitted = contacts(&node.state);
+    admitted.sort();
+    let mut expected = vec![
+        (advertised_id, advertised.local_addr()?),
+        (valid_id, address),
+    ];
+    expected.sort();
+    assert_eq!(admitted, expected);
+    assert_eq!(node.state.node_id(), original_id);
+    assert_eq!(node.state.stats().outstanding_requests, 0);
     return Ok(());
 }
 
@@ -650,5 +691,459 @@ async fn concrete_source_family_nonzero_destination_and_configured_identity_are_
     })
     .await;
     assert!(matches!(result, Err(Error::InvalidNodeId)));
+    return Ok(());
+}
+
+// ---- BEP 42 enforcement: non-compliant nodes are serviced and used, never trusted ----
+
+fn invalid_id(family: IpAddr, seed: u8) -> Id20 {
+    let mut id = node_id::generate(family, [seed; 20]);
+    id.0[0] ^= 0x80;
+    return id;
+}
+
+fn with_nodes(
+    mut response: Response<ByteBufOwned>,
+    nodes: &[(Id20, SocketAddr)],
+) -> Response<ByteBufOwned> {
+    let v4 = nodes.iter().filter_map(|(id, address)| match address {
+        SocketAddr::V4(addr) => Some(Node {
+            id: *id,
+            addr: *addr,
+        }),
+        SocketAddr::V6(_) => None,
+    });
+    let v6 = nodes.iter().filter_map(|(id, address)| match address {
+        SocketAddr::V6(addr) => Some(Node {
+            id: *id,
+            addr: *addr,
+        }),
+        SocketAddr::V4(_) => None,
+    });
+    response.nodes = Some(CompactListInBufferOwned::new_from_iter(v4));
+    response.nodes6 = Some(CompactListInBufferOwned::new_from_iter(v6));
+    return response;
+}
+
+/// Receives until a get_peers query arrives, ignoring anything else.
+async fn receive_get_peers(socket: &UdpSocket) -> Result<(Message<ByteBufOwned>, SocketAddr)> {
+    loop {
+        let (message, source, _) = receive(socket).await?;
+        if matches!(message.kind, MessageKind::GetPeersRequest(_)) {
+            return Ok((message, source));
+        }
+    }
+}
+
+/// Collects every message arriving within the window.
+async fn drain(socket: &UdpSocket, window: Duration) -> Vec<Message<ByteBufOwned>> {
+    let mut messages = Vec::new();
+    let _ = timeout(window, async {
+        let mut bytes = [0; 4096];
+        while let Ok((length, _)) = socket.recv_from(&mut bytes).await {
+            if let Ok(message) = bprotocol::deserialize_message::<ByteBufOwned>(&bytes[..length]) {
+                messages.push(message);
+            }
+        }
+    })
+    .await;
+    return messages;
+}
+
+fn announces(messages: &[Message<ByteBufOwned>]) -> usize {
+    return messages
+        .iter()
+        .filter(|message| matches!(message.kind, MessageKind::AnnouncePeer(_)))
+        .count();
+}
+
+async fn lookup_node(family: IpAddr, roots: &[(Id20, SocketAddr)]) -> Result<RunningNode> {
+    let own = node_id::generate(family, [0x7a; 20]);
+    let mut table = RoutingTable::new(own, None);
+    for (id, address) in roots {
+        table.add_node(*id, *address);
+    }
+    let (ipv4, ipv6) = if family.is_ipv4() {
+        (Some(table), None)
+    } else {
+        (None, Some(table))
+    };
+    let state = DhtBuilder::with_config(DhtConfig {
+        listen_addr: Some(SocketAddr::new(family, 0)),
+        peer_id: Some(own),
+        bootstrap_addrs: Some(Vec::new()),
+        routing_table: ipv4,
+        routing_table_v6: ipv6,
+        ..Default::default()
+    })
+    .await?;
+    return Ok(RunningNode { state });
+}
+
+/// Receives the next response or error, skipping queries the node sends on its own
+/// (it verifies newly admitted contacts with a ping).
+async fn receive_reply(socket: &UdpSocket) -> Result<(Message<ByteBufOwned>, SocketAddr)> {
+    loop {
+        let (message, source, _) = receive(socket).await?;
+        if matches!(
+            message.kind,
+            MessageKind::Response(_) | MessageKind::Error(_)
+        ) {
+            return Ok((message, source));
+        }
+    }
+}
+
+async fn expect_response(
+    socket: &UdpSocket,
+    node: &Dht,
+    transaction: &[u8],
+) -> Result<Response<ByteBufOwned>> {
+    let (message, source) = receive_reply(socket).await?;
+    ensure!(source == node.listen_addr(), "unexpected response source");
+    ensure!(
+        message.transaction_id.as_ref() == transaction,
+        "transaction mismatch: expected {:?}, received {:?}",
+        String::from_utf8_lossy(transaction),
+        message
+    );
+    match message.kind {
+        MessageKind::Response(response) => {
+            ensure!(response.id == node.node_id());
+            return Ok(response);
+        }
+        other => anyhow::bail!("expected a response, received {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn queries_from_non_compliant_nodes_are_answered_without_routing_admission() -> Result<()> {
+    for family in families() {
+        // IPv4 loopback is a local-network address, exempt from BEP 42 (treated as compliant).
+        let exempt = family.is_ipv4();
+        let node = RunningNode::new(family, false).await?;
+        let client = UdpSocket::bind(SocketAddr::new(family, 0)).await?;
+        let source = client.local_addr()?;
+        let id = invalid_id(family, 0x71);
+        assert_eq!(node_id::is_valid(id, family), exempt);
+        let target = node.state.listen_addr();
+        let info_hash = Id20::new([0x72; 20]);
+        let expected_contacts = usize::from(exempt);
+
+        send(
+            &client,
+            target,
+            b"nc-ping",
+            MessageKind::PingRequest(PingRequest { id }),
+            false,
+        )
+        .await?;
+        let response = expect_response(&client, &node.state, b"nc-ping").await?;
+        assert!(response.token.is_none());
+        assert_eq!(contacts(&node.state).len(), expected_contacts);
+
+        send(
+            &client,
+            target,
+            b"nc-find",
+            MessageKind::FindNodeRequest(FindNodeRequest {
+                id,
+                target: info_hash,
+                want: None,
+            }),
+            false,
+        )
+        .await?;
+        expect_response(&client, &node.state, b"nc-find").await?;
+        assert_eq!(contacts(&node.state).len(), expected_contacts);
+
+        send(
+            &client,
+            target,
+            b"nc-get",
+            MessageKind::GetPeersRequest(GetPeersRequest {
+                id,
+                info_hash,
+                want: None,
+            }),
+            false,
+        )
+        .await?;
+        let response = expect_response(&client, &node.state, b"nc-get").await?;
+        let token = response
+            .token
+            .context("get_peers response without a token")?;
+        assert_eq!(contacts(&node.state).len(), expected_contacts);
+
+        // announce_peer is serviced with the normal token validation.
+        send(
+            &client,
+            target,
+            b"nc-announce",
+            MessageKind::AnnouncePeer(AnnouncePeer {
+                id,
+                implied_port: 0,
+                info_hash,
+                port: 6881,
+                token: token.clone(),
+            }),
+            false,
+        )
+        .await?;
+        expect_response(&client, &node.state, b"nc-announce").await?;
+        assert_eq!(contacts(&node.state).len(), expected_contacts);
+
+        send(
+            &client,
+            target,
+            b"nc-get-again",
+            MessageKind::GetPeersRequest(GetPeersRequest {
+                id,
+                info_hash,
+                want: None,
+            }),
+            false,
+        )
+        .await?;
+        let response = expect_response(&client, &node.state, b"nc-get-again").await?;
+        let stored = response.values.context("announced peer was not stored")?;
+        assert!(
+            stored
+                .iter()
+                .any(|peer| peer.0 == SocketAddr::new(source.ip(), 6881))
+        );
+
+        // A forged token is still rejected: only the storage-target check is relaxed.
+        send(
+            &client,
+            target,
+            b"nc-bad-token",
+            MessageKind::AnnouncePeer(AnnouncePeer {
+                id,
+                implied_port: 0,
+                info_hash,
+                port: 6882,
+                token: ByteBufOwned::from(&b"forged"[..]),
+            }),
+            false,
+        )
+        .await?;
+        let (message, _) = receive_reply(&client).await?;
+        assert_eq!(message.transaction_id.as_ref(), b"nc-bad-token");
+        assert!(matches!(message.kind, MessageKind::Error(_)));
+        assert_eq!(contacts(&node.state).len(), expected_contacts);
+    }
+    return Ok(());
+}
+
+#[tokio::test]
+async fn lookup_uses_peers_and_nodes_from_non_compliant_node_but_never_announces_to_it()
+-> Result<()> {
+    for family in families() {
+        let exempt = family.is_ipv4();
+        let root = UdpSocket::bind(SocketAddr::new(family, 0)).await?;
+        let responder = UdpSocket::bind(SocketAddr::new(family, 0)).await?;
+        let next = UdpSocket::bind(SocketAddr::new(family, 0)).await?;
+        let root_id = node_id::generate(family, [0x81; 20]);
+        let responder_id = invalid_id(family, 0x82);
+        let next_id = node_id::generate(family, [0x83; 20]);
+        assert_eq!(node_id::is_valid(responder_id, family), exempt);
+        let info_hash = Id20::new([0x84; 20]);
+        let peer = SocketAddr::new(family, 40404);
+
+        let node = lookup_node(family, &[(root_id, root.local_addr()?)]).await?;
+        let mut peers = node.state.get_peers(info_hash, Some(6881));
+
+        let (query, source) = receive_get_peers(&root).await?;
+        reply(
+            &root,
+            source,
+            &query,
+            with_nodes(
+                Response {
+                    id: root_id,
+                    token: Some(ByteBufOwned::from(&b"root-token"[..])),
+                    ..Default::default()
+                },
+                &[(responder_id, responder.local_addr()?)],
+            ),
+        )
+        .await?;
+
+        let (query, source) = receive_get_peers(&responder).await?;
+        reply(
+            &responder,
+            source,
+            &query,
+            with_nodes(
+                Response {
+                    id: responder_id,
+                    values: Some(vec![Compact(peer)]),
+                    token: Some(ByteBufOwned::from(&b"responder-token"[..])),
+                    ..Default::default()
+                },
+                &[(next_id, next.local_addr()?)],
+            ),
+        )
+        .await?;
+
+        // The node list of the non-compliant responder is followed.
+        let (query, source) = receive_get_peers(&next).await?;
+        reply(
+            &next,
+            source,
+            &query,
+            Response {
+                id: next_id,
+                token: Some(ByteBufOwned::from(&b"next-token"[..])),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        // Its peers are delivered.
+        let found = timeout(Duration::from_secs(1), peers.next())
+            .await
+            .context("no peer delivered")?;
+        assert_eq!(found, Some(peer));
+
+        // announce_peer goes to compliant nodes, but not to the non-compliant one.
+        let window = Duration::from_millis(300);
+        assert_eq!(announces(&drain(&root, window).await), 1);
+        assert_eq!(announces(&drain(&next, window).await), 1);
+        assert_eq!(
+            announces(&drain(&responder, window).await),
+            usize::from(exempt)
+        );
+
+        let table_ids = contacts(&node.state)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        assert!(table_ids.contains(&root_id));
+        assert!(table_ids.contains(&next_id));
+        assert_eq!(table_ids.contains(&responder_id), exempt);
+    }
+    return Ok(());
+}
+
+/// Runs a lookup where `closer` nodes (9th = `far`) are returned by the root, `closer`
+/// all respond before `far`. Returns whether `far` received announce_peer.
+async fn far_node_is_announced_to(
+    family: IpAddr,
+    closer_ids: &[Id20],
+    far_id: Id20,
+    info_hash: Id20,
+) -> Result<bool> {
+    let root = UdpSocket::bind(SocketAddr::new(family, 0)).await?;
+    let root_id = node_id::generate(family, [0x90; 20]);
+    let far = UdpSocket::bind(SocketAddr::new(family, 0)).await?;
+    let mut closer = Vec::new();
+    for _ in closer_ids {
+        closer.push(UdpSocket::bind(SocketAddr::new(family, 0)).await?);
+    }
+    let node = lookup_node(family, &[(root_id, root.local_addr()?)]).await?;
+    let _peers = node.state.get_peers(info_hash, Some(6881));
+
+    let mut advertised = Vec::new();
+    for (id, socket) in closer_ids.iter().zip(&closer) {
+        advertised.push((*id, socket.local_addr()?));
+    }
+    advertised.push((far_id, far.local_addr()?));
+    let (query, source) = receive_get_peers(&root).await?;
+    reply(
+        &root,
+        source,
+        &query,
+        with_nodes(
+            Response {
+                id: root_id,
+                token: Some(ByteBufOwned::from(&b"root-token"[..])),
+                ..Default::default()
+            },
+            &advertised,
+        ),
+    )
+    .await?;
+
+    for (id, socket) in closer_ids.iter().zip(&closer) {
+        let (query, source) = receive_get_peers(socket).await?;
+        reply(
+            socket,
+            source,
+            &query,
+            Response {
+                id: *id,
+                token: Some(ByteBufOwned::from(&b"closer-token"[..])),
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    // Let the lookup process the closer responses before the far node answers.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (query, source) = receive_get_peers(&far).await?;
+    reply(
+        &far,
+        source,
+        &query,
+        Response {
+            id: far_id,
+            token: Some(ByteBufOwned::from(&b"far-token"[..])),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let announced = announces(&drain(&far, Duration::from_millis(300)).await) > 0;
+    return Ok(announced);
+}
+
+#[tokio::test]
+async fn non_compliant_nodes_do_not_count_towards_the_closest_eight() -> Result<()> {
+    let family = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let info_hash = node_id::generate(family, [0x30; 20]);
+    // Shares the BEP 42 prefix of info_hash, so it is very close to it.
+    let compliant = (1..=8u8)
+        .map(|i| {
+            let mut random = [i; 20];
+            random[19] = 0x30;
+            node_id::generate(family, random)
+        })
+        .collect::<Vec<_>>();
+    let non_compliant = compliant
+        .iter()
+        .map(|id| {
+            let mut id = *id;
+            id.0[2] ^= 0x08;
+            id
+        })
+        .collect::<Vec<_>>();
+    for id in &non_compliant {
+        assert!(!node_id::is_valid(*id, family));
+    }
+    // A compliant node that is farther from info_hash than all of the above.
+    let far = (1..8u8)
+        .map(|r| {
+            let mut random = [0x55; 20];
+            random[19] = 0x30 + r;
+            node_id::generate(family, random)
+        })
+        .max_by_key(|id| id.distance(&info_hash))
+        .unwrap();
+    for id in compliant.iter().chain(&non_compliant) {
+        assert!(far.distance(&info_hash) > id.distance(&info_hash));
+    }
+    assert!(node_id::is_valid(far, family));
+
+    // Control: eight compliant closer nodes responded, so the far node is not a target.
+    assert!(!far_node_is_announced_to(family, &compliant, far, info_hash).await?);
+    // Eight non-compliant closer responses do not count, so the far node still is.
+    assert!(far_node_is_announced_to(family, &non_compliant, far, info_hash).await?);
+
+    // Local-network exempt nodes (IPv4 loopback) are compliant, whatever their ID.
+    let family = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let exempt = non_compliant.clone();
+    assert!(exempt.iter().all(|id| node_id::is_valid(*id, family)));
+    assert!(!far_node_is_announced_to(family, &exempt, far, info_hash).await?);
     return Ok(());
 }

@@ -83,6 +83,10 @@ struct MaybeUsefulNode {
     last_response: Option<Instant>,
     errors_in_a_row: usize,
     returned_peers: bool,
+    // BEP 42: whether the node ID matches the node's address. Non-compliant nodes
+    // are still queried and their results used, but they are never announce targets
+    // and never count as a good response for the closest-8 check.
+    compliant: bool,
 }
 
 fn make_rate_limiter() -> RateLimiter {
@@ -132,7 +136,11 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksGetPeers {
             None => return,
         };
         let resp = match resp {
-            Ok(ResponseOrError::Response(resp)) => resp,
+            Ok(ResponseOrError::Response {
+                response,
+                compliant: true,
+            }) => response,
+            // BEP 42: a non-compliant response is considered to not contain a token.
             _ => return,
         };
         let token = match &resp.token {
@@ -144,7 +152,8 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksGetPeers {
             .read()
             .iter()
             .filter(|node| {
-                node.last_response.is_some()
+                node.compliant
+                    && node.last_response.is_some()
                     && node.id.distance(&req.info_hash) < target_node.distance(&req.info_hash)
             })
             .count();
@@ -191,10 +200,17 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksFindNodes {
         resp: &crate::Result<ResponseOrError>,
     ) {
         let mut table = req.dht.get_table_for_addr(addr).write();
-        if resp.is_ok() {
-            table.mark_response(&target_node, now());
-        } else {
-            table.mark_error(&target_node);
+        match resp {
+            // A non-compliant response is not a valid response for routing table purposes.
+            Ok(ResponseOrError::Response {
+                compliant: false, ..
+            }) => {}
+            Ok(_) => {
+                table.mark_response(&target_node, now());
+            }
+            Err(_) => {
+                table.mark_error(&target_node);
+            }
         }
     }
 }
@@ -446,7 +462,7 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
         }
 
         let response = match response {
-            Ok(ResponseOrError::Response(r)) => r,
+            Ok(ResponseOrError::Response { response, .. }) => response,
             Ok(ResponseOrError::Error(e)) => {
                 debug!("error response: {e:?}");
                 return Err(Error::ErrorResponse);
@@ -474,16 +490,19 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
                     .flat_map(|n| n.iter().map(|n| n.as_socketaddr())),
             )
             .filter(|node| self.dht.supports_address(node.addr))
-            .filter(|node| node.id != self.dht.node_id())
-            .filter(|node| crate::node_id::is_valid(node.id, node.addr.ip()));
+            .filter(|node| node.id != self.dht.node_id());
 
         let now = now();
 
         for node in node_it {
-            let should_request = self.should_request_node(node.id, node.addr, depth, now);
+            // BEP 42: non-compliant nodes are not blocked during the transition, they are
+            // only excluded from announce targets and the closest-8 count.
+            let compliant = crate::node_id::is_valid(node.id, node.addr.ip());
+            let should_request =
+                self.should_request_node(node.id, node.addr, compliant, depth, now);
             trace!(
-                "should_request={}, id={:?}, addr={}, depth={}/{}",
-                should_request, node.id, node.addr, depth, self.max_depth
+                "should_request={}, compliant={}, id={:?}, addr={}, depth={}/{}",
+                should_request, compliant, node.id, node.addr, depth, self.max_depth
             );
             if should_request {
                 self.node_tx
@@ -515,7 +534,11 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
                 node.last_response = Some(now());
                 node.errors_in_a_row = 0;
                 match response {
-                    ResponseOrError::Response(r) => {
+                    ResponseOrError::Response {
+                        response: r,
+                        compliant,
+                    } => {
+                        node.compliant = *compliant;
                         node.returned_peers =
                             r.values.as_ref().map(|c| !c.is_empty()).unwrap_or(false)
                     }
@@ -531,6 +554,7 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
         &self,
         node_id: Id20,
         addr: SocketAddr,
+        compliant: bool,
         depth: usize,
         now: Instant,
     ) -> bool {
@@ -556,15 +580,20 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
             last_response: None,
             returned_peers: false,
             errors_in_a_row: 0,
+            compliant,
         });
 
         closest_nodes.sort_by_key(|n| {
             let has_returned_peers_desc = Reverse(n.returned_peers);
+            // Keep compliant nodes when the list overflows, so flooding with
+            // non-compliant contacts can't evict them.
+            let compliant_desc = Reverse(n.compliant);
             let has_responded_desc = Reverse(n.last_response.is_some() as u8);
             let distance = n.id.distance(&self.info_hash);
             let freshest_response = n.last_response.map(|r| now - r).unwrap_or(Duration::MAX);
             (
                 has_returned_peers_desc,
+                compliant_desc,
                 has_responded_desc,
                 distance,
                 freshest_response,
@@ -821,11 +850,21 @@ impl DhtState {
                     }
                 };
 
-                if let MessageKind::Response(response) = &msg.kind {
-                    if !crate::node_id::is_valid(response.id, addr.ip()) {
-                        let _ = request.done.send(Err(Error::InvalidNodeId));
-                        return Err(Error::InvalidNodeId);
+                // BEP 42: responses from non-compliant nodes are still delivered, so the
+                // lookup can use their nodes/peers, but the node is not admitted to the
+                // routing table, not marked as responded, and its token must not be used
+                // (see `compliant` in ResponseOrError). Its `ip` field is also ignored:
+                // our own node ID is derived from the observed address, and the transition
+                // rule only asks us not to block non-compliant nodes, not to trust them.
+                let compliant = match &msg.kind {
+                    MessageKind::Response(response) => {
+                        crate::node_id::is_valid(response.id, addr.ip())
                     }
+                    _ => true,
+                };
+                if let MessageKind::Response(response) = &msg.kind
+                    && compliant
+                {
                     self.observe_external_address(msg.ip);
                     let mut table = self.get_table_for_addr(addr).write();
                     table.add_node(response.id, addr);
@@ -833,7 +872,10 @@ impl DhtState {
                 }
                 let response_or_error = match msg.kind {
                     MessageKind::Error(e) => ResponseOrError::Error(e),
-                    MessageKind::Response(r) => ResponseOrError::Response(r),
+                    MessageKind::Response(response) => ResponseOrError::Response {
+                        response,
+                        compliant,
+                    },
                     _ => unreachable!(),
                 };
                 match request.done.send(Ok(response_or_error)) {
@@ -860,10 +902,10 @@ impl DhtState {
             MessageKind::AnnouncePeer(request) => request.id,
             _ => unreachable!(),
         };
-        if !crate::node_id::is_valid(sender_id, addr.ip()) {
-            return Err(Error::InvalidNodeId);
-        }
-        if !msg.read_only {
+        // BEP 42: queries from non-compliant nodes are always serviced; the sender just
+        // must not be admitted to (or refreshed in) the routing table.
+        let compliant = crate::node_id::is_valid(sender_id, addr.ip());
+        if compliant && !msg.read_only {
             let mut table = self.get_table_for_addr(addr).write();
             table.add_node(sender_id, addr);
             table.mark_last_query(&sender_id, now());
@@ -884,9 +926,11 @@ impl DhtState {
                         ..Default::default()
                     }),
                 };
-                self.get_table_for_addr(addr)
-                    .write()
-                    .mark_last_query(&req.id, now());
+                if compliant {
+                    self.get_table_for_addr(addr)
+                        .write()
+                        .mark_last_query(&req.id, now());
+                }
                 self.worker_sender
                     .send(WorkerSendRequest {
                         our_tid: None,
@@ -898,9 +942,11 @@ impl DhtState {
                 Ok(())
             }
             MessageKind::AnnouncePeer(ann) => {
-                self.get_table_for_addr(addr)
-                    .write()
-                    .mark_last_query(&ann.id, now());
+                if compliant {
+                    self.get_table_for_addr(addr)
+                        .write()
+                        .mark_last_query(&ann.id, now());
+                }
                 let added = self.peer_store.store_peer(ann, addr);
                 trace!("{addr}: added_peer={added}, announce={ann:?}");
                 let kind = if added {
@@ -937,9 +983,11 @@ impl DhtState {
                     .unwrap_or(if addr.is_ipv6() { Want::V6 } else { Want::V4 });
                 let (nodes, nodes6) = self.generate_compact_nodes_both(req.info_hash, want);
                 let compact_peer_info = self.peer_store.get_for_info_hash(req.info_hash, want);
-                self.get_table_for_addr(addr)
-                    .write()
-                    .mark_last_query(&req.id, now());
+                if compliant {
+                    self.get_table_for_addr(addr)
+                        .write()
+                        .mark_last_query(&req.id, now());
+                }
                 let message = Message {
                     read_only: false,
                     transaction_id: msg.transaction_id,
@@ -970,9 +1018,11 @@ impl DhtState {
                     .want
                     .unwrap_or(if addr.is_ipv6() { Want::V6 } else { Want::V4 });
                 let (nodes, nodes6) = self.generate_compact_nodes_both(req.target, want);
-                self.get_table_for_addr(addr)
-                    .write()
-                    .mark_last_query(&req.id, now());
+                if compliant {
+                    self.get_table_for_addr(addr)
+                        .write()
+                        .mark_last_query(&req.id, now());
+                }
                 let message = Message {
                     read_only: false,
                     transaction_id: msg.transaction_id,
@@ -1022,14 +1072,18 @@ enum Request {
 }
 
 enum ResponseOrError {
-    Response(Response<ByteBufOwned>),
+    Response {
+        response: Response<ByteBufOwned>,
+        // Whether the responder's node ID matches its address (BEP 42).
+        compliant: bool,
+    },
     Error(ErrorDescription<ByteBufOwned>),
 }
 
 impl core::fmt::Debug for ResponseOrError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Response(r) => write!(f, "{r:?}"),
+            Self::Response { response, .. } => write!(f, "{response:?}"),
             Self::Error(e) => write!(f, "{e:?}"),
         }
     }
@@ -1210,6 +1264,7 @@ impl DhtWorker {
                     futs.push(async move {
                         table.write().mark_outgoing_request(&id, now());
                         match self.dht.request(Request::Ping, addr).await {
+                            Ok(ResponseOrError::Response { compliant: false, .. }) => {},
                             Ok(_) => {
                                 table.write().mark_response(&id, now());
                             },

@@ -1,6 +1,10 @@
 #![allow(clippy::needless_return)]
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use librqbit::{
@@ -12,7 +16,11 @@ use librqbit_protocol_test_support::{
     peer::{Direction, PeerStep, ScriptedPeer, handshake, wire_message},
 };
 use tempfile::TempDir;
-use tokio::time::timeout;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
 
 const DEADLINE: Duration = Duration::from_secs(15);
 const QUIET_PERIOD: Duration = Duration::from_millis(150);
@@ -305,6 +313,92 @@ async fn concurrent_metadata_connections_keep_independent_extension_ids() -> Res
             "peer {address} did not receive its own negotiated metadata ID"
         );
     }
+    session.shutdown().await?;
+    return Ok(());
+}
+
+async fn read_wire_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length).await?;
+    let mut body = vec![0u8; u32::from_be_bytes(length) as usize];
+    stream.read_exact(&mut body).await?;
+    return Ok(body);
+}
+
+/// Reads frames until an extended message addressed to `message_id` arrives and returns its
+/// payload (bencoded header, followed by raw data for msg_type 1).
+async fn read_extended_payload(stream: &mut TcpStream, message_id: u8) -> Result<Vec<u8>> {
+    loop {
+        let body = timeout(DEADLINE, read_wire_frame(stream))
+            .await
+            .context("timed out waiting for extended message; connection may be dead")??;
+        if body.len() > 2 && body[0] == 20 && body[1] == message_id {
+            return Ok(body[2..].to_vec());
+        }
+    }
+}
+
+/// BEP 9: a request for a metadata piece we do not have (here: piece == total_pieces, and
+/// u32::MAX) must be answered with a reject for the same piece, without dropping the
+/// connection. This used to hit a slice out-of-bounds panic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn out_of_range_metadata_request_gets_reject_and_connection_survives() -> Result<()> {
+    let fixture = TorrentFixture::single_file("serve.bin", 45, 1024, 1024)?;
+    let info = info_bytes(&fixture)?;
+    ensure!(info.len() < METADATA_PIECE_SIZE);
+    let total_pieces = info.len().div_ceil(METADATA_PIECE_SIZE);
+    let peer_ut_metadata = 41u8;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let session = MetadataSession::new().await?;
+    session
+        .session
+        .add_torrent(
+            AddTorrent::from_bytes(fixture.metainfo.clone()),
+            Some(AddTorrentOptions {
+                initial_peers: Some(vec![address]),
+                disable_trackers: true,
+                ..Default::default()
+            }),
+        )
+        .await?;
+
+    let (mut stream, _) = timeout(DEADLINE, listener.accept())
+        .await
+        .context("session did not connect to scripted peer")??;
+    let mut theirs = [0u8; 68];
+    timeout(DEADLINE, stream.read_exact(&mut theirs)).await??;
+    stream
+        .write_all(&handshake(
+            fixture.info_hash,
+            [0x42; 20],
+            [0, 0, 0, 0, 0, 0x10, 0, 0],
+        ))
+        .await?;
+    stream
+        .write_all(&mapping_update(&[("ut_metadata", peer_ut_metadata)], None))
+        .await?;
+
+    let reject = |piece: usize| format!("d8:msg_typei2e5:piecei{piece}ee").into_bytes();
+
+    // Our ut_metadata id as advertised by rqbit is 3, replies use the id we advertised.
+    for piece in [total_pieces, u32::MAX as usize] {
+        stream.write_all(&metadata_request(3, piece)).await?;
+        let payload = read_extended_payload(&mut stream, peer_ut_metadata).await?;
+        ensure!(
+            payload == reject(piece),
+            "expected reject for piece {piece}, got {:?}",
+            String::from_utf8_lossy(&payload)
+        );
+    }
+
+    // The connection is still usable: a valid request is answered with data.
+    stream.write_all(&metadata_request(3, 0)).await?;
+    let payload = read_extended_payload(&mut stream, peer_ut_metadata).await?;
+    ensure!(payload.starts_with(b"d8:msg_typei1e5:piecei0e"));
+    ensure!(payload.ends_with(info));
+
     session.shutdown().await?;
     return Ok(());
 }
