@@ -712,6 +712,27 @@ impl Drop for Ipv6Bridge {
     }
 }
 
+/// Bind the IPv4 tracker on an ephemeral port and the IPv6 bridge on the same port number.
+/// The IPv6 port can already be taken by an unrelated socket, so retry with a new port.
+async fn bind_tracker_with_ipv6_bridge(
+    peer: SocketAddr,
+) -> Result<(Phase3HttpTracker, Ipv6Bridge)> {
+    for _ in 0..16 {
+        let tracker = Phase3HttpTracker::bind(Ipv4Addr::LOCALHOST.into(), vec![peer]).await?;
+        match Ipv6Bridge::bind(tracker.socket_addr()).await {
+            Ok(bridge) => return Ok((tracker, bridge)),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>().map(std::io::Error::kind)
+                    == Some(std::io::ErrorKind::AddrInUse) =>
+            {
+                tracker.shutdown().await?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    anyhow::bail!("no port free on both IPv4 and IPv6 loopback after 16 attempts");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dual_family_announces_use_actual_bound_sources_stable_identity_and_ipv6_peer() -> Result<()>
 {
@@ -733,8 +754,7 @@ async fn dual_family_announces_use_actual_bound_sources_stable_identity_and_ipv6
     completed(&seed).await?;
     let peer = seeder.listen_addr().context("IPv6 seed listener missing")?;
     ensure!(peer.is_ipv6());
-    let tracker = Phase3HttpTracker::bind(Ipv4Addr::LOCALHOST.into(), vec![peer]).await?;
-    let bridge = Ipv6Bridge::bind(tracker.socket_addr()).await?;
+    let (tracker, bridge) = bind_tracker_with_ipv6_bridge(peer).await?;
     let host = "dual.phase3.invalid";
     let dns = Phase3DnsServer::bind(
         Ipv4Addr::LOCALHOST.into(),

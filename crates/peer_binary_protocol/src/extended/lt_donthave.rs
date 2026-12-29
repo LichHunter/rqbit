@@ -68,7 +68,7 @@ mod tests {
                 ..Default::default()
             };
             let mut encoded = Vec::new();
-            bencode::bencode_serialize_to_writer(&mapping, &mut encoded).unwrap();
+            bencode::bencode_serialize_to_writer(mapping, &mut encoded).unwrap();
             let expected = match message_id {
                 None => "de".to_owned(),
                 Some(value) => format!("d11:lt_donthavei{value}ee"),
