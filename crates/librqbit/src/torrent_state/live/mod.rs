@@ -695,11 +695,12 @@ impl TorrentStateLive {
     }
 
     fn canonical_peer_priority(&self, remote: SocketAddr) -> Option<u32> {
-        let local = self.shared.session.upgrade()?.listen_addr()?;
-        if local.ip().is_unspecified() {
-            return None;
-        }
-        return canonical_priority(local, remote);
+        // BEP 40: our side is the address the remote sees us as, which is not
+        // the (possibly unspecified or private) bound address.
+        let session = self.shared.session.upgrade()?;
+        let port = session.listen_addr()?.port();
+        let ip = session.local_address_seen_by(remote.ip())?;
+        return canonical_priority(SocketAddr::new(ip, port), remote);
     }
 
     fn discard_pending_peer(&self, candidate: PendingPeer) {
@@ -2271,6 +2272,14 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 flow.request_window = request_window;
                 self.notify_request_slots_changed();
             }
+        }
+
+        // BEP 10 `yourip` is only a hint: the session keeps one observation per
+        // reporter and requires several to agree before using it (BEP 40).
+        if let Some(yourip) = hs.yourip
+            && let Some(session) = self.state.shared.session.upgrade()
+        {
+            session.record_yourip(self.addr.ip(), yourip.0);
         }
 
         // `hs` is the merged view of all of the peer's extended handshakes, so

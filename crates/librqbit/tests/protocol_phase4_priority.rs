@@ -170,57 +170,91 @@ async fn download_from_seed(stream: &mut TcpStream, fixture: &TorrentFixture) ->
     return Ok(());
 }
 
+/// Drives a full incoming-priority swarm against a session listening on
+/// `listen`, with remotes connecting to `connect_ip` on the session's port.
+async fn incoming_priority_scenario(
+    listen: SocketAddr,
+    connect_ip: [u8; 4],
+    name: &str,
+    seed: u64,
+) -> Result<()> {
+    let root = TempDir::new()?;
+    let fixture = TorrentFixture::single_file(name, seed, 3 * PIECE_LENGTH, PIECE_LENGTH)?;
+    fixture.write_seed(root.path())?;
+    let session =
+        LocalSession::new_listening_on(root.path(), ListenerMode::TcpOnly, false, listen).await?;
+    let handle = add(&session, &fixture).await?;
+    completed(&handle).await?;
+    let bound = session.listen_addr().context("session listener missing")?;
+    ensure!(
+        bound.ip() == listen.ip(),
+        "unexpected bound address {bound}"
+    );
+    // The remotes see the session at `connect_ip`, whatever it is bound to.
+    let address = SocketAddr::from((connect_ip, bound.port()));
+    let mut ranked = ranked_sockets(address)?;
+    let (winner_priority, winner_socket) = ranked.pop().unwrap();
+    let (lower_priority, lower_socket) = ranked.remove(0);
+    let (incumbent_priority, incumbent_socket) = ranked.remove(ranked.len() / 2);
+    ensure!(lower_priority < incumbent_priority && incumbent_priority < winner_priority);
+    let mut incumbent = connect_empty(incumbent_socket, address, &fixture, 41).await?;
+    read_handshake(&mut incumbent, &fixture).await?;
+    wait_unchoke(&mut incumbent).await?;
+    assert_slot_bound(&handle)?;
+
+    let mut lower = connect_empty(lower_socket, address, &fixture, 42).await?;
+    ensure!(
+        timeout(NEGATIVE_WINDOW, read_handshake(&mut lower, &fixture))
+            .await
+            .is_err(),
+        "inferior peer occupied the full active slot"
+    );
+    assert_slot_bound(&handle)?;
+
+    let mut winner = connect_empty(winner_socket, address, &fixture, 43).await?;
+    timeout(CONTROL_DEADLINE, wait_closed(&mut incumbent))
+        .await
+        .context("incumbent was not retired")??;
+    timeout(CONTROL_DEADLINE, wait_closed(&mut lower))
+        .await
+        .context("displaced pending peer remained open")??;
+    read_handshake(&mut winner, &fixture).await?;
+    wait_unchoke(&mut winner).await?;
+    assert_slot_bound(&handle)?;
+    download_from_seed(&mut winner, &fixture).await?;
+    assert_slot_bound(&handle)?;
+    session.shutdown().await?;
+    return Ok(());
+}
+
 #[tokio::test]
 async fn higher_priority_incoming_peer_retires_incumbent_and_receives_real_bytes() -> Result<()> {
-    return timeout(DEADLINE, async {
-        let root = TempDir::new()?;
-        let fixture = TorrentFixture::single_file(
+    return timeout(
+        DEADLINE,
+        incoming_priority_scenario(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            [127, 0, 0, 1],
             "priority-upload.bin",
             4001,
-            3 * PIECE_LENGTH,
-            PIECE_LENGTH,
-        )?;
-        fixture.write_seed(root.path())?;
-        let session = LocalSession::new(root.path(), ListenerMode::TcpOnly, false).await?;
-        let handle = add(&session, &fixture).await?;
-        completed(&handle).await?;
-        let address = session.listen_addr().context("session listener missing")?;
-        let mut ranked = ranked_sockets(address)?;
-        let (winner_priority, winner_socket) = ranked.pop().unwrap();
-        let (lower_priority, lower_socket) = ranked.remove(0);
-        let (incumbent_priority, incumbent_socket) = ranked.remove(ranked.len() / 2);
-        ensure!(lower_priority < incumbent_priority && incumbent_priority < winner_priority);
-        let mut incumbent = connect_empty(incumbent_socket, address, &fixture, 41).await?;
-        read_handshake(&mut incumbent, &fixture).await?;
-        wait_unchoke(&mut incumbent).await?;
-        assert_slot_bound(&handle)?;
-
-        let mut lower = connect_empty(lower_socket, address, &fixture, 42).await?;
-        ensure!(
-            timeout(NEGATIVE_WINDOW, read_handshake(&mut lower, &fixture))
-                .await
-                .is_err(),
-            "inferior peer occupied the full active slot"
-        );
-        assert_slot_bound(&handle)?;
-
-        let mut winner = connect_empty(winner_socket, address, &fixture, 43).await?;
-        timeout(CONTROL_DEADLINE, wait_closed(&mut incumbent))
-            .await
-            .context("incumbent was not retired")??;
-        timeout(CONTROL_DEADLINE, wait_closed(&mut lower))
-            .await
-            .context("displaced pending peer remained open")??;
-        read_handshake(&mut winner, &fixture).await?;
-        wait_unchoke(&mut winner).await?;
-        assert_slot_bound(&handle)?;
-        download_from_seed(&mut winner, &fixture).await?;
-        assert_slot_bound(&handle)?;
-        session.shutdown().await?;
-        return Ok(());
-    })
+        ),
+    )
     .await
     .context("incoming priority swarm timed out")?;
+}
+
+#[tokio::test]
+async fn priority_is_computed_when_session_listens_on_unspecified_address() -> Result<()> {
+    return timeout(
+        DEADLINE,
+        incoming_priority_scenario(
+            SocketAddr::from(([0, 0, 0, 0], 0)),
+            [127, 0, 0, 1],
+            "priority-unspecified.bin",
+            4003,
+        ),
+    )
+    .await
+    .context("unspecified-listener priority swarm timed out")?;
 }
 
 async fn serve_seed(

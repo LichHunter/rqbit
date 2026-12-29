@@ -10,7 +10,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -24,6 +24,7 @@ use crate::{
     ip_ranges::IpRanges,
     limits::{Limits, LimitsConfig},
     listen::{Accept, ListenerOptions},
+    local_address::{LocalAddressSources, LocalAddressTracker},
     merge_streams::merge_streams,
     peer_connection::PeerConnectionOptions,
     read_buf::ReadBuf,
@@ -135,6 +136,7 @@ pub struct Session {
     reqwest_client: reqwest::Client,
     tracker_client: TrackerClient,
     tracker_external_addresses: RwLock<Vec<TrackerExternalAddress>>,
+    local_addresses: LocalAddressTracker,
     disable_trackers: bool,
 
     // Lifecycle management
@@ -917,6 +919,7 @@ impl Session {
                 )),
                 tracker_client,
                 tracker_external_addresses: RwLock::new(Vec::new()),
+                local_addresses: LocalAddressTracker::default(),
                 ratelimits: Limits::new(opts.ratelimits),
                 ipv4_only: opts.ipv4_only,
                 trackers: opts.trackers,
@@ -1946,6 +1949,8 @@ impl Session {
                                     observations.remove(0);
                                 }
                                 observations.push(observation);
+                                drop(observations);
+                                session.local_addresses.invalidate();
                                 return None;
                             }
                             TrackerMessage::TrackerChanged(_) => {
@@ -2043,6 +2048,35 @@ impl Session {
     ) -> anyhow::Result<ScrapeResponse> {
         anyhow::ensure!(!self.disable_trackers, "tracker communication disabled");
         return self.tracker_client.scrape(tracker, hashes).await;
+    }
+
+    /// Records the address `reporter` claims to see us as (BEP 10 `yourip`).
+    pub(crate) fn record_yourip(&self, reporter: IpAddr, reported: IpAddr) {
+        self.local_addresses
+            .record_yourip(reporter, reported, Instant::now());
+    }
+
+    /// The local address a peer at `remote` sees us as, for BEP 40 priority.
+    /// See `local_address` for the precedence. Cached briefly per family and
+    /// remote scope.
+    pub(crate) fn local_address_seen_by(&self, remote: IpAddr) -> Option<IpAddr> {
+        return self
+            .local_addresses
+            .resolve(remote, Instant::now(), || LocalAddressSources {
+                routed: self.connector.routed_local_ip(remote),
+                tracker: self
+                    .tracker_external_addresses
+                    .read()
+                    .iter()
+                    .map(|observation| observation.address)
+                    .collect(),
+                dht: self
+                    .get_dht_nodes()
+                    .iter()
+                    .filter_map(|node| node.observed_external_address())
+                    .collect(),
+                listen: self.listen_addr.map(|address| address.ip()),
+            });
     }
 
     pub fn tracker_external_addresses(&self) -> Vec<TrackerExternalAddress> {

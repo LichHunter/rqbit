@@ -14,6 +14,15 @@ pub struct LocalSession(Arc<Session>);
 
 impl LocalSession {
     pub async fn new(root: &Path, mode: ListenerMode, trackers: bool) -> Result<Self> {
+        return Self::new_listening_on(root, mode, trackers, ([127, 0, 0, 1], 0).into()).await;
+    }
+
+    pub async fn new_listening_on(
+        root: &Path,
+        mode: ListenerMode,
+        trackers: bool,
+        listen_addr: std::net::SocketAddr,
+    ) -> Result<Self> {
         let session = timeout(
             DEADLINE,
             Session::new_with_opts(
@@ -26,7 +35,7 @@ impl LocalSession {
                     ipv4_only: true,
                     listen: Some(ListenerOptions {
                         mode,
-                        listen_addr: ([127, 0, 0, 1], 0).into(),
+                        listen_addr,
                         ipv4_only: true,
                         enable_upnp_port_forwarding: false,
                         ..Default::default()
