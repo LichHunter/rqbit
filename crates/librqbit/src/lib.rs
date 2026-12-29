@@ -62,6 +62,7 @@ pub mod limits;
 mod listen;
 mod local_address;
 mod merge_streams;
+mod padding;
 mod peer_connection;
 mod peer_info_reader;
 mod piece_tracker;

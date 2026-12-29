@@ -154,6 +154,13 @@ pub trait TorrentStorage: Send + Sync {
     /// Remove a file from the storage. If not supported, or it doesn't matter, just return Ok(())
     fn remove_file(&self, file_id: usize, filename: &Path) -> anyhow::Result<()>;
 
+    /// Remove the symlink created for a BEP 47 symlink entry. Only the link itself may be removed,
+    /// never its target, and never a regular file or directory found at that path.
+    /// Storages that don't create symlinks keep the default no-op.
+    fn remove_symlink(&self, _file_id: usize, _filename: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     fn remove_directory_if_empty(&self, path: &Path) -> anyhow::Result<()>;
 
     /// E.g. for filesystem backend ensure that the file has a certain length, and grow/shrink as needed.
@@ -181,6 +188,10 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
 
     fn remove_file(&self, file_id: usize, filename: &Path) -> anyhow::Result<()> {
         (**self).remove_file(file_id, filename)
+    }
+
+    fn remove_symlink(&self, file_id: usize, filename: &Path) -> anyhow::Result<()> {
+        (**self).remove_symlink(file_id, filename)
     }
 
     fn ensure_file_length(&self, file_id: usize, length: u64) -> anyhow::Result<()> {

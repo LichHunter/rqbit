@@ -9,6 +9,7 @@ use tracing::{debug, trace};
 use crate::{
     bitv::{BitV, BoxBitV},
     file_info::FileInfo,
+    padding::PaddingRanges,
     type_aliases::{BF, BS, FileInfos, FilePriorities},
 };
 
@@ -25,7 +26,13 @@ pub struct ChunkTracker {
 
     // This has a bit set per each chunk (block) that we have written to the output file.
     // It doesn't mean it's valid yet. Used to track how much is left in each piece.
+    //
+    // Chunks lying entirely inside BEP 47 padding files are always set: they are never
+    // requested, they are all zeros which hashing already knows.
     chunk_status: BF,
+
+    // BEP 47 padding byte ranges, to pre-mark padding-only chunks in chunk_status.
+    padding: PaddingRanges,
 
     // These are the pieces that we actually have, fully checked and downloaded.
     have: BoxBitV,
@@ -137,7 +144,7 @@ pub(crate) fn compute_selected_pieces(
     for (_, fi) in file_infos
         .iter()
         .enumerate()
-        .filter(|(_, fi)| !fi.attrs.padding)
+        .filter(|(_, fi)| !fi.is_virtual())
         .filter(|(id, _)| only_files_is_empty_or_contains(*id))
     {
         if let Some(r) = bf.get_mut(fi.piece_range_usize()) {
@@ -178,10 +185,41 @@ impl ChunkTracker {
             have: have_pieces,
             hns: HaveNeededSelected::default(),
             per_file_bytes: vec![0; file_infos.len()],
+            padding: PaddingRanges::from_file_infos(file_infos),
         };
+        ct.mark_all_padding_chunks();
         ct.recalculate_per_file_bytes(file_infos);
         ct.hns = ct.calc_hns();
         Ok(ct)
+    }
+
+    /// Mark chunks lying entirely inside padding as received, for one piece.
+    fn mark_padding_chunks(&mut self, piece: ValidPieceIndex) {
+        if self.padding.is_empty() {
+            return;
+        }
+        for chunk in self.lengths.iter_chunk_infos(piece) {
+            if self.padding.is_padding_chunk(&self.lengths, &chunk) {
+                self.chunk_status.set(chunk.absolute_index as usize, true);
+            }
+        }
+    }
+
+    fn mark_all_padding_chunks(&mut self) {
+        let piece_length = self.lengths.default_piece_length() as u64;
+        let ranges = self.padding.ranges().to_vec();
+        for r in ranges {
+            let first = r.start / piece_length;
+            let last = (r.end - 1) / piece_length;
+            for piece in first..=last {
+                if let Some(piece) = u32::try_from(piece)
+                    .ok()
+                    .and_then(|p| self.lengths.validate_piece_index(p))
+                {
+                    self.mark_padding_chunks(piece);
+                }
+            }
+        }
     }
 
     fn recalculate_per_file_bytes(&mut self, file_infos: &FileInfos) {
@@ -267,6 +305,7 @@ impl ChunkTracker {
         if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {
             s.fill(false);
         }
+        self.mark_padding_chunks(index);
     }
 
     pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) {
@@ -529,6 +568,8 @@ mod tests {
                 piece_range: 0..1,
                 len: piece_len as u64,
                 attrs: Default::default(),
+                symlink_target: None,
+                sha1_hint: None,
             },
             FileInfo {
                 relative_filename: "1".into(),
@@ -536,6 +577,8 @@ mod tests {
                 piece_range: 1..2,
                 len: 1,
                 attrs: Default::default(),
+                symlink_target: None,
+                sha1_hint: None,
             },
             FileInfo {
                 relative_filename: "2".into(),
@@ -543,6 +586,8 @@ mod tests {
                 piece_range: 1..1,
                 len: 0,
                 attrs: Default::default(),
+                symlink_target: None,
+                sha1_hint: None,
             },
             FileInfo {
                 relative_filename: "3".into(),
@@ -550,6 +595,8 @@ mod tests {
                 piece_range: 1..3,
                 len: piece_len as u64,
                 attrs: Default::default(),
+                symlink_target: None,
+                sha1_hint: None,
             },
         ];
 
@@ -667,5 +714,128 @@ mod tests {
         assert!(ct.queue_pieces[0]);
         assert!(ct.queue_pieces[1]);
         assert!(ct.queue_pieces[2]);
+    }
+
+    /// 3 pieces of 4 chunks. File layout (chunk units, `+` = byte offset in chunk):
+    /// real [0, 1+100), padding [1+100, 4), real [4, 5), padding [5, 12) (pieces 1 tail + piece 2).
+    fn padded_fixture() -> (Lengths, Vec<FileInfo>) {
+        let c = CHUNK_SIZE as u64;
+        let l = Lengths::new(12 * c, 4 * CHUNK_SIZE).unwrap();
+        let file = |offset: u64, len: u64, padding: bool, pieces: std::ops::Range<u32>| FileInfo {
+            relative_filename: format!("f{offset}").into(),
+            offset_in_torrent: offset,
+            piece_range: pieces,
+            len,
+            attrs: librqbit_core::torrent_metainfo::FileDetailsAttrs {
+                padding,
+                ..Default::default()
+            },
+            symlink_target: None,
+            sha1_hint: None,
+        };
+        let files = vec![
+            file(0, c + 100, false, 0..1),
+            file(c + 100, 3 * c - 100, true, 0..1),
+            file(4 * c, c, false, 1..2),
+            file(5 * c, 7 * c, true, 1..3),
+        ];
+        (l, files)
+    }
+
+    fn padded_tracker(have: &[usize]) -> (ChunkTracker, Vec<FileInfo>) {
+        let (l, files) = padded_fixture();
+        let mut bf = BF::from_boxed_slice(vec![0u8; l.piece_bitfield_bytes()].into_boxed_slice());
+        for h in have {
+            bf.set(*h, true);
+        }
+        let selected = super::compute_selected_pieces(&l, |_| true, &files);
+        let ct = ChunkTracker::new(bf.into_dyn(), selected, l, &files).unwrap();
+        (ct, files)
+    }
+
+    #[test]
+    fn test_padding_chunks_premarked() {
+        let (ct, _) = padded_tracker(&[]);
+        // Piece 0: chunk 0 and 1 are real (1 is only partly real), 2 and 3 are padding.
+        // Piece 1: chunk 4 is real, 5..8 padding. Piece 2: all padding.
+        let expected = [
+            false, false, true, true, false, true, true, true, true, true, true, true,
+        ];
+        let got: Vec<bool> = (0..12).map(|i| ct.chunk_status[i]).collect();
+        assert_eq!(got, expected);
+        // Padding-only piece 2 is not selected (nothing real in it), so nothing is needed.
+        assert!(!ct.get_selected_pieces()[2]);
+        assert_eq!(ct.get_hns().needed_bytes, 2 * 4 * CHUNK_SIZE as u64);
+    }
+
+    #[test]
+    fn test_piece_completes_on_real_chunks_only() {
+        use peer_binary_protocol::Piece;
+
+        let (mut ct, _) = padded_tracker(&[]);
+        let data = vec![0u8; CHUNK_SIZE as usize];
+        let mark = |ct: &mut ChunkTracker, piece: u32, chunk: u32| {
+            let p = Piece::from_data(piece, chunk * CHUNK_SIZE, &data[..]);
+            ct.mark_chunk_downloaded(&p).unwrap()
+        };
+        assert!(matches!(
+            mark(&mut ct, 0, 0),
+            super::ChunkMarkingResult::NotCompleted
+        ));
+        assert!(matches!(
+            mark(&mut ct, 0, 1),
+            super::ChunkMarkingResult::Completed
+        ));
+        // Piece 1 has exactly one real chunk.
+        assert!(matches!(
+            mark(&mut ct, 1, 0),
+            super::ChunkMarkingResult::Completed
+        ));
+    }
+
+    #[test]
+    fn test_padding_chunks_survive_broken_piece() {
+        let (mut ct, _) = padded_tracker(&[]);
+        let l = *ct.get_lengths();
+        let p0 = l.validate_piece_index(0).unwrap();
+        ct.chunk_status
+            .get_mut(l.chunk_range(p0))
+            .unwrap()
+            .fill(true);
+        ct.mark_piece_broken_if_not_have(p0);
+        let got: Vec<bool> = (0..4).map(|i| ct.chunk_status[i]).collect();
+        // Real chunks are cleared, padding-only ones come back marked.
+        assert_eq!(got, [false, false, true, true]);
+        assert!(ct.queue_pieces[0]);
+    }
+
+    #[test]
+    fn test_have_padding_piece_counts_and_is_never_needed() {
+        // Padding-only piece 2 verified (zeros hash) at initial check.
+        let (ct, _) = padded_tracker(&[2]);
+        assert!(ct.is_piece_have(ct.get_lengths().validate_piece_index(2).unwrap()));
+        assert_eq!(ct.get_hns().have_bytes, 4 * CHUNK_SIZE as u64);
+        assert_eq!(ct.get_hns().needed_bytes, 2 * 4 * CHUNK_SIZE as u64);
+        let selected = ct.get_selected_pieces();
+        assert!(selected[0] && selected[1] && !selected[2]);
+    }
+
+    #[test]
+    fn test_symlinks_are_not_selected() {
+        let (l, mut files) = padded_fixture();
+        files.push(FileInfo {
+            relative_filename: "link".into(),
+            offset_in_torrent: 12 * CHUNK_SIZE as u64,
+            piece_range: 3..3,
+            len: 0,
+            attrs: librqbit_core::torrent_metainfo::FileDetailsAttrs {
+                symlink: true,
+                ..Default::default()
+            },
+            symlink_target: Some("f0".into()),
+            sha1_hint: None,
+        });
+        let selected = super::compute_selected_pieces(&l, |_| true, &files);
+        assert_eq!(selected.iter_ones().collect::<Vec<_>>(), vec![0, 1]);
     }
 }

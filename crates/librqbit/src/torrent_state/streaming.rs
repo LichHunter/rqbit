@@ -341,9 +341,17 @@ impl ManagedTorrent {
             .context("torrent metadata is not resolved")?;
         let (fd_len, fd_offset) = self.with_storage_and_file(
             file_id,
-            |_fd, fi| (fi.len, fi.offset_in_torrent),
+            |_fd, fi| {
+                if fi.attrs.padding {
+                    anyhow::bail!("file {file_id} is a BEP 47 padding file, it can't be streamed");
+                }
+                if fi.attrs.symlink {
+                    anyhow::bail!("file {file_id} is a BEP 47 symlink, it can't be streamed");
+                }
+                Ok((fi.len, fi.offset_in_torrent))
+            },
             &metadata,
-        )?;
+        )??;
         let streams = self.streams()?;
         let blocking_permit = self.shared().spawner.semaphore().acquire_owned().await?;
         let s = FileStream {

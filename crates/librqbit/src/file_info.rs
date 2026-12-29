@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use librqbit_core::torrent_metainfo::FileDetailsAttrs;
+use librqbit_core::{Id20, torrent_metainfo::FileDetailsAttrs};
 
 #[derive(Debug, Clone)]
 pub struct FileInfo {
@@ -9,6 +9,10 @@ pub struct FileInfo {
     pub piece_range: std::ops::Range<u32>,
     pub attrs: FileDetailsAttrs,
     pub len: u64,
+    /// BEP 47 symlink target, relative to the torrent root. Set only for symlink entries.
+    pub symlink_target: Option<PathBuf>,
+    /// BEP 47 `sha1` hint (for deduplication, BEP 38). Never used for integrity checks.
+    pub sha1_hint: Option<Id20>,
 }
 
 // Iterate file pieces in the following order: first, last, everything else from start to end.
@@ -26,6 +30,12 @@ fn iter_piece_priorities(range: std::ops::Range<usize>) -> impl Iterator<Item = 
 }
 
 impl FileInfo {
+    /// True for entries that own no bytes on disk and no storage handle: padding files and
+    /// symlinks. They are never opened, created, read or written as regular files.
+    pub fn is_virtual(&self) -> bool {
+        self.attrs.padding || self.attrs.symlink
+    }
+
     pub fn piece_range_usize(&self) -> std::ops::Range<usize> {
         self.piece_range.start as usize..self.piece_range.end as usize
     }

@@ -171,6 +171,150 @@ impl MultiFileTorrentFixture {
     }
 }
 
+/// One entry of a [`Bep47TorrentFixture`] file list.
+#[derive(Clone, Debug)]
+pub enum Bep47Entry {
+    /// A regular file. Carries a valid BEP 47 `sha1` hint, and `attr: x` if `executable`.
+    File {
+        path: Vec<String>,
+        content: Vec<u8>,
+        executable: bool,
+    },
+    /// A padding file of zeros (`attr: p`). `with_path: false` omits `path`, which BEP 47 allows.
+    Padding { length: usize, with_path: bool },
+    /// A symlink (`attr: l`) pointing at `target`, relative to the torrent root.
+    /// `with_length: false` omits `length`, which BEP 47 allows.
+    Symlink {
+        path: Vec<String>,
+        target: Vec<String>,
+        with_length: bool,
+    },
+}
+
+/// A multi-file torrent using BEP 47 padding files, symlinks and executable attributes.
+///
+/// `stream` is the torrent's flat byte space (padding as zeros, symlinks owning no bytes).
+#[derive(Clone, Debug)]
+pub struct Bep47TorrentFixture {
+    pub name: String,
+    pub entries: Vec<Bep47Entry>,
+    pub stream: Vec<u8>,
+    pub metainfo: Vec<u8>,
+    pub info_hash: [u8; 20],
+    pub piece_length: usize,
+}
+
+impl Bep47TorrentFixture {
+    pub fn new(name: &str, entries: Vec<Bep47Entry>, piece_length: usize) -> Result<Self> {
+        validate_name(name)?;
+        ensure!(piece_length > 0, "piece length must be greater than zero");
+        ensure!(!entries.is_empty(), "fixture must contain files");
+        let mut stream = Vec::new();
+        let mut info = b"d5:filesl".to_vec();
+        for entry in &entries {
+            info.push(b'd');
+            match entry {
+                Bep47Entry::File {
+                    path,
+                    content,
+                    executable,
+                } => {
+                    if *executable {
+                        encode_bytes(&mut info, b"attr");
+                        encode_bytes(&mut info, b"x");
+                    }
+                    encode_bytes(&mut info, b"length");
+                    encode_integer(&mut info, content.len());
+                    encode_path(&mut info, path)?;
+                    encode_bytes(&mut info, b"sha1");
+                    encode_bytes(&mut info, &sha1(content));
+                    stream.extend_from_slice(content);
+                }
+                Bep47Entry::Padding { length, with_path } => {
+                    encode_bytes(&mut info, b"attr");
+                    encode_bytes(&mut info, b"p");
+                    encode_bytes(&mut info, b"length");
+                    encode_integer(&mut info, *length);
+                    if *with_path {
+                        encode_path(&mut info, &[".pad".to_owned(), length.to_string()])?;
+                    }
+                    stream.resize(stream.len() + length, 0);
+                }
+                Bep47Entry::Symlink {
+                    path,
+                    target,
+                    with_length,
+                } => {
+                    encode_bytes(&mut info, b"attr");
+                    encode_bytes(&mut info, b"l");
+                    if *with_length {
+                        encode_bytes(&mut info, b"length");
+                        encode_integer(&mut info, 0);
+                    }
+                    encode_path(&mut info, path)?;
+                    encode_bytes(&mut info, b"symlink path");
+                    encode_path_list(&mut info, target)?;
+                }
+            }
+            info.push(b'e');
+        }
+        info.push(b'e');
+        let mut pieces = Vec::new();
+        for piece in stream.chunks(piece_length) {
+            pieces.extend_from_slice(&sha1(piece));
+        }
+        encode_bytes(&mut info, b"name");
+        encode_bytes(&mut info, name.as_bytes());
+        encode_bytes(&mut info, b"piece length");
+        encode_integer(&mut info, piece_length);
+        encode_bytes(&mut info, b"pieces");
+        encode_bytes(&mut info, &pieces);
+        info.push(b'e');
+        let info_hash = sha1(&info);
+        let metainfo = encode_metainfo(&info, None, &[]);
+        return Ok(Self {
+            name: name.to_owned(),
+            entries,
+            stream,
+            metainfo,
+            info_hash,
+            piece_length,
+        });
+    }
+
+    /// Byte ranges (in `stream`) that are padding.
+    pub fn padding_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        let mut offset = 0;
+        let mut ranges = Vec::new();
+        for entry in &self.entries {
+            match entry {
+                Bep47Entry::File { content, .. } => offset += content.len(),
+                Bep47Entry::Padding { length, .. } => {
+                    ranges.push(offset..offset + length);
+                    offset += length;
+                }
+                Bep47Entry::Symlink { .. } => {}
+            }
+        }
+        return ranges;
+    }
+}
+
+fn encode_path_list(output: &mut Vec<u8>, path: &[String]) -> Result<()> {
+    ensure!(!path.is_empty(), "empty fixture path");
+    output.push(b'l');
+    for component in path {
+        encode_bytes(output, component.as_bytes());
+    }
+    output.push(b'e');
+    return Ok(());
+}
+
+fn encode_path(output: &mut Vec<u8>, path: &[String]) -> Result<()> {
+    encode_bytes(output, b"path");
+    return encode_path_list(output, path);
+}
+
 fn write_content(root: &Path, name: &str, content: &[u8]) -> Result<()> {
     std::fs::create_dir_all(root)
         .with_context(|| format!("create seed directory {}", root.display()))?;

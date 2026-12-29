@@ -174,6 +174,8 @@ impl TorrentMetadata {
                     piece_range: fd.pieces,
                     len: fd.details.len,
                     attrs: fd.details.attrs(),
+                    symlink_target: fd.details.symlink_target(),
+                    sha1_hint: fd.details.sha1_hint(),
                 })
             })
             .collect::<anyhow::Result<Vec<FileInfo>>>()?;

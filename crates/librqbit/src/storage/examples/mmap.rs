@@ -78,6 +78,10 @@ impl TorrentStorage for MmapFilesystemStorage {
         self.fs.remove_file(file_id, filename)
     }
 
+    fn remove_symlink(&self, file_id: usize, filename: &Path) -> anyhow::Result<()> {
+        self.fs.remove_symlink(file_id, filename)
+    }
+
     fn remove_directory_if_empty(&self, path: &Path) -> anyhow::Result<()> {
         self.fs.remove_directory_if_empty(path)
     }
@@ -109,6 +113,11 @@ impl TorrentStorage for MmapFilesystemStorage {
         self.fs.init(shared, metadata)?;
         let mut mmaps = Vec::new();
         for (idx, file) in self.fs.opened_files.iter().enumerate() {
+            // Padding files and symlinks (BEP 47) have no backing file.
+            if metadata.file_infos[idx].is_virtual() {
+                mmaps.push(RwLock::new(dummy_mmap()?));
+                continue;
+            }
             let fg = file.lock_write()?;
             fg.set_len(metadata.file_infos[idx].len)
                 .context("mmap storage: error setting length")?;

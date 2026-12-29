@@ -242,7 +242,8 @@ impl TorrentStateInitializing {
                         .unwrap_or(true)
                     {
                         let now = Instant::now();
-                        if fi.attrs.padding {
+                        // Padding files and symlinks have no file of their own.
+                        if fi.is_virtual() {
                             continue;
                         }
                         if let Err(err) = self.files.ensure_file_length(idx, fi.len) {
