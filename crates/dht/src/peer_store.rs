@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    hash::Hasher,
     net::{IpAddr, SocketAddr},
     str::FromStr,
 };
@@ -15,7 +16,7 @@ use serde::{
     Deserialize, Serialize,
     ser::{SerializeMap, SerializeStruct},
 };
-use sha1w::ISha1;
+use siphasher::sip::SipHasher24;
 use tracing::trace;
 
 use crate::bprotocol::{AnnouncePeer, Want};
@@ -24,9 +25,11 @@ use crate::bprotocol::{AnnouncePeer, Want};
 const PEER_TTL: TimeDelta = TimeDelta::seconds(30 * 60);
 /// How often the token secret changes (BEP 5: every five minutes).
 const TOKEN_ROTATION_INTERVAL: TimeDelta = TimeDelta::seconds(5 * 60);
-/// Length of the issued tokens: a prefix of SHA1(secret || ip).
+/// Length of the issued tokens: the 64-bit SipHash-2-4 output of the IP, big-endian.
 pub(crate) const TOKEN_LEN: usize = 8;
-const SECRET_LEN: usize = 16;
+/// Older versions persisted the capacity of their token FIFO and require the field when
+/// loading a file, so it is still written (with their default).
+const LEGACY_MAX_REMEMBERED_TOKENS: u32 = 1000;
 /// Maximum number of peers returned in one get_peers response.
 const MAX_PEERS_PER_RESPONSE: usize = 20;
 
@@ -41,7 +44,8 @@ pub enum StorePeerError {
 }
 
 // Old versions also persisted `tokens` and `max_remembered_tokens`. Tokens are stateless
-// now; those fields are ignored when loading old files and not written anymore.
+// now; those fields are ignored when loading old files and written empty / with the old
+// default, so that older versions still can read what is written here.
 #[derive(Serialize, Deserialize)]
 struct StoredPeer {
     addr: SocketAddr,
@@ -134,26 +138,50 @@ impl Peers {
     }
 }
 
-/// Secrets for stateless announce tokens. Tokens from the current and previous secret
-/// are accepted, so a token is valid for between 5 and 10 minutes.
-struct TokenSecrets {
-    current: [u8; SECRET_LEN],
-    previous: Option<[u8; SECRET_LEN]>,
-    rotated_at: DateTime<Utc>,
+/// A 128-bit SipHash key. Deliberately not `Debug`: it is a secret.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct TokenKey {
+    k0: u64,
+    k1: u64,
 }
 
-fn random_secret() -> [u8; SECRET_LEN] {
-    let mut secret = [0u8; SECRET_LEN];
-    rand::rng().fill_bytes(&mut secret);
-    return secret;
+impl TokenKey {
+    fn random() -> Self {
+        let mut rng = rand::rng();
+        return Self {
+            k0: rng.next_u64(),
+            k1: rng.next_u64(),
+        };
+    }
+}
+
+/// Secrets for stateless announce tokens. Tokens from the current and previous secret
+/// are accepted, so a token is valid for between 5 and 10 minutes.
+///
+/// Persisted with the peer store (like the node id) so that tokens survive a restart.
+/// Must never be logged.
+#[derive(Serialize, Deserialize)]
+struct TokenSecrets {
+    current: TokenKey,
+    previous: Option<TokenKey>,
+    rotated_at: DateTime<Utc>,
 }
 
 impl TokenSecrets {
     fn new(now: DateTime<Utc>) -> Self {
         return Self {
-            current: random_secret(),
+            current: TokenKey::random(),
             previous: None,
             rotated_at: now,
+        };
+    }
+
+    /// Uses the saved secrets unless there are none (file of an older version) or they are
+    /// too old to matter: after 10 minutes even the previous secret would have expired.
+    fn restore_or_new(saved: Option<Self>, now: DateTime<Utc>) -> Self {
+        return match saved {
+            Some(saved) if now - saved.rotated_at < TOKEN_ROTATION_INTERVAL * 2 => saved,
+            _ => Self::new(now),
         };
     }
 
@@ -173,21 +201,19 @@ impl TokenSecrets {
             self.previous = (age < TimeDelta::zero()).then_some(self.current);
             self.rotated_at = now;
         }
-        self.current = random_secret();
+        self.current = TokenKey::random();
     }
 }
 
-fn compute_token(secret: &[u8; SECRET_LEN], ip: IpAddr) -> [u8; TOKEN_LEN] {
-    let mut hasher = sha1w::Sha1::new();
-    hasher.update(secret);
+/// Keyed SipHash-2-4 of the canonical IP bytes (BEP 5 only asks for a token that is hard
+/// to guess and bound to the IP).
+fn compute_token(key: &TokenKey, ip: IpAddr) -> [u8; TOKEN_LEN] {
+    let mut hasher = SipHasher24::new_with_keys(key.k0, key.k1);
     match ip.to_canonical() {
-        IpAddr::V4(ip) => hasher.update(&ip.octets()),
-        IpAddr::V6(ip) => hasher.update(&ip.octets()),
+        IpAddr::V4(ip) => hasher.write(&ip.octets()),
+        IpAddr::V6(ip) => hasher.write(&ip.octets()),
     }
-    let digest = hasher.finish();
-    let mut token = [0u8; TOKEN_LEN];
-    token.copy_from_slice(&digest[..TOKEN_LEN]);
-    return token;
+    return hasher.finish().to_be_bytes();
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -225,10 +251,15 @@ impl Serialize for PeerStore {
         }
 
         let peers = self.peers.read();
-        let mut s = serializer.serialize_struct("PeerStore", 5)?;
+        let secrets = self.secrets.lock();
+        // Everything an older version requires is written in its old shape (`tokens` is
+        // empty), `token_secrets` is new and ignored by those versions.
+        let mut s = serializer.serialize_struct("PeerStore", 8)?;
         s.serialize_field("self_id", &self.self_id.as_string())?;
+        s.serialize_field("max_remembered_tokens", &LEGACY_MAX_REMEMBERED_TOKENS)?;
         s.serialize_field("max_remembered_peers", &self.max_remembered_peers)?;
         s.serialize_field("max_distance", &self.max_distance.as_string())?;
+        s.serialize_field("tokens", &[(); 0][..])?;
         s.serialize_field(
             "peers",
             &SerializePeers {
@@ -236,7 +267,33 @@ impl Serialize for PeerStore {
             },
         )?;
         s.serialize_field("peers_len", &peers.len)?;
+        s.serialize_field("token_secrets", &*secrets)?;
         s.end()
+    }
+}
+
+/// The persisted form of a [`PeerStore`], before the clock is applied to it.
+#[derive(Deserialize)]
+struct PersistedPeerStore {
+    self_id: Id20,
+    max_remembered_peers: u32,
+    max_distance: Id20,
+    peers: HashMap<Id20, Vec<StoredPeer>>,
+    // Unknown fields (the old `tokens`, `max_remembered_tokens`, `peers_len`) are ignored.
+    // Files of older versions have no secrets.
+    #[serde(default)]
+    token_secrets: Option<TokenSecrets>,
+}
+
+impl PersistedPeerStore {
+    fn into_store_at(self, now: DateTime<Utc>) -> PeerStore {
+        return PeerStore {
+            self_id: self.self_id,
+            max_remembered_peers: self.max_remembered_peers,
+            max_distance: self.max_distance,
+            secrets: Mutex::new(TokenSecrets::restore_or_new(self.token_secrets, now)),
+            peers: RwLock::new(Peers::from_map(self.peers)),
+        };
     }
 }
 
@@ -245,23 +302,8 @@ impl<'de> Deserialize<'de> for PeerStore {
     where
         D: serde::Deserializer<'de>,
     {
-        // Unknown fields (the old `tokens`, `max_remembered_tokens`, `peers_len`) are ignored.
-        #[derive(Deserialize)]
-        struct Tmp {
-            self_id: Id20,
-            max_remembered_peers: u32,
-            max_distance: Id20,
-            peers: HashMap<Id20, Vec<StoredPeer>>,
-        }
-
-        return Tmp::deserialize(deserializer).map(|tmp| Self {
-            self_id: tmp.self_id,
-            max_remembered_peers: tmp.max_remembered_peers,
-            max_distance: tmp.max_distance,
-            // Token secrets are not persisted: tokens issued before a restart become invalid.
-            secrets: Mutex::new(TokenSecrets::new(Utc::now())),
-            peers: RwLock::new(Peers::from_map(tmp.peers)),
-        });
+        return PersistedPeerStore::deserialize(deserializer)
+            .map(|persisted| persisted.into_store_at(Utc::now()));
     }
 }
 
@@ -285,8 +327,8 @@ impl PeerStore {
         return self.peers.read().len;
     }
 
-    /// A stateless token bound to the IP address only: the first bytes of
-    /// SHA1(secret || ip).
+    /// A stateless token bound to the IP address only: SipHash-2-4 of the IP under the
+    /// current secret key.
     pub fn gen_token_for(&self, ip: IpAddr) -> [u8; TOKEN_LEN] {
         return self.gen_token_for_at(ip, Utc::now());
     }
@@ -725,18 +767,225 @@ mod tests {
             .unwrap();
     }
 
+    /// A copy of the `PeerStore` deserializer of the version before stateless tokens
+    /// (0964ce0d), reduced to its field types. It has no `deny_unknown_fields`.
+    mod old_version {
+        use std::{collections::VecDeque, net::SocketAddr};
+
+        use chrono::{DateTime, Utc};
+        use librqbit_core::hash_id::Id20;
+        use serde::Deserialize;
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        pub struct StoredToken {
+            pub token: [u8; 4],
+            pub node_id: Id20,
+            pub addr: SocketAddr,
+        }
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        pub struct StoredPeer {
+            pub addr: SocketAddr,
+            pub time: DateTime<Utc>,
+        }
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        pub struct Tmp {
+            pub self_id: Id20,
+            pub max_remembered_tokens: u32,
+            pub max_remembered_peers: u32,
+            pub max_distance: Id20,
+            pub tokens: VecDeque<StoredToken>,
+            pub peers: dashmap::DashMap<Id20, Vec<StoredPeer>>,
+        }
+    }
+
+    fn reload_at(store: &PeerStore, now: DateTime<Utc>) -> PeerStore {
+        let json = serde_json::to_string(store).unwrap();
+        return serde_json::from_str::<PersistedPeerStore>(&json)
+            .unwrap()
+            .into_store_at(now);
+    }
+
     #[test]
-    fn serialization_roundtrips_peers_and_drops_token_state() {
+    fn serialization_roundtrips_peers() {
         let store = PeerStore::new_at(id(1), t0());
         announce_at(&store, id(2), addr(1, 6881), t0()).unwrap();
         announce_at(&store, id(3), addr(2, 6881), t0()).unwrap();
         let json = serde_json::to_string(&store).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["peers_len"], 2);
-        assert!(value.get("tokens").is_none());
-        let loaded: PeerStore = serde_json::from_str(&json).unwrap();
+        let loaded = reload_at(&store, t0());
         assert_eq!(loaded.peers_len(), 2);
         assert_eq!(peers_of(&loaded, id(2), t0()), vec![addr(1, 6881)]);
         assert_eq!(peers_of(&loaded, id(3), t0()), vec![addr(2, 6881)]);
+    }
+
+    #[test]
+    fn written_file_is_readable_by_the_previous_version() {
+        let store = PeerStore::new_at(id(1), t0());
+        announce_at(&store, id(2), addr(1, 6881), t0()).unwrap();
+        announce_at(&store, id(2), addr(2, 6882), t0()).unwrap();
+        announce_at(&store, id(3), addr(3, 6881), t0()).unwrap();
+        let json = serde_json::to_string(&store).unwrap();
+
+        let old: old_version::Tmp = serde_json::from_str(&json).unwrap();
+        assert_eq!(old.self_id, id(1));
+        assert_eq!(old.max_remembered_peers, 1000);
+        assert_eq!(old.max_remembered_tokens, 1000);
+        assert_eq!(
+            old.max_distance,
+            Id20::from_str("00000fffffffffffffffffffffffffffffffffff").unwrap()
+        );
+        assert!(old.tokens.is_empty());
+        assert_eq!(old.peers.len(), 2);
+        let mut got: Vec<_> = old
+            .peers
+            .get(&id(2))
+            .unwrap()
+            .iter()
+            .map(|p| p.addr)
+            .collect();
+        got.sort();
+        assert_eq!(got, vec![addr(1, 6881), addr(2, 6882)]);
+        assert_eq!(old.peers.get(&id(3)).unwrap()[0].addr, addr(3, 6881));
+        assert_eq!(old.peers.get(&id(3)).unwrap()[0].time, t0());
+
+        // Sanity check of the vendored copy: it really needs `tokens`.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("tokens");
+        assert!(serde_json::from_value::<old_version::Tmp>(value).is_err());
+    }
+
+    #[test]
+    fn token_secrets_are_persisted_in_an_optional_field() {
+        let store = PeerStore::new_at(id(1), t0());
+        let json = serde_json::to_string(&store).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let secrets = &value["token_secrets"];
+        assert!(secrets["current"]["k0"].is_u64());
+        assert!(secrets["current"]["k1"].is_u64());
+        assert!(secrets["previous"].is_null());
+        assert!(secrets["rotated_at"].is_string());
+        // Without the field (older files) the store still loads.
+        let mut value = value;
+        value.as_object_mut().unwrap().remove("token_secrets");
+        let loaded: PeerStore = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.peers_len(), 0);
+    }
+
+    #[test]
+    fn token_issued_before_a_restart_is_valid_after_it() {
+        let store = PeerStore::new_at(id(1), t0());
+        let source = addr(1, 6881);
+        let token = store.gen_token_for_at(source.ip(), t0());
+        let restarted = reload_at(&store, t0() + minutes(2));
+        // Same token with the restored secret.
+        assert_eq!(
+            restarted.gen_token_for_at(source.ip(), t0() + minutes(2)),
+            token
+        );
+        for offset in [2, 4, 7, 9] {
+            let restarted = reload_at(&store, t0() + minutes(2));
+            assert!(
+                restarted
+                    .store_peer_at(
+                        &announce(id(2), 6881, &token),
+                        source,
+                        t0() + minutes(offset)
+                    )
+                    .is_ok(),
+                "offset {offset} min"
+            );
+        }
+        // The normal window is kept: invalid after 10 minutes since issue.
+        assert_eq!(
+            reload_at(&store, t0() + minutes(2)).store_peer_at(
+                &announce(id(2), 6881, &token),
+                source,
+                t0() + minutes(11)
+            ),
+            Err(StorePeerError::BadToken)
+        );
+    }
+
+    #[test]
+    fn rotation_schedule_continues_from_the_restored_time() {
+        let store = PeerStore::new_at(id(1), t0());
+        let source = addr(1, 6881);
+        let token = store.gen_token_for_at(source.ip(), t0());
+        // Restart 6 minutes in: the secret is already rotated once while loading.
+        let restarted = reload_at(&store, t0() + minutes(6));
+        let new = restarted.gen_token_for_at(source.ip(), t0() + minutes(6));
+        assert_ne!(new, token);
+        assert!(
+            restarted
+                .store_peer_at(&announce(id(2), 6881, &token), source, t0() + minutes(6))
+                .is_ok()
+        );
+        // The next rotation is at 10 minutes (not 6 + 5): the old token dies there.
+        assert_eq!(
+            restarted.store_peer_at(&announce(id(2), 6881, &token), source, t0() + minutes(10)),
+            Err(StorePeerError::BadToken)
+        );
+        assert!(
+            restarted
+                .store_peer_at(&announce(id(2), 6881, &new), source, t0() + minutes(10))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn secrets_older_than_ten_minutes_are_regenerated_on_load() {
+        let store = PeerStore::new_at(id(1), t0());
+        let source = addr(1, 6881);
+        let token = store.gen_token_for_at(source.ip(), t0());
+        // Still within the window just before 10 minutes.
+        let restarted = reload_at(&store, t0() + minutes(9));
+        assert!(
+            restarted
+                .store_peer_at(&announce(id(2), 6881, &token), source, t0() + minutes(9))
+                .is_ok()
+        );
+        let restarted = reload_at(&store, t0() + minutes(10));
+        assert_eq!(
+            restarted.store_peer_at(&announce(id(2), 6881, &token), source, t0() + minutes(10)),
+            Err(StorePeerError::BadToken)
+        );
+        assert_ne!(
+            restarted.gen_token_for_at(source.ip(), t0() + minutes(10)),
+            token
+        );
+        // The fresh secrets work normally.
+        announce_at(&restarted, id(2), source, t0() + minutes(10)).unwrap();
+    }
+
+    #[test]
+    fn reloaded_store_keeps_both_secrets() {
+        let store = PeerStore::new_at(id(1), t0());
+        let source = addr(1, 6881);
+        let old = store.gen_token_for_at(source.ip(), t0());
+        let new = store.gen_token_for_at(source.ip(), t0() + minutes(6));
+        let restarted = reload_at(&store, t0() + minutes(7));
+        for token in [old, new] {
+            assert!(
+                restarted
+                    .store_peer_at(&announce(id(2), 6881, &token), source, t0() + minutes(7))
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn peers_keep_expiring_after_a_reload() {
+        let store = PeerStore::new_at(id(1), t0());
+        announce_at(&store, id(2), addr(1, 6881), t0()).unwrap();
+        let loaded = reload_at(&store, t0() + minutes(29));
+        assert_eq!(peers_of(&loaded, id(2), t0() + minutes(29)).len(), 1);
+        assert!(peers_of(&loaded, id(2), t0() + minutes(30)).is_empty());
+        assert_eq!(loaded.garbage_collect_peers_at(t0() + minutes(31)), 1);
     }
 }
