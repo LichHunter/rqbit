@@ -535,6 +535,67 @@ async fn relay_errors_echo_the_rendezvous_endpoint() -> Result<()> {
     return Ok(());
 }
 
+/// Rendezvous per initiator and window the relay acts upon before refusing.
+const RELAYED_PER_INITIATOR: usize = 8;
+/// `NotConnected` replies a refused initiator gets per window; further
+/// rendezvous are ignored silently.
+const REFUSAL_REPLIES_PER_INITIATOR: usize = 1;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rate_limited_rendezvous_get_a_bounded_number_of_errors_echoing_the_target() -> Result<()> {
+    let torrent = fixture("flood.bin", 5520)?;
+    let root = TempDir::new()?;
+    let relay = Node::new(root.path(), ListenerMode::TcpAndUtp, 0, None).await?;
+    let handle = relay.seed(&torrent, root.path(), true).await?;
+    let mut flooder = RawPeer::connect(relay.address()?, &torrent, 0x6e, true).await?;
+    let mut bystander = RawPeer::connect(relay.address()?, &torrent, 0x6f, true).await?;
+
+    // Every target is unconnected, so each rendezvous within the limit is
+    // answered with NotConnected. The last two are IPv6 (one v4-mapped), to
+    // check that refused rendezvous echo the received bytes exactly.
+    let flood = RELAYED_PER_INITIATOR + 6;
+    let mut targets = Vec::new();
+    for _ in 0..flood - 2 {
+        targets.push(loopback(closed_port()?));
+    }
+    targets.push("[::ffff:127.0.0.1]:6881".parse::<SocketAddr>()?);
+    targets.push("[2001:db8::7]:6881".parse::<SocketAddr>()?);
+    for target in &targets {
+        flooder
+            .send_holepunch(&holepunch_payload(RENDEZVOUS, *target, 0))
+            .await?;
+    }
+    let answered = RELAYED_PER_INITIATOR + REFUSAL_REPLIES_PER_INITIATOR;
+    for target in &targets[..answered] {
+        flooder
+            .expect_holepunch(&holepunch_payload(ERROR, *target, NOT_CONNECTED))
+            .await
+            .with_context(|| format!("error for {target}"))?;
+    }
+    // The rest of the burst is dropped without any reply.
+    flooder.expect_no_holepunch(SILENCE).await?;
+    let counted = stats(&handle)?;
+    ensure!(counted.errors_sent == answered as u64, "{counted:?}");
+    ensure!(
+        counted.messages_ignored == (flood - answered) as u64,
+        "{counted:?}"
+    );
+    ensure!(counted.rendezvous_relayed == 0, "{counted:?}");
+
+    // Another initiator is not affected by the flooder's exhausted budget.
+    let target = bystander.endpoint;
+    let other = loopback(closed_port()?);
+    bystander
+        .send_holepunch(&holepunch_payload(RENDEZVOUS, other, 0))
+        .await?;
+    bystander
+        .expect_holepunch(&holepunch_payload(ERROR, other, NOT_CONNECTED))
+        .await?;
+    ensure!(target != other);
+    ensure!(stats(&handle)?.errors_sent == answered as u64 + 1);
+    return Ok(());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn messages_from_a_peer_without_the_extension_are_ignored() -> Result<()> {
     let torrent = fixture("ignored.bin", 5505)?;
