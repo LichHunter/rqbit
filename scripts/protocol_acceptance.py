@@ -32,6 +32,7 @@ COMMANDS = {
         "--features", "rust-tls", "--test", "protocol_phase2_fast",
         "--test", "protocol_phase2_donthave", "--test", "protocol_phase2_partial",
         "--test", "protocol_phase2_superseed", "--test", "protocol_phase2_upload",
+        "--test", "protocol_phase2_choke",
     ],
     "phase3": [
         "cargo", "test", "-p", "librqbit", "--no-default-features",

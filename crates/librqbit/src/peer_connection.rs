@@ -47,6 +47,11 @@ pub trait PeerConnectionHandler {
     fn fast_extension_enabled(&self) -> bool {
         return false;
     }
+    /// Whether to send `unchoke` right after the handshake and the initial availability.
+    /// Handlers that manage choking themselves return false and unchoke peers later.
+    fn send_initial_unchoke(&self) -> bool {
+        return true;
+    }
     fn on_connected(&self, _connection_time: Duration) {}
     /// Whether we are currently waiting for the peer to send us data (e.g. we have
     /// outstanding requests to it). While true, a silent peer is dropped after
@@ -1066,14 +1071,16 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 .await?;
             }
 
-            let len = Message::Unchoke.serialize(&mut *write_buf, &Default::default)?;
-            with_timeout(
-                "writing",
-                rwtimeout,
-                write.write_all(&write_buf[..len]).map_err(Error::Write),
-            )
-            .await?;
-            trace!("sent unchoke");
+            if self.handler.send_initial_unchoke() {
+                let len = Message::Unchoke.serialize(&mut *write_buf, &Default::default)?;
+                with_timeout(
+                    "writing",
+                    rwtimeout,
+                    write.write_all(&write_buf[..len]).map_err(Error::Write),
+                )
+                .await?;
+                trace!("sent unchoke");
+            }
 
             let mut broadcast_closed = false;
             // Absolute deadline for the next keep-alive. It moves only when we actually write

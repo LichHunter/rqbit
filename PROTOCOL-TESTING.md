@@ -54,6 +54,7 @@ by Phase 3.
 | 6 | Opt-in mutual Fast negotiation, strict codecs, initial availability, IPv4 allowed-fast sets, exact request/reject/cancel accounting and legacy fallback | Protocol/runtime units, `protocol_phase2_fast`, `protocol_interop` |
 | 54 | Independently negotiated `lt_donthave` receiver, immediate availability removal, legacy implicit cancellation versus Fast explicit rejection and alternate-peer recovery | Codec/runtime units, `protocol_phase2_donthave` |
 | 21 | Selected versus whole-torrent completion, changing `upload_only` on existing connections, HTTP `event=paused`, positive whole-torrent remaining bytes and continued verified uploads | Scheduler/runtime units, `protocol_phase2_partial`, `protocol_interop` |
+| 3 | Choking: peers start choked, per-torrent upload slots ranked by download/upload rate, optimistic unchoke rotation, anti-snubbing, immediate slot hand-over on disconnect or loss of interest, `upload_slots = 0` legacy mode; with Fast (BEP 6) choke-time `RejectRequest` except for allowed-fast pieces | Pure ranking units, `protocol_phase2_choke` |
 | 16 | Opt-in fully verified superseeding, empty initial availability, controlled per-peer advertisements, redistribution evidence and disconnected-owner reassignment | Policy units, `protocol_phase2_superseed`, `protocol_interop` |
 
 `AddTorrentOptions::enable_fast` and `AddTorrentOptions::super_seeding` both
