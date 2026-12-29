@@ -1,8 +1,8 @@
 #![allow(clippy::needless_return)]
 
 //! BEP 52 slice 1: versioned identity. A `.torrent` that declares `meta version` 2 next to the v1
-//! fields is a hybrid: one info dict, two hashes. There is no v2 download support, so a v2-only
-//! torrent (or a `btmh`-only magnet) is refused.
+//! fields is a hybrid: one info dict, two hashes. A v2-only torrent with all of its piece layers is
+//! accepted (slice 3), one without them or a `btmh`-only magnet is refused.
 //!
 //! The hybrids built here have a valid v2 half (slice 2 validates it): a `file tree` with the
 //! real `pieces root`, and the matching `piece layers`.
@@ -32,7 +32,9 @@ use tokio::time::timeout;
 const DEADLINE: Duration = Duration::from_secs(15);
 const PIECE_LENGTH: usize = 16384;
 const METADATA_PIECE_SIZE: usize = 16 * 1024;
-const V2_ONLY_MESSAGE: &str = "v2-only torrents are not supported yet";
+const V2_ONLY_MESSAGE: &str = "v2-only magnet links are not supported yet";
+const MISSING_LAYERS_MESSAGE: &str =
+    "missing piece layers; fetching them from peers is not supported yet";
 
 fn sha1(bytes: &[u8]) -> [u8; 20] {
     let mut digest = sha1w::Sha1::new();
@@ -461,15 +463,38 @@ async fn btmh_only_magnet_is_refused_when_unmanaged() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_only_torrent_file_is_refused() -> Result<()> {
+async fn v2_only_torrent_file_with_all_piece_layers_is_accepted() -> Result<()> {
     let session = TestSession::new().await?;
     let torrent = IdentityTorrent::new("v2-only.bin", 6, Kind::V2Only);
-    let error = match session.add_torrent(&torrent).await {
-        Ok(_) => anyhow::bail!("a v2-only torrent must be refused"),
+    let AddTorrentResponse::Added(_, handle) = session.add_torrent(&torrent).await? else {
+        anyhow::bail!("expected the torrent to be added");
+    };
+    assert_eq!(handle.version(), TorrentVersion::V2);
+    assert_eq!(handle.info_hashes(), InfoHashes::from_v2(torrent.v2()));
+    // The session key is the truncated v2 hash.
+    assert_eq!(handle.info_hash(), torrent.v2().truncate_for_dht());
+    assert_eq!(session.torrent_count(), 1);
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_only_torrent_file_without_piece_layers_is_refused() -> Result<()> {
+    let session = TestSession::new().await?;
+    let torrent = IdentityTorrent::new("v2-only-no-layers.bin", 6, Kind::V2Only);
+    // The same torrent, without its `piece layers` entry.
+    let at = torrent
+        .torrent
+        .windows(b"12:piece layers".len())
+        .position(|w| w == b"12:piece layers")
+        .context("the torrent has piece layers")?;
+    let mut bytes = torrent.torrent[..at].to_vec();
+    bytes.push(b'e');
+    let error = match session.add(AddTorrent::from_bytes(bytes)).await {
+        Ok(_) => anyhow::bail!("a v2-only torrent without piece layers must be refused"),
         Err(error) => error,
     };
     let text = error_text(&error);
-    assert!(text.contains(V2_ONLY_MESSAGE), "{text}");
+    assert!(text.contains(MISSING_LAYERS_MESSAGE), "{text}");
     assert_eq!(session.torrent_count(), 0);
     return Ok(());
 }
@@ -808,27 +833,45 @@ async fn libtorrent_hybrids_with_empty_files_are_accepted() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn libtorrent_v2_only_torrent_is_refused_as_not_supported() -> Result<()> {
+async fn libtorrent_v2_only_torrents_are_accepted_when_the_piece_layers_are_there() -> Result<()> {
     let session = TestSession::new().await?;
-    for name in ["v2_only", "v2_no_piece_layers", "v2_multiple_files"] {
-        let bytes = match name {
-            "v2_only" => corpus!("v2_only.torrent"),
-            "v2_no_piece_layers" => corpus!("v2_no_piece_layers.torrent"),
-            _ => corpus!("v2_multiple_files.torrent"),
-        };
-        let error = match session.add(AddTorrent::from_bytes(bytes.to_vec())).await {
-            Ok(_) => anyhow::bail!("{name}: a v2-only torrent must be refused"),
-            Err(error) => error,
-        };
-        let text = error_text(&error);
-        assert!(text.contains(V2_ONLY_MESSAGE), "{name}: {text}");
-        // It is valid, so this isn't an error of its metadata.
-        assert!(
-            error.downcast_ref::<MetaV2Error>().is_none(),
-            "{name}: {text}"
-        );
+    // (name, bytes, has all of its piece layers)
+    let cases: [(&str, &[u8], bool); 3] = [
+        ("v2_only", corpus!("v2_only.torrent"), true),
+        (
+            "v2_no_piece_layers",
+            corpus!("v2_no_piece_layers.torrent"),
+            false,
+        ),
+        (
+            "v2_multiple_files",
+            corpus!("v2_multiple_files.torrent"),
+            true,
+        ),
+    ];
+    for (name, bytes, complete) in cases {
+        let result = session.add(AddTorrent::from_bytes(bytes.to_vec())).await;
+        if complete {
+            let handle = result
+                .with_context(|| name.to_owned())?
+                .into_handle()
+                .with_context(|| name.to_owned())?;
+            assert_eq!(handle.version(), TorrentVersion::V2, "{name}");
+        } else {
+            let error = match result {
+                Ok(_) => anyhow::bail!("{name}: must be refused"),
+                Err(error) => error,
+            };
+            let text = error_text(&error);
+            assert!(text.contains(MISSING_LAYERS_MESSAGE), "{name}: {text}");
+            // It is valid, so this isn't an error of its metadata.
+            assert!(
+                error.downcast_ref::<MetaV2Error>().is_none(),
+                "{name}: {text}"
+            );
+        }
     }
-    assert_eq!(session.torrent_count(), 0);
+    assert_eq!(session.torrent_count(), 2);
     return Ok(());
 }
 
@@ -940,7 +983,11 @@ async fn hybrid_magnet_metadata_is_validated_without_piece_layers() -> Result<()
     else {
         anyhow::bail!("expected a list-only response");
     };
-    let v2 = response.v2.context("the v2 half of the hybrid is kept")?;
+    let v2 = response
+        .metadata
+        .v2
+        .clone()
+        .context("the v2 half of the hybrid is kept")?;
     assert_eq!(v2.files.len(), 1);
     assert!(v2.files[0].pieces_root.is_some());
     // The file has 2 pieces, and a magnet's metadata has no piece layers.

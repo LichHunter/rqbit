@@ -67,6 +67,7 @@ mod padding;
 mod peer_connection;
 mod peer_info_reader;
 mod piece_tracker;
+pub mod piece_verifier;
 mod read_buf;
 mod session;
 mod session_persistence;

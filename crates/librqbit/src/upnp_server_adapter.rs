@@ -14,9 +14,7 @@ pub struct UpnpServerSessionAdapter {
 }
 
 use anyhow::Context;
-use buffers::ByteBufOwned;
 use itertools::Itertools;
-use librqbit_core::torrent_metainfo::ValidatedTorrentMetaV1Info;
 use tracing::{debug, trace, warn};
 use upnp_serve::{
     UpnpServer, UpnpServerOptions,
@@ -65,10 +63,9 @@ impl TorrentFileTreeNode {
                 let filename = &fi.relative_filename;
                 // Torrent path joined with "/"
                 let last_url_bit = metadata
-                    .info
-                    .iter_file_details()
-                    .nth(fid)
-                    .map(|fd| fd.filename.to_vec())
+                    .file_infos
+                    .get(fid)
+                    .map(|fi| fi.path_components())
                     .map(|components| {
                         components
                             .into_iter()
@@ -103,29 +100,25 @@ struct TorrentFileTree {
     nodes: Vec<TorrentFileTreeNode>,
 }
 
-fn is_single_file_at_root(info: &ValidatedTorrentMetaV1Info<ByteBufOwned>) -> bool {
-    info.iter_file_details()
-        .flat_map(move |fd| fd.filename.iter_components())
+fn is_single_file_at_root(metadata: &TorrentMetadata) -> bool {
+    metadata
+        .file_infos
+        .iter()
+        .flat_map(|fi| fi.path_components())
         .nth(1)
         .is_none()
 }
 
 impl TorrentFileTree {
-    fn build(
-        torent_id: TorrentId,
-        info: &ValidatedTorrentMetaV1Info<ByteBufOwned>,
-    ) -> anyhow::Result<Self> {
-        if is_single_file_at_root(info) {
-            let filename = info
-                .iter_file_details()
-                .next()
-                .unwrap()
-                .filename
-                .iter_components()
-                .last()
-                .unwrap();
+    fn build(torent_id: TorrentId, metadata: &TorrentMetadata) -> anyhow::Result<Self> {
+        if is_single_file_at_root(metadata) {
+            let filename = metadata
+                .file_infos
+                .first()
+                .and_then(|fi| fi.path_components().pop())
+                .context("torrent has no files")?;
             let root_node = TorrentFileTreeNode {
-                title: filename.into_owned(),
+                title: filename,
                 parent_id: None,
                 children: vec![],
                 real_torrent_file_id: Some(0),
@@ -136,9 +129,7 @@ impl TorrentFileTree {
         }
 
         let root_node = TorrentFileTreeNode {
-            title: info
-                .name_or_else(|| format!("torrent {torent_id}"))
-                .into_owned(),
+            title: metadata.name_or_else(|| format!("torrent {torent_id}")),
             parent_id: None,
             children: vec![],
             real_torrent_file_id: None,
@@ -150,8 +141,8 @@ impl TorrentFileTree {
 
         let mut name_cache = HashMap::new();
 
-        for (fid, fd) in info.iter_file_details().enumerate() {
-            let components = fd.filename.to_vec();
+        for (fid, fi) in metadata.file_infos.iter().enumerate() {
+            let components = fi.path_components();
             let mut parent_id = 0;
             let mut it = components.iter().peekable();
             while let Some(component) = it.next() {
@@ -210,7 +201,7 @@ impl UpnpServerSessionAdapter {
                     None => return None,
                 };
 
-                if is_single_file_at_root(&metadata.info) {
+                if is_single_file_at_root(metadata) {
                     // Just add the file directly
                     let rf = &metadata.file_infos[0].relative_filename;
                     let title = rf.file_name()?.to_str()?.to_owned();
@@ -229,10 +220,7 @@ impl UpnpServerSessionAdapter {
                         ),
                     )
                 } else {
-                    let title = metadata
-                        .info
-                        .name_or_else(|| format!("torrent {real_id}"))
-                        .into_owned();
+                    let title = metadata.name_or_else(|| format!("torrent {real_id}"));
 
                     // Create a folder
                     Some(ItemOrContainer::Container(Container {
@@ -288,7 +276,7 @@ impl UpnpServerSessionAdapter {
             None => return vec![],
         };
 
-        let tree = match TorrentFileTree::build(torrent.id(), &t_metadata.info) {
+        let tree = match TorrentFileTree::build(torrent.id(), t_metadata) {
             Ok(tree) => tree,
             Err(e) => {
                 warn!(object_id, error=?e, "error building torrent file tree");
@@ -390,6 +378,16 @@ mod tests {
         },
     };
 
+    fn metadata_of(t: &TorrentMetaV1Owned) -> crate::TorrentMetadata {
+        crate::TorrentMetadata::new(
+            Some(t.info.data.clone().validate().unwrap()),
+            None,
+            Bytes::new(),
+            Bytes::new(),
+        )
+        .unwrap()
+    }
+
     fn create_torrent(name: Option<&str>, files: &[&str]) -> TorrentMetaV1Owned {
         TorrentMetaV1Owned {
             nodes: Vec::new(),
@@ -435,7 +433,7 @@ mod tests {
     #[test]
     fn test_torrent_file_tree_single() -> anyhow::Result<()> {
         let t = create_torrent(Some("test t"), &["file0"]);
-        let tree = TorrentFileTree::build(0, &t.info.data.validate().unwrap())?;
+        let tree = TorrentFileTree::build(0, &metadata_of(&t))?;
         assert_eq!(
             &tree.nodes,
             &[TorrentFileTreeNode {
@@ -452,7 +450,7 @@ mod tests {
     #[test]
     fn test_torrent_file_tree_flat() -> anyhow::Result<()> {
         let t = create_torrent(Some("test t"), &["file0", "file1"]);
-        let tree = TorrentFileTree::build(0, &t.info.data.validate().unwrap())?;
+        let tree = TorrentFileTree::build(0, &metadata_of(&t))?;
         assert_eq!(
             &tree.nodes,
             &[
@@ -486,7 +484,7 @@ mod tests {
             Some("test t"),
             &["file0", "file1", "dir0/file2", "dir0/dir1/file3"],
         );
-        let tree = TorrentFileTree::build(0, &t.info.data.validate().unwrap())?;
+        let tree = TorrentFileTree::build(0, &metadata_of(&t))?;
         assert_eq!(
             &tree.nodes,
             &[

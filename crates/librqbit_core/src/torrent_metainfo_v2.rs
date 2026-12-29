@@ -173,6 +173,8 @@ pub struct ValidatedTorrentMetaV2Info {
     /// `name` as it is in the info dict.
     pub raw_name: Vec<u8>,
     pub piece_length: u32,
+    /// BEP 27 `private` flag of the info dict.
+    pub private: bool,
     /// The files in `file tree` order, which is sorted by path bytes.
     pub files: Vec<V2File>,
     /// Per file (same indices as `files`): the piece layer, for files longer than a piece when
@@ -590,6 +592,11 @@ pub fn validate_v2_info(
         .filter(|len| len.is_power_of_two() && (MIN_PIECE_LENGTH..=MAX_PIECE_LENGTH).contains(len))
         .ok_or(MetaV2Error::InvalidPieceLength(piece_length))?;
     let piece_length_u32 = piece_length_u64 as u32;
+    let private = match dict_get(&info, b"private") {
+        Some(Value::Integer(flag)) => *flag != 0,
+        Some(_) => return Err(malformed("`private` is not an integer")),
+        None => false,
+    };
 
     // 3. The `file tree`.
     let tree = dict_get(&info, b"file tree").ok_or(MetaV2Error::MissingFileTree)?;
@@ -733,6 +740,7 @@ pub fn validate_v2_info(
         name: sanitize_component(&raw_name),
         raw_name,
         piece_length: piece_length_u32,
+        private,
         files,
         piece_layers: layers,
         total_pieces: total_pieces as u64,

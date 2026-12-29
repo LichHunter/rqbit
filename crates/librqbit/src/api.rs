@@ -1,14 +1,12 @@
 use std::{collections::HashSet, marker::PhantomData, net::SocketAddr, str::FromStr, sync::Arc};
 
 use anyhow::Context;
-use buffers::ByteBufOwned;
 use dht::{DhtStats, Id20};
 use http::StatusCode;
 use librqbit_core::{
     Id32,
     info_hash::{InfoHashes, TorrentVersion},
-    torrent_metainfo::{FileDetailsAttrs, ValidatedTorrentMetaV1Info},
-    torrent_metainfo_v2::ValidatedTorrentMetaV2Info,
+    torrent_metainfo::FileDetailsAttrs,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
@@ -21,7 +19,7 @@ use crate::{
     },
     session_stats::snapshot::SessionStatsSnapshot,
     torrent_state::{
-        FileStream, ManagedTorrentHandle,
+        FileStream, ManagedTorrentHandle, TorrentMetadata,
         peer::stats::snapshot::{PeerStatsFilter, PeerStatsSnapshot},
     },
     type_aliases::BF,
@@ -233,7 +231,7 @@ impl Api {
                         .metadata
                         .load()
                         .as_ref()
-                        .map(|m| m.info.lengths().total_pieces())
+                        .map(|m| m.lengths().total_pieces())
                         .unwrap_or(0);
                     let mut r = TorrentDetailsResponse {
                         id: Some(id),
@@ -249,6 +247,7 @@ impl Api {
                             .into_owned(),
                         total_pieces,
                         v2_piece_layers_complete: None,
+                        v2_verified: None,
 
                         // These will be filled in /details and /stats endpoints
                         files: None,
@@ -278,12 +277,7 @@ impl Api {
         make_torrent_details(
             Some(handle.id()),
             &info_hashes,
-            handle.metadata.load().as_ref().map(|r| &r.info),
-            handle
-                .metadata
-                .load()
-                .as_ref()
-                .and_then(|r| r.v2.as_deref()),
+            handle.metadata.load().as_deref(),
             handle.name().as_deref(),
             only_files.as_deref(),
             output_folder,
@@ -300,7 +294,7 @@ impl Api {
         file_idx: usize,
     ) -> Result<&'static str> {
         let handle = self.mgr_handle(idx)?;
-        handle.with_metadata(|r| torrent_file_mime_type(&r.info, file_idx))?
+        handle.with_metadata(|r| torrent_file_mime_type(&r.file_infos, file_idx))?
     }
 
     pub fn api_peer_stats(
@@ -419,12 +413,7 @@ impl Api {
                 let details = make_torrent_details(
                     Some(id),
                     &handle.info_hashes(),
-                    handle.metadata.load().as_ref().map(|r| &r.info),
-                    handle
-                        .metadata
-                        .load()
-                        .as_ref()
-                        .and_then(|r| r.v2.as_deref()),
+                    handle.metadata.load().as_deref(),
                     handle.name().as_deref(),
                     handle.only_files().as_deref(),
                     handle
@@ -449,8 +438,7 @@ impl Api {
             }
             AddTorrentResponse::ListOnly(ListOnlyResponse {
                 info_hashes,
-                info,
-                v2,
+                metadata,
                 only_files,
                 seen_peers,
                 output_folder,
@@ -462,8 +450,7 @@ impl Api {
                 details: make_torrent_details(
                     None,
                     &info_hashes,
-                    Some(&info),
-                    v2.as_deref(),
+                    Some(&metadata),
                     None,
                     only_files.as_deref(),
                     output_folder.to_string_lossy().into_owned().to_string(),
@@ -474,12 +461,7 @@ impl Api {
                 let details = make_torrent_details(
                     Some(id),
                     &handle.info_hashes(),
-                    handle.metadata.load().as_ref().map(|r| &r.info),
-                    handle
-                        .metadata
-                        .load()
-                        .as_ref()
-                        .and_then(|r| r.v2.as_deref()),
+                    handle.metadata.load().as_deref(),
                     handle.name().as_deref(),
                     handle.only_files().as_deref(),
                     handle
@@ -600,6 +582,11 @@ pub struct TorrentDetailsResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_piece_layers_complete: Option<bool>,
 
+    /// For v2 and hybrid torrents: whether pieces are checked against the v2 hashes. `false`
+    /// for a hybrid without all of its piece layers: it is verified over v1 only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_verified: Option<bool>,
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<TorrentDetailsResponseFile>>,
     #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
@@ -617,24 +604,25 @@ pub struct ApiAddTorrentResponse {
 fn make_torrent_details(
     id: Option<TorrentId>,
     info_hashes: &InfoHashes,
-    info: Option<&ValidatedTorrentMetaV1Info<ByteBufOwned>>,
-    v2: Option<&ValidatedTorrentMetaV2Info>,
+    metadata: Option<&TorrentMetadata>,
     name: Option<&str>,
     only_files: Option<&[usize]>,
     output_folder: String,
 ) -> Result<TorrentDetailsResponse> {
-    // The v2 files are the v1 files without the padding files, in the same order (a hybrid is
-    // validated for that before it gets here).
+    // The v2 files are the listed files without the padding files, in the same order (a hybrid
+    // is validated for that before it gets here, a v2-only torrent is made of them).
+    let v2 = metadata.and_then(|m| m.v2.as_deref());
     let mut v2_files = v2.into_iter().flat_map(|v2| v2.files.iter());
-    let files = match info {
-        Some(info) => info
-            .iter_file_details()
+    let files = match metadata {
+        Some(metadata) => metadata
+            .file_infos
+            .iter()
             .enumerate()
-            .map(|(idx, d)| {
-                let name = d.filename.to_string();
-                let components = d.filename.to_vec();
+            .map(|(idx, fi)| {
+                let components = fi.path_components();
+                let name = components.join("/");
                 let included = only_files.map(|o| o.contains(&idx)).unwrap_or(true);
-                let attributes = d.attrs();
+                let attributes = fi.attrs;
                 let pieces_root = if attributes.padding {
                     None
                 } else {
@@ -646,7 +634,7 @@ fn make_torrent_details(
                 TorrentDetailsResponseFile {
                     name,
                     components,
-                    length: d.len,
+                    length: fi.len,
                     included,
                     attributes,
                     pieces_root,
@@ -655,7 +643,7 @@ fn make_torrent_details(
             .collect(),
         None => Default::default(),
     };
-    let total_pieces = info.map(|i| i.lengths().total_pieces()).unwrap_or(0);
+    let total_pieces = metadata.map(|m| m.lengths().total_pieces()).unwrap_or(0);
     Ok(TorrentDetailsResponse {
         id,
         info_hash: info_hashes.primary().as_string(),
@@ -663,27 +651,26 @@ fn make_torrent_details(
         version: info_hashes.version(),
         name: name
             .map(|s| s.to_owned())
-            .or_else(|| info.and_then(|i| i.name().map(|n| n.into_owned()))),
+            .or_else(|| metadata.and_then(|m| m.name.clone())),
         files: Some(files),
         output_folder,
         total_pieces,
         v2_piece_layers_complete: v2.map(|v2| v2.piece_layers_complete()),
+        v2_verified: metadata.and_then(|m| m.v2.is_some().then(|| m.verifier.verifies_v2())),
         stats: None,
     })
 }
 
 fn torrent_file_mime_type(
-    info: &ValidatedTorrentMetaV1Info<ByteBufOwned>,
+    file_infos: &[crate::file_info::FileInfo],
     file_idx: usize,
 ) -> Result<&'static str> {
-    Ok(info
-        .iter_file_details()
-        .nth(file_idx)
-        .and_then(|d| {
-            d.filename
-                .iter_components()
-                .last()
-                .and_then(|s| mime_guess::from_path(&*s).first_raw())
+    Ok(file_infos
+        .get(file_idx)
+        .and_then(|fi| {
+            fi.relative_filename
+                .file_name()
+                .and_then(|s| mime_guess::from_path(s).first_raw())
         })
         .ok_or((
             StatusCode::INTERNAL_SERVER_ERROR,

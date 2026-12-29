@@ -19,11 +19,11 @@ fn torrent_playlist_items(handle: &ManagedTorrent) -> Result<Vec<(usize, String)
         .load()
         .as_ref()
         .context("torrent metadata not resolved")?
-        .info
-        .iter_file_details()
+        .file_infos
+        .iter()
         .enumerate()
-        .filter_map(|(file_idx, file_details)| {
-            let filename = file_details.filename.to_vec().join("/");
+        .filter_map(|(file_idx, file_info)| {
+            let filename = file_info.path_components().join("/");
             let is_playable = mime_guess::from_path(&filename)
                 .first()
                 .map(|mime| {

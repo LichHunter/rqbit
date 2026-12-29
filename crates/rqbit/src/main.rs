@@ -422,9 +422,12 @@ struct ShareOpts {
     include_symlinks: bool,
 
     /// BEP 52: create a hybrid torrent that has both a v1 and a v2 info hash (implies --pad-files).
-    /// There is no v2-only option, as rqbit can't seed v2-only torrents yet.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "v2")]
     hybrid: bool,
+
+    /// BEP 52: create a v2-only torrent (no v1 info hash, no padding files).
+    #[arg(long, conflicts_with = "hybrid")]
+    v2: bool,
 
     /// Tracker URLs to share to (comma separated). Will append these to trackers from RQBIT_TRACKERS_FILENAME.
     #[arg(value_delimiter = ',', num_args = 0..32)]
@@ -877,18 +880,18 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
                         }
                         AddTorrentResponse::ListOnly(ListOnlyResponse {
                             info_hash: _,
-                            info,
+                            metadata,
                             only_files,
                             ..
                         }) => {
-                            for (idx, fd) in info.iter_file_details().enumerate() {
+                            for (idx, fd) in metadata.file_infos.iter().enumerate() {
                                 let included = match &only_files {
                                     Some(files) => files.contains(&idx),
                                     None => true,
                                 };
                                 info!(
                                     "File {:?}, size {}{}",
-                                    fd.filename,
+                                    fd.relative_filename,
                                     SF::new(fd.len),
                                     if included { "" } else { ", will skip" }
                                 )
@@ -989,6 +992,8 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
                         include_symlinks: share_opts.include_symlinks,
                         version: if share_opts.hybrid {
                             TorrentVersion::Hybrid
+                        } else if share_opts.v2 {
+                            TorrentVersion::V2
                         } else {
                             TorrentVersion::V1
                         },

@@ -1,30 +1,25 @@
-use std::{
-    marker::PhantomData,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
-use buffers::{ByteBuf, ByteBufOwned};
-use librqbit_core::{
-    lengths::{ChunkInfo, UploadRange, ValidPieceIndex},
-    torrent_metainfo::ValidatedTorrentMetaV1Info,
-};
+use buffers::ByteBuf;
+use librqbit_core::lengths::{ChunkInfo, UploadRange, ValidPieceIndex};
 use peer_binary_protocol::{DoubleBufHelper, Piece};
-use sha1w::{ISha1, Sha1};
 use tracing::{debug, trace, warn};
 
 use crate::{
     file_info::FileInfo,
+    piece_verifier::PieceHasher,
     storage::TorrentStorage,
+    torrent_state::TorrentMetadata,
     type_aliases::{BF, FileInfos, PeerHandle},
 };
 
-pub fn update_hash_from_file<Sha1: ISha1>(
+pub fn update_hash_from_file(
     file_id: usize,
     file_info: &FileInfo,
     mut pos: u64,
     files: &dyn TorrentStorage,
-    hash: &mut Sha1,
+    hash: &mut PieceHasher<'_>,
     buf: &mut [u8],
     mut bytes_to_read: usize,
 ) -> anyhow::Result<()> {
@@ -49,30 +44,24 @@ pub fn update_hash_from_file<Sha1: ISha1>(
 }
 
 pub(crate) struct FileOps<'a> {
-    torrent: &'a ValidatedTorrentMetaV1Info<ByteBufOwned>,
+    metadata: &'a TorrentMetadata,
     files: &'a dyn TorrentStorage,
     file_infos: &'a FileInfos,
-    phantom_data: PhantomData<Sha1>,
 }
 
 impl<'a> FileOps<'a> {
-    pub fn new(
-        torrent: &'a ValidatedTorrentMetaV1Info<ByteBufOwned>,
-        files: &'a dyn TorrentStorage,
-        file_infos: &'a FileInfos,
-    ) -> Self {
+    pub fn new(metadata: &'a TorrentMetadata, files: &'a dyn TorrentStorage) -> Self {
         Self {
-            torrent,
+            metadata,
             files,
-            file_infos,
-            phantom_data: PhantomData,
+            file_infos: &metadata.file_infos,
         }
     }
 
     // Returns the bitvector with pieces we have.
     pub fn initial_check(&self, progress: &AtomicU64) -> anyhow::Result<BF> {
         let mut have_pieces =
-            BF::from_boxed_slice(vec![0u8; self.torrent.lengths().piece_bitfield_bytes()].into());
+            BF::from_boxed_slice(vec![0u8; self.metadata.lengths().piece_bitfield_bytes()].into());
         let mut piece_files = Vec::<usize>::new();
 
         #[derive(Debug)]
@@ -105,9 +94,12 @@ impl<'a> FileOps<'a> {
 
         let mut read_buffer = vec![0u8; 65536];
 
-        for piece_info in self.torrent.lengths().iter_piece_infos() {
+        for piece_info in self.metadata.lengths().iter_piece_infos() {
             piece_files.clear();
-            let mut computed_hash = Sha1::new();
+            let mut computed_hash = self
+                .metadata
+                .verifier
+                .hasher(self.metadata.lengths(), piece_info.piece_index)?;
             let mut piece_remaining = piece_info.len as usize;
             let mut some_files_broken = false;
             progress.fetch_add(piece_info.len as u64, Ordering::Relaxed);
@@ -132,7 +124,8 @@ impl<'a> FileOps<'a> {
                 current_file.mark_processed_bytes(to_read_in_file as u64);
 
                 if current_file.is_broken {
-                    // no need to read.
+                    // No need to read: the piece can't be verified without this file's bytes.
+                    some_files_broken = true;
                     continue;
                 }
 
@@ -162,11 +155,9 @@ impl<'a> FileOps<'a> {
                 continue;
             }
 
-            if self
-                .torrent
-                .info()
-                .compare_hash(piece_info.piece_index.get(), computed_hash.finish())
-                .context("bug: either torrent info broken or we have a bug - piece index invalid")?
+            if computed_hash
+                .finish()
+                .with_context(|| format!("error verifying piece {}", piece_info.piece_index))?
             {
                 have_pieces.set(piece_info.piece_index.get() as usize, true);
             }
@@ -180,9 +171,12 @@ impl<'a> FileOps<'a> {
             return Ok(true);
         }
 
-        let mut h = Sha1::new();
-        let piece_length = self.torrent.lengths().piece_length(piece_index);
-        let mut absolute_offset = self.torrent.lengths().piece_offset(piece_index);
+        let mut h = self
+            .metadata
+            .verifier
+            .hasher(self.metadata.lengths(), piece_index)?;
+        let piece_length = self.metadata.lengths().piece_length(piece_index);
+        let mut absolute_offset = self.metadata.lengths().piece_offset(piece_index);
         let mut buf = vec![0u8; std::cmp::min(65536, piece_length as usize)];
 
         let mut piece_remaining_bytes = piece_length as usize;
@@ -226,30 +220,17 @@ impl<'a> FileOps<'a> {
             absolute_offset = 0;
         }
 
-        match self
-            .torrent
-            .info()
-            .compare_hash(piece_index.get(), h.finish())
-        {
-            Some(true) => {
-                trace!("piece={} hash matches", piece_index);
-                Ok(true)
-            }
-            Some(false) => {
-                let piece_length = self.torrent.lengths().piece_length(piece_index);
-                let absolute_offset = self.torrent.lengths().piece_offset(piece_index);
-                warn!(
-                    piece_length,
-                    absolute_offset, "the piece={} hash does not match", piece_index
-                );
-                Ok(false)
-            }
-            None => {
-                // this is probably a bug?
-                warn!("compare_hash() did not find the piece");
-                anyhow::bail!("compare_hash() did not find the piece");
-            }
+        if h.finish()? {
+            trace!("piece={} hash matches", piece_index);
+            return Ok(true);
         }
+        let piece_length = self.metadata.lengths().piece_length(piece_index);
+        let absolute_offset = self.metadata.lengths().piece_offset(piece_index);
+        warn!(
+            piece_length,
+            absolute_offset, "the piece={} hash does not match", piece_index
+        );
+        Ok(false)
     }
 
     #[allow(clippy::needless_return)]
@@ -263,7 +244,7 @@ impl<'a> FileOps<'a> {
             anyhow::bail!("read_chunk(): not enough capacity in the provided buffer")
         }
         let mut absolute_offset = self
-            .torrent
+            .metadata
             .lengths()
             .upload_range_absolute_offset(chunk_info);
         let mut buf = &mut result_buf[..chunk_info.size as usize];
@@ -310,7 +291,7 @@ impl<'a> FileOps<'a> {
         data: &Piece<ByteBuf<'a>>,
         chunk_info: &ChunkInfo,
     ) -> anyhow::Result<()> {
-        let mut absolute_offset = self.torrent.lengths().chunk_absolute_offset(chunk_info);
+        let mut absolute_offset = self.metadata.lengths().chunk_absolute_offset(chunk_info);
         let mut data = DoubleBufHelper::new(data.data().0, data.data().1);
 
         for (file_idx, file_info) in self.file_infos.iter().enumerate() {

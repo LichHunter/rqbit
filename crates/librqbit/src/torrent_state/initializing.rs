@@ -77,11 +77,7 @@ impl TorrentStateInitializing {
             .shared
             .spawner
             .block_in_place_with_semaphore(|| {
-                let fo = crate::file_ops::FileOps::new(
-                    &self.metadata.info,
-                    &self.files,
-                    &self.metadata.file_infos,
-                );
+                let fo = crate::file_ops::FileOps::new(&self.metadata, &self.files);
 
                 use rand::seq::SliceRandom;
 
@@ -190,8 +186,7 @@ impl TorrentStateInitializing {
                     .shared
                     .spawner
                     .block_in_place_with_semaphore(|| {
-                        FileOps::new(&self.metadata.info, &self.files, &self.metadata.file_infos)
-                            .initial_check(&self.checked_bytes)
+                        FileOps::new(&self.metadata, &self.files).initial_check(&self.checked_bytes)
                     })
                     .await?;
                 bitv_factory

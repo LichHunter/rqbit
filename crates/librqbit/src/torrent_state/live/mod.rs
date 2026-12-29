@@ -72,7 +72,6 @@ use librqbit_core::{
     peer_priority::canonical_priority,
     spawn_utils::spawn_with_cancel,
     speed_estimator::SpeedEstimator,
-    torrent_metainfo::ValidatedTorrentMetaV1Info,
 };
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use peer_binary_protocol::{
@@ -96,6 +95,7 @@ use crate::{
     padding::PaddingRanges,
     peer_connection::{PeerConnection, PeerConnectionHandler, UploadRequestToken, WriterRequest},
     piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
+    piece_verifier::VerifyError,
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
@@ -785,8 +785,8 @@ impl TorrentStateLive {
         &self.shared
     }
 
-    pub fn info(&self) -> &ValidatedTorrentMetaV1Info<ByteBufOwned> {
-        &self.metadata.info
+    pub fn metadata(&self) -> &TorrentMetadata {
+        &self.metadata
     }
     pub fn info_hash(&self) -> Id20 {
         self.shared.info_hash
@@ -795,7 +795,7 @@ impl TorrentStateLive {
         self.shared.peer_id
     }
     pub(crate) fn file_ops(&self) -> FileOps<'_> {
-        FileOps::new(&self.metadata.info, &*self.files, &self.metadata.file_infos)
+        FileOps::new(&self.metadata, &*self.files)
     }
 
     pub(crate) fn lock_read(
@@ -1959,7 +1959,7 @@ struct PeerHandler {
 
 impl PeerConnectionHandler for &'_ PeerHandler {
     fn dht_port(&self) -> Option<u16> {
-        if self.state.metadata.info.info().private {
+        if self.state.metadata.private {
             return None;
         }
         return self
@@ -2130,7 +2130,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Request(
                 metadata_piece_id,
             ))) => {
-                if self.state.metadata.info.info().private {
+                if self.state.metadata.private {
                     // BEP 9/27: private torrents do not share metadata. Answer with a reject so
                     // the peer does not wait for a reply that will never come.
                     debug!(
@@ -2164,7 +2164,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 );
             }
             Message::Extended(ExtendedMessage::UtPex(pex)) => {
-                if self.state.metadata.info.info().private {
+                if self.state.metadata.private {
                     warn!(
                         id = self.state.shared.id,
                         info_hash = ?self.state.shared.info_hash,
@@ -2333,8 +2333,8 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 live.upload_only = upload_only;
             });
 
-        let pex_enabled = !self.state.metadata.info.info().private
-            && hs.m.ut_pex.is_some_and(|identifier| identifier != 0);
+        let pex_enabled =
+            !self.state.metadata.private && hs.m.ut_pex.is_some_and(|identifier| identifier != 0);
         if self.pex_sender.set_enabled(pex_enabled) {
             spawn_with_cancel(
                 debug_span!(
@@ -2407,7 +2407,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             (!self.state.shared.options.super_seeding).then_some(u32::from(upload_only));
         self.lock_flow_control("initial upload-only")
             .last_upload_only = Some(upload_only);
-        if self.state.metadata.info.info().private {
+        if self.state.metadata.private {
             handshake.m.ut_pex = None;
         }
         handshake.m.ut_holepunch = self.holepunch_advertisement();
@@ -2491,7 +2491,7 @@ impl PeerHandler {
                 return Ok(());
             }
         };
-        let private = self.state.metadata.info.info().private;
+        let private = self.state.metadata.private;
         let authorized = private && self.state.private_peer_allowed(handle);
         if let Some(requeue) =
             complete_peer_retirement(pe.value_mut(), peers, &self.tx, private, authorized)
@@ -3458,11 +3458,25 @@ impl PeerHandler {
                 None => return Ok(()),
             };
 
-            match state
-                .file_ops()
-                .check_piece(chunk_info.piece_index)
-                .with_context(|| format!("error checking piece={index}"))?
-            {
+            let checked = match state.file_ops().check_piece(chunk_info.piece_index) {
+                // The torrent contradicts itself: this piece is right under one format and
+                // wrong under the other. Fetching it again can't help, stop the torrent.
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<VerifyError>(),
+                        Some(VerifyError::HybridInconsistent { .. })
+                    ) =>
+                {
+                    error!(
+                        id = state.shared.id,
+                        info_hash = ?state.shared.info_hash,
+                        "FATAL: {e:#}"
+                    );
+                    return state.on_fatal_error(e);
+                }
+                other => other.with_context(|| format!("error checking piece={index}"))?,
+            };
+            match checked {
                 true => {
                     {
                         let mut g = state.lock_write("mark_piece_downloaded");

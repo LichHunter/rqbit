@@ -32,6 +32,9 @@ export interface TorrentDetails {
   total_pieces?: number;
   // v2 and hybrid torrents: whether every file that needs a piece layer has one.
   v2_piece_layers_complete?: boolean;
+  // v2 and hybrid torrents: whether pieces are checked against the v2 hashes. False for a
+  // hybrid without all of its piece layers (verified over v1 only).
+  v2_verified?: boolean;
   output_folder: string;
 }
 
@@ -181,6 +184,8 @@ export interface TorrentStats {
   finished: boolean;
   total_bytes: number;
   live: LiveTorrentStats | null;
+  // v2 and hybrid torrents: whether pieces are checked against the v2 hashes.
+  v2_verified?: boolean;
 }
 
 export interface ErrorDetails {
