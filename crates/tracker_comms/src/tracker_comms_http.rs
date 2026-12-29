@@ -4,7 +4,6 @@ use buffers::ByteBuf;
 use itertools::Either;
 use serde::Deserializer;
 use serde_derive::Deserialize;
-use serde_with::serde_as;
 use std::{
     collections::{BTreeMap, BTreeSet},
     marker::PhantomData,
@@ -199,12 +198,16 @@ pub(crate) fn parse_scrape(bytes: &[u8], hashes: &[Id20]) -> anyhow::Result<Scra
             )
         })
         .collect();
-    anyhow::ensure!(
-        files.len() == requested.len(),
-        "HTTP scrape response is missing requested info hashes"
-    );
+    // BEP 48 does not oblige a tracker to list torrents it does not know, so
+    // absent hashes are reported to the caller instead of failing the scrape.
+    let missing = requested
+        .iter()
+        .filter(|info_hash| !files.contains_key(info_hash))
+        .copied()
+        .collect();
     return Ok(ScrapeResponse {
         files,
+        missing,
         min_request_interval: response
             .flags
             .and_then(|flags| flags.min_request_interval)
@@ -212,8 +215,17 @@ pub(crate) fn parse_scrape(bytes: &[u8], hashes: &[Id20]) -> anyhow::Result<Scra
     });
 }
 
+/// Peers of a dictionary-model peer list (BEP 3), after lenient parsing.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DictPeerList {
+    /// Entries whose `ip` is an IP literal (IPv4-mapped IPv6 normalised).
+    pub addrs: Vec<SocketAddr>,
+    /// Entries whose `ip` is a syntactically valid DNS name, lowercased.
+    pub hosts: Vec<(String, u16)>,
+}
+
 pub enum Peers<'a, AddrType> {
-    DictPeers(Vec<SocketAddr>),
+    DictPeers(DictPeerList),
     Compact(CompactListInBuffer<ByteBuf<'a>, AddrType>),
 }
 
@@ -223,7 +235,11 @@ where
         std::fmt::Debug + CompactSerialize + CompactSerializeFixedLen + Copy + Into<SocketAddr>,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
+        return f
+            .debug_list()
+            .entries(self.iter().map(|address| address.to_string()))
+            .entries(self.hosts().map(|(host, port)| format!("{host}:{port}")))
+            .finish();
     }
 }
 
@@ -239,9 +255,106 @@ where
 {
     fn iter(&self) -> impl Iterator<Item = SocketAddr> {
         match self {
-            Peers::DictPeers(a) => Either::Left(a.iter().copied()),
+            Peers::DictPeers(a) => Either::Left(a.addrs.iter().copied()),
             Peers::Compact(l) => Either::Right(l.iter().map(Into::into)),
         }
+    }
+
+    fn hosts(&self) -> impl Iterator<Item = (&str, u16)> {
+        match self {
+            Peers::DictPeers(a) => {
+                Either::Left(a.hosts.iter().map(|(host, port)| (host.as_str(), *port)))
+            }
+            Peers::Compact(_) => Either::Right(std::iter::empty()),
+        }
+    }
+}
+
+const MAX_HOSTNAME_LEN: usize = 253;
+const MAX_LABEL_LEN: usize = 63;
+
+/// Syntactic DNS name check (RFC 1035/1123 label rules, `_` tolerated, ASCII only).
+/// Returns the lowercased name without a trailing dot. Purely numeric top labels
+/// are rejected so malformed dotted-quads are not sent to DNS.
+pub(crate) fn normalize_hostname(raw: &str) -> Option<String> {
+    let name = raw.strip_suffix('.').unwrap_or(raw);
+    if name.is_empty() || name.len() > MAX_HOSTNAME_LEN {
+        return None;
+    }
+    let mut last = "";
+    for label in name.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > MAX_LABEL_LEN
+            || bytes[0] == b'-'
+            || bytes[bytes.len() - 1] == b'-'
+            || !bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_')
+        {
+            return None;
+        }
+        last = label;
+    }
+    if last.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    return Some(name.to_ascii_lowercase());
+}
+
+enum DictPeerEntry {
+    Addr(SocketAddr),
+    Host(String, u16),
+    Skip,
+}
+
+fn classify_dict_peer(value: &bencode::BencodeValue<ByteBuf<'_>>) -> DictPeerEntry {
+    use bencode::BencodeValue;
+    let BencodeValue::Dict(dict) = value else {
+        return DictPeerEntry::Skip;
+    };
+    let field = |name: &[u8]| {
+        dict.iter()
+            .find(|(key, _)| key.0 == name)
+            .map(|(_, value)| value)
+    };
+    let Some(BencodeValue::Integer(port)) = field(b"port") else {
+        return DictPeerEntry::Skip;
+    };
+    let Some(port) = u16::try_from(*port).ok().filter(|port| *port != 0) else {
+        return DictPeerEntry::Skip;
+    };
+    let Some(BencodeValue::Bytes(ip)) = field(b"ip") else {
+        return DictPeerEntry::Skip;
+    };
+    let Ok(ip) = std::str::from_utf8(ip.0) else {
+        return DictPeerEntry::Skip;
+    };
+    let literal = ip
+        .strip_prefix('[')
+        .and_then(|ip| ip.strip_suffix(']'))
+        .unwrap_or(ip);
+    if let Ok(address) = literal.parse::<IpAddr>() {
+        let address = match address {
+            IpAddr::V6(ipv6) => ipv6.to_ipv4_mapped().map_or(IpAddr::V6(ipv6), IpAddr::V4),
+            address => address,
+        };
+        return DictPeerEntry::Addr(SocketAddr::new(address, port));
+    }
+    return match normalize_hostname(ip) {
+        Some(host) => DictPeerEntry::Host(host, port),
+        None => DictPeerEntry::Skip,
+    };
+}
+
+impl<'de> serde::de::Deserialize<'de> for DictPeerEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value: bencode::BencodeValue<ByteBuf<'de>> =
+            serde::Deserialize::deserialize(deserializer)?;
+        return Ok(classify_dict_peer(&value));
     }
 }
 
@@ -254,14 +367,6 @@ where
     where
         D: Deserializer<'de>,
     {
-        #[serde_as]
-        #[derive(Deserialize)]
-        struct DictPeer {
-            #[serde_as(as = "serde_with::DisplayFromStr")]
-            ip: IpAddr,
-            port: u16,
-        }
-
         struct Visitor<'a, 'de, AddrType> {
             phantom: std::marker::PhantomData<&'de &'a AddrType>,
         }
@@ -279,11 +384,17 @@ where
             where
                 A: serde::de::SeqAccess<'de>,
             {
-                let mut addrs = Vec::new();
-                while let Some(peer) = seq.next_element::<DictPeer>()? {
-                    addrs.push(SocketAddr::from((peer.ip, peer.port)))
+                // BEP 3 / BEP 23: `ip` may be an IP literal or a DNS name. One
+                // unusable entry must never fail the whole announce response.
+                let mut list = DictPeerList::default();
+                while let Some(entry) = seq.next_element::<DictPeerEntry>()? {
+                    match entry {
+                        DictPeerEntry::Addr(address) => list.addrs.push(address),
+                        DictPeerEntry::Host(host, port) => list.hosts.push((host, port)),
+                        DictPeerEntry::Skip => {}
+                    }
                 }
-                Ok(Peers::DictPeers(addrs))
+                Ok(Peers::DictPeers(list))
             }
 
             fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> Result<Self::Value, E>
@@ -334,6 +445,11 @@ pub struct TrackerResponse<'a> {
 impl TrackerResponse<'_> {
     pub fn iter_peers(&self) -> impl Iterator<Item = SocketAddr> {
         self.peers.iter().chain(self.peers6.iter())
+    }
+
+    /// Dictionary-model peers that carry a DNS name instead of an IP literal.
+    pub fn pending_hosts(&self) -> impl Iterator<Item = (&str, u16)> {
+        self.peers.hosts().chain(self.peers6.hosts())
     }
 }
 
@@ -827,23 +943,49 @@ mod tests {
     }
 
     #[test]
-    fn scrape_response_requires_exact_twenty_byte_keys_and_all_requested_hashes() {
+    fn scrape_response_requires_exact_twenty_byte_keys_and_decodable_body() {
         let info_hash = Id20::new([0; 20]);
-        let unknown = Id20::new([1; 20]);
         for key in [vec![0; 19], vec![0; 21], vec![b'0'; 40]] {
             let bytes = scrape_with_files(&[(&key, SCRAPE_STATS)], None);
             assert!(parse_scrape(&bytes, &[info_hash]).is_err());
         }
+        for bytes in [b"de".to_vec(), b"d5:fileslee".to_vec(), b"i1e".to_vec()] {
+            assert!(parse_scrape(&bytes, &[info_hash]).is_err());
+        }
+    }
+
+    #[test]
+    fn scrape_response_reports_unlisted_hashes_as_missing_instead_of_failing() {
+        let first = Id20::new([0; 20]);
+        let second = Id20::new([1; 20]);
+        let third = Id20::new([2; 20]);
+        let unknown = Id20::new([b'x'; 20]);
+        let bytes = scrape_with_files(
+            &[
+                (&third.0, SCRAPE_STATS),
+                (&first.0, SCRAPE_STATS),
+                (&unknown.0, SCRAPE_STATS),
+            ],
+            None,
+        );
+        let response = parse_scrape(&bytes, &[first, second, third]).unwrap();
+        assert_eq!(
+            response.files.keys().copied().collect::<Vec<_>>(),
+            vec![first, third]
+        );
+        assert_eq!(response.missing, BTreeSet::from([second]));
+
+        let complete = parse_scrape(&bytes, &[first, third]).unwrap();
+        assert!(complete.missing.is_empty());
+
         for bytes in [
             scrape_with_files(&[], None),
             scrape_with_files(&[(&unknown.0, SCRAPE_STATS)], None),
-            b"de".to_vec(),
-            b"d5:fileslee".to_vec(),
         ] {
-            assert!(parse_scrape(&bytes, &[info_hash]).is_err());
+            let response = parse_scrape(&bytes, &[first, second]).unwrap();
+            assert!(response.files.is_empty());
+            assert_eq!(response.missing, BTreeSet::from([first, second]));
         }
-        let bytes = scrape_with_files(&[(&info_hash.0, SCRAPE_STATS)], None);
-        assert!(parse_scrape(&bytes, &[info_hash, unknown]).is_err());
     }
 
     #[test]
@@ -946,5 +1088,122 @@ mod tests {
                     .unwrap()
             ]
         );
+    }
+
+    fn dict_peer(ip: &[u8], port: &[u8]) -> Vec<u8> {
+        let mut entry = b"d2:ip".to_vec();
+        entry.extend_from_slice(&encode_bytes(ip));
+        entry.extend_from_slice(b"4:port");
+        entry.extend_from_slice(port);
+        entry.push(b'e');
+        return entry;
+    }
+
+    fn list_of(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut list = b"l".to_vec();
+        for entry in entries {
+            list.extend_from_slice(entry);
+        }
+        list.push(b'e');
+        return list;
+    }
+
+    #[test]
+    fn dict_peers_parse_leniently_into_addresses_and_pending_hostnames() {
+        let with_peer_id = b"d5:extrali1ee2:ip9:192.0.2.77:peer id3:abc4:porti7ee".to_vec();
+        let entries = vec![
+            dict_peer(b"192.0.2.1", b"i100e"),
+            dict_peer(b"2001:db8::1", b"i101e"),
+            dict_peer(b"::ffff:192.0.2.2", b"i102e"),
+            dict_peer(b"[2001:db8::2]", b"i103e"),
+            dict_peer(b"Peer-1.Example.COM.", b"i104e"),
+            dict_peer(b"bad-port.example", b"i70000e"),
+            dict_peer(b"zero-port.example", b"i0e"),
+            dict_peer(b"neg-port.example", b"i-5e"),
+            dict_peer(b"string-port.example", b"2:80"),
+            dict_peer(b"-bad-.example", b"i105e"),
+            dict_peer(b"under_score.example", b"i106e"),
+            dict_peer(b"999.1.1.1", b"i107e"),
+            dict_peer(b"has space.example", b"i108e"),
+            dict_peer(b"", b"i109e"),
+            dict_peer(b"a..b", b"i110e"),
+            dict_peer(b"\xff\xfe", b"i111e"),
+            b"i5e".to_vec(),
+            b"4:junk".to_vec(),
+            b"le".to_vec(),
+            b"d4:porti80ee".to_vec(),
+            b"d2:ipi1e4:porti80ee".to_vec(),
+            with_peer_id,
+        ];
+        let mut body = b"d8:intervali60e5:peers".to_vec();
+        body.extend_from_slice(&list_of(&entries));
+        body.push(b'e');
+        let response = bencode::from_bytes::<TrackerResponse<'_>>(&body).unwrap();
+        assert_eq!(response.interval, 60);
+        let expected: Vec<SocketAddr> = [
+            "192.0.2.1:100",
+            "[2001:db8::1]:101",
+            "192.0.2.2:102",
+            "[2001:db8::2]:103",
+            "192.0.2.7:7",
+        ]
+        .iter()
+        .map(|address| address.parse().unwrap())
+        .collect();
+        assert_eq!(response.iter_peers().collect::<Vec<_>>(), expected);
+        assert_eq!(
+            response.pending_hosts().collect::<Vec<_>>(),
+            vec![("peer-1.example.com", 104), ("under_score.example", 106)]
+        );
+    }
+
+    #[test]
+    fn dict_peer_hostnames_in_peers6_and_mixed_with_compact_are_kept() {
+        let list = list_of(&[dict_peer(b"v6.example", b"i9e")]);
+        let mut body = b"d8:intervali60e5:peers6:iiiipp6:peers6".to_vec();
+        body.extend_from_slice(&list);
+        body.push(b'e');
+        let response = bencode::from_bytes::<TrackerResponse<'_>>(&body).unwrap();
+        assert_eq!(response.iter_peers().count(), 1);
+        assert_eq!(
+            response.pending_hosts().collect::<Vec<_>>(),
+            vec![("v6.example", 9)]
+        );
+    }
+
+    #[test]
+    fn hostname_validation_follows_dns_label_rules() {
+        for valid in [
+            "a",
+            "example.com",
+            "a-b.c-d.example",
+            "EXAMPLE.com.",
+            "x1.y2",
+        ] {
+            assert!(normalize_hostname(valid).is_some(), "rejected {valid}");
+        }
+        assert_eq!(normalize_hostname("EXAMPLE.com.").unwrap(), "example.com");
+        let long_label = "a".repeat(64);
+        let long_name = format!("{}.com", vec!["a".repeat(60); 5].join("."));
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "a..b",
+            ".a",
+            "-a.com",
+            "a-.com",
+            "a b.com",
+            "a/b.com",
+            "a@b.com",
+            "1.2.3",
+            "999.999.999.999",
+            "caf\u{e9}.example",
+            long_label.as_str(),
+            long_name.as_str(),
+        ] {
+            assert!(normalize_hostname(invalid).is_none(), "accepted {invalid}");
+        }
+        assert!(normalize_hostname(&"a".repeat(63)).is_some());
     }
 }

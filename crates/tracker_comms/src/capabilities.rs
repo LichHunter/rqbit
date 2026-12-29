@@ -1,6 +1,11 @@
 #![allow(clippy::needless_return)]
 
-use std::{collections::BTreeMap, fmt, net::IpAddr, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    net::IpAddr,
+    time::Duration,
+};
 
 use librqbit_core::hash_id::Id20;
 
@@ -14,6 +19,10 @@ pub struct ScrapeStats {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ScrapeResponse {
     pub files: BTreeMap<Id20, ScrapeStats>,
+    /// Requested hashes the tracker did not report (BEP 48 lets HTTP trackers
+    /// omit torrents they do not know). Always empty for UDP, where a count
+    /// mismatch is a protocol error.
+    pub missing: BTreeSet<Id20>,
     pub min_request_interval: Option<Duration>,
 }
 
