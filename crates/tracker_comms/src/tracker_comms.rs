@@ -198,6 +198,12 @@ impl AnnounceEvent {
     }
 }
 
+/// Per-tracker lifecycle state.
+///
+/// `started`, `completed` and `stopped` are only ever set once the tracker has
+/// *acknowledged* the corresponding announce (see `SchedulerState::commit_event`),
+/// never when a request merely begins. A failed announce therefore leaves the
+/// event pending and it is carried by the next request to that tracker.
 struct TrackerState {
     url: Url,
     started: bool,
@@ -205,6 +211,10 @@ struct TrackerState {
     completed: bool,
     stopped: bool,
     retry_at: Option<Instant>,
+    /// Backoff for dedicated `completed` retries after a failure without a BEP 31
+    /// `retry in`. Does not affect regular cycle announces, which still carry the
+    /// pending event whenever they reach this tracker.
+    completion_retry_at: Option<Instant>,
     disabled: bool,
 }
 
@@ -238,6 +248,7 @@ impl SchedulerState {
                             completed: false,
                             stopped: false,
                             retry_at: None,
+                            completion_retry_at: None,
                             disabled: false,
                         });
                         return index;
@@ -279,6 +290,7 @@ impl SchedulerState {
 
     fn record_success(&mut self, index: usize) -> bool {
         self.trackers[index].retry_at = None;
+        self.trackers[index].completion_retry_at = None;
         for tier in &mut self.tiers {
             if let Some(position) = tier.iter().position(|candidate| *candidate == index) {
                 tier.remove(position);
@@ -334,9 +346,15 @@ impl SchedulerState {
         return true;
     }
 
-    fn take_retirement_event(&mut self, index: usize) -> AnnounceEvent {
+    /// Records that the tracker acknowledged a retirement `stopped`.
+    fn commit_stopped(&mut self, index: usize) {
         self.trackers[index].stopped = true;
-        return AnnounceEvent::Stopped;
+    }
+
+    /// Backs off dedicated `completed` retries to a tracker whose completion
+    /// announce just failed. The completion stays pending.
+    fn defer_completion(&mut self, index: usize) {
+        self.trackers[index].completion_retry_at = Instant::now().checked_add(RETRY_INTERVAL);
     }
 
     fn observe(&mut self, stats: &TrackerCommsStats) {
@@ -377,33 +395,32 @@ impl SchedulerState {
         }
     }
 
-    fn next_completion(&self) -> Option<usize> {
-        if self.partial_seed {
-            return None;
-        }
-        return self
-            .trackers
-            .iter()
-            .enumerate()
-            .find_map(|(index, tracker)| {
-                return (tracker.completion_pending
-                    && !tracker.completed
-                    && self.is_ready(index)
-                    && (self.policy == TrackerPolicy::Public || self.active == Some(index)))
-                .then_some(index);
-            });
+    /// Whether `index` may be sent a pending `completed` right now, ignoring the
+    /// dedicated retry backoff (shutdown tries regardless of that backoff).
+    fn completion_deliverable(&self, index: usize) -> bool {
+        let tracker = &self.trackers[index];
+        return !self.partial_seed
+            && tracker.completion_pending
+            && !tracker.completed
+            && self.is_ready(index)
+            && (self.policy == TrackerPolicy::Public || self.active == Some(index));
     }
 
-    fn take_event(&mut self, index: usize) -> AnnounceEvent {
-        let tracker = &mut self.trackers[index];
+    fn next_completion(&self) -> Option<usize> {
+        return (0..self.trackers.len()).find(|index| {
+            return self.completion_deliverable(*index)
+                && self.trackers[*index]
+                    .completion_retry_at
+                    .is_none_or(|deadline| Instant::now() >= deadline);
+        });
+    }
+
+    /// Computes the event the next request to `index` should carry. Pure: nothing
+    /// is marked as sent until the response succeeds (`commit_event`).
+    fn peek_event(&self, index: usize) -> AnnounceEvent {
+        let tracker = &self.trackers[index];
         let reactivating = self.policy == TrackerPolicy::Private && tracker.stopped;
-        tracker.stopped = false;
         if !tracker.started || reactivating {
-            tracker.started = true;
-            if self.completion_before_participation {
-                tracker.completion_pending = self.policy == TrackerPolicy::Public;
-                self.completion_before_participation = false;
-            }
             return if self.partial_seed {
                 AnnounceEvent::Paused
             } else {
@@ -417,16 +434,58 @@ impl SchedulerState {
             && !tracker.completed
             && (self.policy == TrackerPolicy::Public || self.active == Some(index))
         {
-            tracker.completion_pending = false;
-            tracker.completed = true;
-            if self.policy == TrackerPolicy::Private {
-                self.private_completion_sent = true;
-            }
             return AnnounceEvent::Completed;
         }
         return AnnounceEvent::None;
     }
 
+    /// Commits `event` as delivered to `index`. Call only when the announce that
+    /// carried it succeeded. `completion_observed_at_send` is whether the download
+    /// completion had already been observed when the request was built.
+    fn commit_event(
+        &mut self,
+        index: usize,
+        event: AnnounceEvent,
+        completion_observed_at_send: bool,
+    ) {
+        let policy = self.policy;
+        let observed_completion = self.observed_completion;
+        let tracker = &mut self.trackers[index];
+        let first_participation =
+            !tracker.started || (policy == TrackerPolicy::Private && tracker.stopped);
+        tracker.stopped = false;
+        match event {
+            AnnounceEvent::Started | AnnounceEvent::Paused if first_participation => {
+                tracker.started = true;
+                if self.completion_before_participation {
+                    tracker.completion_pending = policy == TrackerPolicy::Public;
+                    self.completion_before_participation = false;
+                } else if observed_completion
+                    && !completion_observed_at_send
+                    && policy == TrackerPolicy::Public
+                {
+                    // The download finished while this first announce was in
+                    // flight, so it was sent with `left > 0`: it still owes a
+                    // `completed`. Private trackers get theirs in `record_success`.
+                    tracker.completion_pending = true;
+                }
+            }
+            AnnounceEvent::Completed => {
+                tracker.completion_pending = false;
+                tracker.completed = true;
+                tracker.completion_retry_at = None;
+                if policy == TrackerPolicy::Private {
+                    self.private_completion_sent = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Trackers to send a final `stopped`. Only trackers that acknowledged
+    /// `started` (or `paused`) qualify: a tracker that never answered either has
+    /// nothing to forget or is unreachable, and probing it would only delay
+    /// shutdown by the stop timeout.
     fn take_stopped(&mut self) -> Vec<Url> {
         let now = Instant::now();
         return self
@@ -447,15 +506,19 @@ impl SchedulerState {
     }
 
     fn take_shutdown_events(&mut self) -> Vec<(Url, Vec<AnnounceEvent>)> {
+        // Shutdown is terminal and its results are not observed, so deliveries are
+        // marked here (each tracker gets `completed` at most once).
         let mut completed = HashSet::new();
-        while let Some(index) = self.next_completion() {
+        for index in 0..self.trackers.len() {
             if self.trackers[index].stopped {
                 self.trackers[index].completion_pending = false;
                 continue;
             }
-            if self.take_event(index) == AnnounceEvent::Completed {
-                completed.insert(self.trackers[index].url.clone());
+            if !self.completion_deliverable(index) {
+                continue;
             }
+            self.commit_event(index, AnnounceEvent::Completed, true);
+            completed.insert(self.trackers[index].url.clone());
         }
         return self
             .take_stopped()
@@ -499,6 +562,9 @@ enum RequestPurpose {
 struct InFlight {
     index: usize,
     purpose: RequestPurpose,
+    /// The event this request carries; committed only if the response succeeds.
+    event: AnnounceEvent,
+    completion_observed: bool,
     request: BoxFuture<'static, anyhow::Result<AnnounceResponse>>,
 }
 
@@ -663,15 +729,18 @@ impl TrackerComms {
         stats: &TrackerCommsStats,
     ) -> InFlight {
         let event = match purpose {
-            RequestPurpose::Retire => state.take_retirement_event(index),
-            _ => state.take_event(index),
+            RequestPurpose::Retire => AnnounceEvent::Stopped,
+            _ => state.peek_event(index),
         };
+        let completion_observed = state.observed_completion;
         let url = state.trackers[index].url.clone();
         let comms = self.clone();
         let stats = stats.clone();
         return InFlight {
             index,
             purpose,
+            event,
+            completion_observed,
             request: async move {
                 if matches!(purpose, RequestPurpose::Retire) {
                     return tokio::time::timeout(STOP_TIMEOUT, comms.announce(&url, event, &stats))
@@ -773,6 +842,7 @@ impl TrackerComms {
                     let finished = in_flight.take().unwrap();
                     match (finished.purpose, response) {
                         (RequestPurpose::Cycle, Ok(response)) => {
+                            state.commit_event(finished.index, finished.event, finished.completion_observed);
                             candidates.clear();
                             next_cycle = Instant::now() + self.announce_interval(response.interval);
                             pending.extend(state.success_messages(finished.index, response.peers));
@@ -789,8 +859,11 @@ impl TrackerComms {
                             }
                         }
                         (RequestPurpose::Completion, response) => {
-                            if let Err(error) = response {
+                            if response.is_ok() {
+                                state.commit_event(finished.index, finished.event, finished.completion_observed);
+                            } else if let Err(error) = response {
                                 state.record_failure(finished.index, &error);
+                                state.defer_completion(finished.index);
                                 debug!(tracker = %safe_tracker(&state.trackers[finished.index].url), "tracker completion failed");
                                 if state.active == Some(finished.index) {
                                     candidates = state.candidates();
@@ -803,7 +876,9 @@ impl TrackerComms {
                             }
                         }
                         (RequestPurpose::Retire, response) => {
-                            if let Err(error) = response {
+                            if response.is_ok() {
+                                state.commit_stopped(finished.index);
+                            } else if let Err(error) = response {
                                 state.record_failure(finished.index, &error);
                                 debug!(tracker = %safe_tracker(&state.trackers[finished.index].url), "tracker retirement failed");
                             }
@@ -817,8 +892,21 @@ impl TrackerComms {
                 _ = tokio::time::sleep_until(next_cycle), if in_flight.is_none() && pending.is_empty() => {}
             }
         }
-        drop(in_flight);
         let deadline = control.request_stop();
+        let completion_deadline =
+            Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
+        // A lifecycle event already on the wire is given a short grace period to
+        // be acknowledged. Dropping it would leave it uncommitted and the
+        // shutdown path would then send it a second time (e.g. `completed`).
+        if let Some(flight) = in_flight.take()
+            && matches!(
+                flight.event,
+                AnnounceEvent::Started | AnnounceEvent::Paused | AnnounceEvent::Completed
+            )
+            && let Ok(Ok(_)) = tokio::time::timeout_at(completion_deadline, flight.request).await
+        {
+            state.commit_event(flight.index, flight.event, flight.completion_observed);
+        }
         let current = self.stats.get();
         state.partial_seed = self.stats.is_partial_seed();
         state.observe_download(
@@ -828,8 +916,6 @@ impl TrackerComms {
         if current.torrent_state == TrackerCommsStatsState::Live {
             stats = current;
         }
-        let completion_deadline =
-            Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
         let comms = self.as_ref();
         let final_stats = &stats;
         let requests = state

@@ -34,6 +34,23 @@ fn control() -> TrackerControl {
     };
 }
 
+impl SchedulerState {
+    /// Test shorthand for "request built and the response succeeded": peeks the
+    /// event and commits it immediately. Failure paths use `peek_event` directly.
+    fn take_event(&mut self, index: usize) -> AnnounceEvent {
+        let event = self.peek_event(index);
+        let observed = self.observed_completion;
+        self.commit_event(index, event, observed);
+        return event;
+    }
+
+    /// Test shorthand for a successful retirement `stopped`.
+    fn take_retirement_event(&mut self, index: usize) -> AnnounceEvent {
+        self.commit_stopped(index);
+        return AnnounceEvent::Stopped;
+    }
+}
+
 struct FixedStats(TrackerCommsStats);
 
 impl TorrentStatsProvider for FixedStats {
@@ -1196,4 +1213,368 @@ fn bep31_ordinary_failures_do_not_clear_existing_retry_restrictions() {
             assert_eq!(state.candidates(), VecDeque::from([1, 2]));
         }
     }
+}
+
+// Events are committed only when the announce succeeds (M4). Failure paths are
+// modelled by calling `peek_event`, `record_failure` (and `defer_completion` for
+// dedicated completion requests) and not calling `commit_event`.
+
+fn failures() -> [anyhow::Error; 3] {
+    return [
+        anyhow::anyhow!("HTTP 500"),
+        bep31_failure(None),
+        bep31_failure(Some(TrackerRetry::After(Duration::from_millis(1)))),
+    ];
+}
+
+#[test]
+fn peek_event_does_not_mutate_state() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        for _ in 0..3 {
+            assert_eq!(state.peek_event(0), AnnounceEvent::Started);
+        }
+        assert!(!state.trackers[0].started);
+        state.partial_seed = true;
+        assert_eq!(state.peek_event(0), AnnounceEvent::Paused);
+        assert!(!state.trackers[0].started);
+    }
+}
+
+#[test]
+fn failed_started_is_carried_by_the_next_request() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        for error in failures() {
+            let mut state = scheduler(policy);
+            assert_eq!(state.peek_event(0), AnnounceEvent::Started);
+            state.record_failure(0, &error);
+            state.retire_private(0);
+            state.trackers[0].retry_at = None;
+            assert!(!state.trackers[0].started);
+            assert_eq!(state.peek_event(0), AnnounceEvent::Started);
+            assert_eq!(state.take_event(0), AnnounceEvent::Started);
+            assert_eq!(state.take_event(0), AnnounceEvent::None);
+        }
+    }
+}
+
+#[test]
+fn started_failure_with_bep31_retry_in_is_still_deferred() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    assert_eq!(state.peek_event(0), AnnounceEvent::Started);
+    state.record_failure(
+        0,
+        &bep31_failure(Some(TrackerRetry::After(Duration::from_secs(3600)))),
+    );
+    assert!(!state.is_ready(0));
+    assert!(!state.candidates().contains(&0));
+    state.trackers[0].retry_at = Some(Instant::now());
+    assert!(state.candidates().contains(&0));
+    assert_eq!(state.peek_event(0), AnnounceEvent::Started);
+}
+
+#[test]
+fn failed_paused_start_becomes_started_once_partial_seed_ends() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.partial_seed = true;
+        assert_eq!(state.peek_event(0), AnnounceEvent::Paused);
+        state.record_failure(0, &anyhow::anyhow!("HTTP 500"));
+        assert_eq!(state.peek_event(0), AnnounceEvent::Paused);
+        state.partial_seed = false;
+        assert_eq!(state.peek_event(0), AnnounceEvent::Started);
+        assert_eq!(state.take_event(0), AnnounceEvent::Started);
+        assert_eq!(state.take_event(0), AnnounceEvent::None);
+    }
+}
+
+#[test]
+fn acknowledged_paused_counts_as_started() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.partial_seed = true;
+    assert_eq!(state.take_event(0), AnnounceEvent::Paused);
+    state.partial_seed = false;
+    assert_eq!(state.peek_event(0), AnnounceEvent::None);
+    assert_eq!(state.take_stopped(), vec![tracker_urls()[0].clone()]);
+}
+
+#[test]
+fn failed_completed_stays_pending_and_is_retried_until_acknowledged() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        for error in failures() {
+            let mut state = scheduler(policy);
+            state.observe(&live_stats(50, 100));
+            assert_eq!(state.take_event(0), AnnounceEvent::Started);
+            state.record_success(0);
+            state.observe(&live_stats(100, 100));
+            assert_eq!(state.next_completion(), Some(0));
+            assert_eq!(state.peek_event(0), AnnounceEvent::Completed);
+
+            // The completion request fails: nothing may be marked as sent.
+            state.record_failure(0, &error);
+            state.defer_completion(0);
+            assert!(state.trackers[0].completion_pending);
+            assert!(!state.trackers[0].completed);
+            assert!(!state.private_completion_sent);
+            // Backoff applies to dedicated completion requests...
+            assert_eq!(state.next_completion(), None);
+            // ...but any announce that reaches the tracker still carries it.
+            assert_eq!(state.peek_event(0), AnnounceEvent::Completed);
+
+            state.trackers[0].retry_at = None;
+            state.trackers[0].completion_retry_at = Some(Instant::now());
+            assert_eq!(state.next_completion(), Some(0));
+            assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+
+            // Exactly once: never again, not even at shutdown.
+            assert_eq!(state.next_completion(), None);
+            assert_eq!(state.peek_event(0), AnnounceEvent::None);
+            assert_eq!(
+                state.take_shutdown_events(),
+                vec![(tracker_urls()[0].clone(), vec![AnnounceEvent::Stopped])]
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_completed_is_retried_by_a_regular_cycle_announce() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe(&live_stats(50, 100));
+    state.take_event(0);
+    state.record_success(0);
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.peek_event(0), AnnounceEvent::Completed);
+    state.record_failure(0, &anyhow::anyhow!("HTTP 500"));
+    state.defer_completion(0);
+    // A later cycle announce to the same tracker carries `completed`; its
+    // success commits it and the dedicated retry disappears.
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+    state.trackers[0].completion_retry_at = None;
+    assert_eq!(state.next_completion(), None);
+    assert_eq!(state.take_event(0), AnnounceEvent::None);
+}
+
+#[test]
+fn completed_retry_respects_bep31_retry_in_and_never() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.observe(&live_stats(50, 100));
+        state.take_event(0);
+        state.record_success(0);
+        state.observe(&live_stats(100, 100));
+        state.record_failure(
+            0,
+            &bep31_failure(Some(TrackerRetry::After(Duration::from_secs(3600)))),
+        );
+        state.defer_completion(0);
+        state.trackers[0].completion_retry_at = None;
+        assert_eq!(state.next_completion(), None);
+        assert!(state.trackers[0].completion_pending);
+        state.trackers[0].retry_at = Some(Instant::now());
+        assert_eq!(state.next_completion(), Some(0));
+        state.record_failure(0, &bep31_failure(Some(TrackerRetry::Never)));
+        assert_eq!(state.next_completion(), None);
+        assert!(state.trackers[0].completion_pending);
+        assert!(!state.trackers[0].completed);
+    }
+}
+
+#[test]
+fn public_completion_failure_on_one_tracker_does_not_block_others() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe(&live_stats(50, 100));
+    state.take_event(0);
+    state.take_event(1);
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.next_completion(), Some(0));
+    state.record_failure(0, &anyhow::anyhow!("HTTP 500"));
+    state.defer_completion(0);
+    assert_eq!(state.next_completion(), Some(1));
+    assert_eq!(state.take_event(1), AnnounceEvent::Completed);
+    assert_eq!(state.next_completion(), None);
+    assert!(state.trackers[0].completion_pending);
+}
+
+#[test]
+fn private_completion_failure_then_switch_delivers_once_to_new_active() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.observe(&live_stats(50, 100));
+    assert_eq!(state.take_event(0), AnnounceEvent::Started);
+    state.record_success(0);
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.next_completion(), Some(0));
+    assert_eq!(state.peek_event(0), AnnounceEvent::Completed);
+
+    // Completion to the active tracker fails: run() retires it.
+    state.record_failure(0, &anyhow::anyhow!("HTTP 500"));
+    state.defer_completion(0);
+    assert!(state.retire_private(0));
+    assert!(!state.private_completion_sent);
+    assert_eq!(state.next_completion(), None);
+    state.commit_stopped(0);
+
+    // The fallback tracker starts and becomes active: it now owes the one
+    // private completion.
+    assert_eq!(state.take_event(1), AnnounceEvent::Started);
+    state.record_success(1);
+    assert_eq!(state.next_completion(), Some(1));
+    assert_eq!(state.take_event(1), AnnounceEvent::Completed);
+    assert!(state.private_completion_sent);
+    assert_eq!(state.next_completion(), None);
+    assert_eq!(state.take_event(1), AnnounceEvent::None);
+
+    // Switching back to the first tracker never repeats the completion.
+    assert!(state.retire_private(1));
+    state.commit_stopped(1);
+    assert_eq!(state.take_event(0), AnnounceEvent::Started);
+    state.record_success(0);
+    assert_eq!(state.next_completion(), None);
+    assert!(!state.trackers[0].completed);
+    assert_eq!(state.take_event(0), AnnounceEvent::None);
+    assert_eq!(
+        state.take_shutdown_events(),
+        vec![(tracker_urls()[0].clone(), vec![AnnounceEvent::Stopped])]
+    );
+}
+
+#[test]
+fn private_completion_failure_with_failed_retirement_is_redelivered_once() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.observe(&live_stats(50, 100));
+    state.take_event(0);
+    state.record_success(0);
+    state.observe(&live_stats(100, 100));
+    state.record_failure(0, &anyhow::anyhow!("HTTP 500"));
+    assert!(state.retire_private(0));
+    // The retirement `stopped` failed too: not committed, tracker is not stopped.
+    assert!(!state.trackers[0].stopped);
+    assert_eq!(state.peek_event(0), AnnounceEvent::None);
+    state.record_success(0);
+    assert_eq!(state.next_completion(), Some(0));
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+    assert_eq!(state.next_completion(), None);
+    assert_eq!(state.take_event(0), AnnounceEvent::None);
+}
+
+#[test]
+fn unacknowledged_retirement_is_retried_by_the_final_stop() {
+    let mut state = scheduler(TrackerPolicy::Private);
+    state.take_event(0);
+    state.record_success(0);
+    assert!(state.retire_private(0));
+    // Retirement request failed: no commit, so shutdown still stops it once.
+    assert_eq!(state.take_stopped(), vec![tracker_urls()[0].clone()]);
+    assert!(state.take_stopped().is_empty());
+}
+
+#[test]
+fn first_announce_in_flight_when_download_completes_still_owes_completed() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe(&live_stats(50, 100));
+    state.take_event(0);
+    state.record_success(0);
+    // Tracker 1's `started` is built while the download is incomplete...
+    let event = state.peek_event(1);
+    let observed_at_send = state.observed_completion;
+    assert_eq!(event, AnnounceEvent::Started);
+    // ...and the download completes before the response arrives.
+    state.observe(&live_stats(100, 100));
+    assert!(!state.trackers[1].completion_pending);
+    state.commit_event(1, event, observed_at_send);
+    assert!(state.trackers[1].completion_pending);
+    assert_eq!(state.take_event(1), AnnounceEvent::Completed);
+    assert_eq!(state.next_completion(), Some(0));
+}
+
+#[test]
+fn first_announce_sent_after_completion_does_not_owe_completed() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe(&live_stats(50, 100));
+    state.take_event(0);
+    state.observe(&live_stats(100, 100));
+    let event = state.peek_event(1);
+    state.commit_event(1, event, state.observed_completion);
+    assert!(!state.trackers[1].completion_pending);
+}
+
+#[test]
+fn completion_before_participation_survives_failed_first_started() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe_download(&live_stats(100, 100), true);
+    assert!(state.completion_before_participation);
+    assert_eq!(state.peek_event(0), AnnounceEvent::Started);
+    state.record_failure(0, &anyhow::anyhow!("HTTP 500"));
+    assert!(state.completion_before_participation);
+    assert_eq!(state.next_completion(), None);
+    assert_eq!(state.take_event(0), AnnounceEvent::Started);
+    assert!(!state.completion_before_participation);
+    assert_eq!(state.next_completion(), Some(0));
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+}
+
+#[test]
+fn shutdown_sends_pending_completed_then_stopped_once() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        state.observe(&live_stats(50, 100));
+        state.take_event(0);
+        state.record_success(0);
+        state.observe(&live_stats(100, 100));
+        // A failed completion (still inside its dedicated backoff) is retried
+        // at shutdown regardless of that backoff.
+        state.record_failure(0, &anyhow::anyhow!("HTTP 500"));
+        state.defer_completion(0);
+        assert_eq!(state.next_completion(), None);
+        let events = state.take_shutdown_events();
+        assert_eq!(
+            events,
+            vec![(
+                tracker_urls()[0].clone(),
+                vec![AnnounceEvent::Completed, AnnounceEvent::Stopped],
+            )]
+        );
+        // No double send: the shutdown path consumed it.
+        assert!(state.take_shutdown_events().is_empty());
+        assert!(!state.trackers[0].completion_pending);
+    }
+}
+
+#[test]
+fn shutdown_does_not_resend_acknowledged_completed() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe(&live_stats(50, 100));
+    state.take_event(0);
+    state.observe(&live_stats(100, 100));
+    assert_eq!(state.take_event(0), AnnounceEvent::Completed);
+    assert_eq!(
+        state.take_shutdown_events(),
+        vec![(tracker_urls()[0].clone(), vec![AnnounceEvent::Stopped])]
+    );
+}
+
+#[test]
+fn shutdown_never_sends_stopped_to_unacknowledged_trackers() {
+    for policy in [TrackerPolicy::Public, TrackerPolicy::Private] {
+        let mut state = scheduler(policy);
+        assert_eq!(state.peek_event(0), AnnounceEvent::Started);
+        state.record_failure(0, &anyhow::anyhow!("HTTP 500"));
+        assert_eq!(state.take_event(1), AnnounceEvent::Started);
+        state.record_success(1);
+        assert_eq!(
+            state.take_shutdown_events(),
+            vec![(tracker_urls()[1].clone(), vec![AnnounceEvent::Stopped])]
+        );
+        assert!(state.take_shutdown_events().is_empty());
+    }
+}
+
+#[test]
+fn shutdown_skips_completion_for_failed_start_even_if_download_finished() {
+    let mut state = scheduler(TrackerPolicy::Public);
+    state.observe(&live_stats(50, 100));
+    assert_eq!(state.peek_event(0), AnnounceEvent::Started);
+    state.record_failure(0, &anyhow::anyhow!("HTTP 500"));
+    state.observe_download(&live_stats(100, 100), true);
+    assert!(state.take_shutdown_events().is_empty());
 }
