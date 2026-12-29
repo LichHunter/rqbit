@@ -28,6 +28,12 @@ pub enum InfoHashError {
     V1Mismatch { expected: Id20, actual: Id20 },
     #[error("info hash mismatch: v2 hash is {actual:?}, the magnet link's btmh is {expected:?}")]
     V2Mismatch { expected: Id32, actual: Id32 },
+    #[error(
+        "the magnet link only has a btmh (v2 hash), but the metadata doesn't declare `meta version` 2"
+    )]
+    V2NotDeclared,
+    #[error("the metadata is not a bencoded info dictionary")]
+    MalformedInfo,
 }
 
 /// Which BitTorrent protocol version(s) a torrent's identity covers.
@@ -197,6 +203,9 @@ impl InfoHashes {
     ///   is ignored (the caller should warn, see [`Self::btmh_ignored_by`]).
     ///
     /// Returns what the metadata declares, which is the identity to use from now on.
+    ///
+    /// A magnet with only a `btmh` has nothing to check metadata against unless the metadata
+    /// declares `meta version` 2: that is [`InfoHashError::V2NotDeclared`].
     pub fn verify_fetched(&self, fetched: &InfoHashes) -> Result<InfoHashes, InfoHashError> {
         if let (Some(expected), Some(actual)) = (self.v1, fetched.v1)
             && expected != actual
@@ -208,7 +217,36 @@ impl InfoHashes {
         {
             return Err(InfoHashError::V2Mismatch { expected, actual });
         }
+        if self.v1.is_none() && fetched.v2.is_none() {
+            return Err(InfoHashError::V2NotDeclared);
+        }
         return Ok(*fetched);
+    }
+
+    /// Verify the exact bytes of an info dict fetched for a magnet (BEP 9) against the identity
+    /// the magnet declared, and return the identity the info dict has.
+    ///
+    /// - With a `btih`, SHA-1(info) must equal it, whatever the dict looks like.
+    /// - With a `btmh`, SHA-256(info) must equal it, when the dict declares `meta version` 2.
+    ///   A `btmh` is ignored when it doesn't (and then it must have a `btih`, see
+    ///   [`Self::verify_fetched`]); use [`Self::btmh_ignored_by`] to warn about it.
+    /// - With both, both are checked.
+    #[cfg(any(feature = "sha1-ring", feature = "sha1-crypto-hash"))]
+    pub fn verify_info_bytes(&self, info_bytes: &[u8]) -> Result<InfoHashes, InfoHashError> {
+        use sha1w::ISha1;
+
+        let (meta_version, has_v1_fields) = crate::torrent_metainfo::probe_info_dict(info_bytes)
+            .ok_or(InfoHashError::MalformedInfo)?;
+        if let Some(expected) = self.v1 {
+            let mut digest = sha1w::Sha1::new();
+            digest.update(info_bytes);
+            let actual = Id20::new(digest.finish());
+            if actual != expected {
+                return Err(InfoHashError::V1Mismatch { expected, actual });
+            }
+        }
+        let fetched = Self::from_info_bytes(info_bytes, has_v1_fields, meta_version)?;
+        return self.verify_fetched(&fetched);
     }
 
     /// True when `self` (a magnet's identity) has a `btmh` that the fetched metadata doesn't
@@ -388,6 +426,22 @@ mod tests {
         assert!(!hybrid.btmh_ignored_by(&hybrid));
         assert!(!v1_only.btmh_ignored_by(&hybrid));
 
+        // btmh only magnet: metadata that doesn't declare v2 can't be matched against it.
+        let v2_only_magnet = InfoHashes::from_v2(v2);
+        assert_eq!(
+            v2_only_magnet.verify_fetched(&v1_only),
+            Err(InfoHashError::V2NotDeclared)
+        );
+        assert_eq!(
+            v2_only_magnet.verify_fetched(&hybrid),
+            Ok(hybrid),
+            "a hybrid fetched by btmh switches to the hybrid identity"
+        );
+        assert_eq!(
+            v2_only_magnet.verify_fetched(&InfoHashes::from_v2(v2)),
+            Ok(InfoHashes::from_v2(v2))
+        );
+
         // btmh doesn't match the metadata that declares v2.
         let other = InfoHashes::hybrid(id20(1), id32(3));
         assert_eq!(
@@ -498,6 +552,104 @@ mod tests {
                 let hashes = InfoHashes::from_info_bytes(V1_DICT, true, meta_version).unwrap();
                 assert_eq!(hashes, InfoHashes::from_v1(sha1(V1_DICT)));
             }
+        }
+
+        #[test]
+        fn verify_info_bytes_btih_only() {
+            let magnet = InfoHashes::from_v1(sha1(V1_DICT));
+            assert_eq!(
+                magnet.verify_info_bytes(V1_DICT),
+                Ok(InfoHashes::from_v1(sha1(V1_DICT)))
+            );
+            // A hybrid dict fetched by its btih: the dict decides, it is a hybrid now.
+            let magnet = InfoHashes::from_v1(sha1(HYBRID_DICT));
+            assert_eq!(
+                magnet.verify_info_bytes(HYBRID_DICT),
+                Ok(InfoHashes::hybrid(sha1(HYBRID_DICT), sha256(HYBRID_DICT)))
+            );
+            // Wrong bytes.
+            assert_eq!(
+                magnet.verify_info_bytes(V1_DICT),
+                Err(InfoHashError::V1Mismatch {
+                    expected: sha1(HYBRID_DICT),
+                    actual: sha1(V1_DICT)
+                })
+            );
+            // The btih is checked even when the dict has no v1 fields.
+            assert!(matches!(
+                magnet.verify_info_bytes(V2_ONLY_DICT),
+                Err(InfoHashError::V1Mismatch { .. })
+            ));
+        }
+
+        #[test]
+        fn verify_info_bytes_btmh_only() {
+            let magnet = InfoHashes::from_v2(sha256(V2_ONLY_DICT));
+            assert_eq!(
+                magnet.verify_info_bytes(V2_ONLY_DICT),
+                Ok(InfoHashes::from_v2(sha256(V2_ONLY_DICT)))
+            );
+            // A hybrid fetched by its btmh becomes a hybrid, v1 learned from the bytes.
+            let magnet = InfoHashes::from_v2(sha256(HYBRID_DICT));
+            let verified = magnet.verify_info_bytes(HYBRID_DICT).unwrap();
+            assert_eq!(
+                verified,
+                InfoHashes::hybrid(sha1(HYBRID_DICT), sha256(HYBRID_DICT))
+            );
+            assert_eq!(verified.version(), TorrentVersion::Hybrid);
+            assert_eq!(verified.primary(), sha1(HYBRID_DICT));
+            // Wrong bytes.
+            assert_eq!(
+                magnet.verify_info_bytes(V2_ONLY_DICT),
+                Err(InfoHashError::V2Mismatch {
+                    expected: sha256(HYBRID_DICT),
+                    actual: sha256(V2_ONLY_DICT)
+                })
+            );
+            // Metadata without `meta version` 2 can't match a btmh.
+            assert_eq!(
+                magnet.verify_info_bytes(V1_DICT),
+                Err(InfoHashError::V2NotDeclared)
+            );
+            assert_eq!(
+                InfoHashes::from_v2(sha256(V1_DICT)).verify_info_bytes(V1_DICT),
+                Err(InfoHashError::V2NotDeclared)
+            );
+        }
+
+        #[test]
+        fn verify_info_bytes_both() {
+            let magnet = InfoHashes::hybrid(sha1(HYBRID_DICT), sha256(HYBRID_DICT));
+            assert_eq!(magnet.verify_info_bytes(HYBRID_DICT), Ok(magnet));
+            // btih ok, btmh wrong.
+            let wrong_btmh = InfoHashes::hybrid(sha1(HYBRID_DICT), Id32::new([9; 32]));
+            assert_eq!(
+                wrong_btmh.verify_info_bytes(HYBRID_DICT),
+                Err(InfoHashError::V2Mismatch {
+                    expected: Id32::new([9; 32]),
+                    actual: sha256(HYBRID_DICT)
+                })
+            );
+            // btmh ok, btih wrong.
+            let wrong_btih = InfoHashes::hybrid(Id20::new([9; 20]), sha256(HYBRID_DICT));
+            assert!(matches!(
+                wrong_btih.verify_info_bytes(HYBRID_DICT),
+                Err(InfoHashError::V1Mismatch { .. })
+            ));
+            // The metadata doesn't declare v2: the btmh is ignored, the btih still decides.
+            let magnet = InfoHashes::hybrid(sha1(V1_DICT), Id32::new([9; 32]));
+            let verified = magnet.verify_info_bytes(V1_DICT).unwrap();
+            assert_eq!(verified, InfoHashes::from_v1(sha1(V1_DICT)));
+            assert!(magnet.btmh_ignored_by(&verified));
+        }
+
+        #[test]
+        fn verify_info_bytes_rejects_non_dictionaries() {
+            let magnet = InfoHashes::from_v1(sha1(b"i5e"));
+            assert_eq!(
+                magnet.verify_info_bytes(b"i5e"),
+                Err(InfoHashError::MalformedInfo)
+            );
         }
     }
 }

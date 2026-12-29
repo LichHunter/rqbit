@@ -3,21 +3,22 @@ use std::{collections::HashSet, net::SocketAddr, sync::Arc};
 use anyhow::Context;
 use buffers::ByteBufOwned;
 use futures::{Stream, StreamExt, stream::FuturesUnordered};
-use librqbit_core::torrent_metainfo::TorrentMetaV1Info;
 use tracing::{Instrument, debug, debug_span};
 
 use crate::{
     peer_connection::PeerConnectionOptions, peer_info_reader, spawn_utils::BlockingSpawner,
     stream_connect::StreamConnector,
 };
-use librqbit_core::hash_id::Id20;
+use librqbit_core::{hash_id::Id20, info_hash::InfoHashes};
 
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum ReadMetainfoResult<Rx> {
     Found {
-        info: TorrentMetaV1Info<ByteBufOwned>,
+        /// The exact bytes of the info dict, verified against the magnet.
         info_bytes: ByteBufOwned,
+        /// The identity the info dict has.
+        info_hashes: InfoHashes,
         rx: Rx,
         seen: HashSet<SocketAddr>,
     },
@@ -29,7 +30,7 @@ pub enum ReadMetainfoResult<Rx> {
 
 pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unpin>(
     peer_id: Id20,
-    info_hash: Id20,
+    expected: InfoHashes,
     initial_addrs: Vec<SocketAddr>,
     addrs_stream: A,
     peer_connection_options: Option<PeerConnectionOptions>,
@@ -50,7 +51,7 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
             let ret = peer_info_reader::read_metainfo_from_peer(
                 addr,
                 peer_id,
-                info_hash,
+                expected,
                 peer_connection_options,
                 // This shouldn't be called anyway as we aren't reading/writing to disk, so it's
                 // ok not to use a shared one.
@@ -83,7 +84,7 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
         tokio::select! {
             done = unordered.next(), if !unordered.is_empty() => {
                 match done {
-                    Some(Ok((info, info_bytes))) => return ReadMetainfoResult::Found { info, info_bytes, seen, rx: addrs },
+                    Some(Ok(fetched)) => return ReadMetainfoResult::Found { info_bytes: fetched.info_bytes, info_hashes: fetched.info_hashes, seen, rx: addrs },
                     Some(Err(e)) => {
                         debug!("{:#}", e);
                     },
@@ -140,7 +141,7 @@ mod tests {
         let peer_id = generate_peer_id(b"-xx1234-");
         match read_metainfo_from_peer_receiver(
             peer_id,
-            info_hash,
+            InfoHashes::from_v1(info_hash),
             Vec::new(),
             peer_rx,
             None,
@@ -149,7 +150,7 @@ mod tests {
         )
         .await
         {
-            ReadMetainfoResult::Found { info, .. } => dbg!(info),
+            ReadMetainfoResult::Found { info_hashes, .. } => dbg!(info_hashes),
             ReadMetainfoResult::ChannelClosed { .. } => todo!("should not have happened"),
         };
     }

@@ -3,7 +3,7 @@
 //! BEP 52 slice 1: versioned identity. A `.torrent` that declares `meta version` 2 next to the v1
 //! fields is a hybrid: one info dict, two hashes. A v2-only torrent with all of its piece layers is
 //! accepted (slice 3), one without them is accepted too and fetches them from peers (slice 4), a
-//! `btmh`-only magnet is refused.
+//! `btmh`-only magnet is resolved like any other (slice 5, see protocol_phase6_bep52_magnet).
 //!
 //! The hybrids built here have a valid v2 half (slice 2 validates it): a `file tree` with the
 //! real `pieces root`, and the matching `piece layers`.
@@ -33,7 +33,6 @@ use tokio::time::timeout;
 const DEADLINE: Duration = Duration::from_secs(15);
 const PIECE_LENGTH: usize = 16384;
 const METADATA_PIECE_SIZE: usize = 16 * 1024;
-const V2_ONLY_MESSAGE: &str = "v2-only magnet links are not supported yet";
 
 fn sha1(bytes: &[u8]) -> [u8; 20] {
     let mut digest = sha1w::Sha1::new();
@@ -74,7 +73,6 @@ async fn newer_meta_version_without_v1_fields_is_refused_as_such() -> Result<()>
     };
     let text = error_text(&error);
     assert!(text.contains("meta version 3"), "{text}");
-    assert!(!text.contains(V2_ONLY_MESSAGE), "{text}");
     assert_eq!(session.torrent_count(), 0);
     return Ok(());
 }
@@ -442,7 +440,7 @@ async fn hybrid_is_already_managed_by_any_of_its_identities() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn btmh_only_magnet_is_refused_when_unmanaged() -> Result<()> {
+async fn btmh_only_magnet_is_not_refused_but_needs_a_peer_source() -> Result<()> {
     let session = TestSession::new().await?;
     let torrent = IdentityTorrent::new("hybrid-unmanaged.bin", 5, Kind::Hybrid);
     for add in [
@@ -450,12 +448,12 @@ async fn btmh_only_magnet_is_refused_when_unmanaged() -> Result<()> {
         AddTorrent::from_url(torrent.v2_hex()),
     ] {
         let error = match session.add(add).await {
-            Ok(_) => anyhow::bail!("a btmh-only magnet must be refused"),
+            Ok(_) => anyhow::bail!("there is nowhere to get the metadata from"),
             Err(error) => error,
         };
+        // It gets as far as looking for peers, like a btih magnet does.
         let text = error_text(&error);
-        assert!(text.contains(V2_ONLY_MESSAGE), "{text}");
-        assert!(text.contains("btmh"), "{text}");
+        assert!(text.contains("no known way to resolve peers"), "{text}");
     }
     assert_eq!(session.torrent_count(), 0);
     return Ok(());
@@ -613,13 +611,16 @@ async fn btih_and_btmh_magnet_rejects_metadata_that_does_not_match_the_btmh() ->
         "magnet:?xt=urn:btih:{}&xt=urn:btmh:1220{wrong_btmh}",
         torrent.v1_hex()
     );
+    // The peer's metadata is dropped, and there is no other peer to try.
     let error = match resolve_magnet(&session, magnet, torrent.v1(), &torrent.info).await {
         Ok(_) => anyhow::bail!("metadata that doesn't match the btmh must be rejected"),
         Err(error) => error,
     };
     let text = error_text(&error);
-    assert!(text.contains("doesn't match the magnet link"), "{text}");
-    assert!(text.contains("btmh"), "{text}");
+    assert!(
+        text.contains("no way to discover torrent metainfo"),
+        "{text}"
+    );
     assert_eq!(session.torrent_count(), 0);
     return Ok(());
 }
@@ -936,7 +937,6 @@ async fn invalid_v2_torrents_are_refused_with_their_own_error() -> Result<()> {
             Err(error) => error,
         };
         let text = error_text(&error);
-        assert!(!text.contains(V2_ONLY_MESSAGE), "{name}: {text}");
         let typed = error
             .downcast_ref::<MetaV2Error>()
             .with_context(|| format!("{name}: no typed error in: {text}"))?;
