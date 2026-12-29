@@ -293,28 +293,43 @@ mod tests {
     #[test]
     fn preemption_replaces_pending_or_unconnected_entries_only() {
         let admission = Admission::new(4, CancellationToken::new());
-        assert!(matches!(admission.preempt_unconnected(address(1), None, 10), Err(10)));
+        assert!(matches!(
+            admission.preempt_unconnected(address(1), None, 10),
+            Err(10)
+        ));
 
         assert!(matches!(
             admission.enqueue(address(1), None, 1),
             Enqueued::Accepted(None)
         ));
-        assert!(matches!(admission.preempt_unconnected(address(1), None, 11), Ok(Some(1))));
+        assert!(matches!(
+            admission.preempt_unconnected(address(1), None, 11),
+            Ok(Some(1))
+        ));
         let (candidate, dialing) = admission.next().unwrap();
         assert_eq!(candidate, 11);
 
         // An unconnected active dial is cancelled; the replacement waits for its release.
-        assert!(matches!(admission.preempt_unconnected(address(1), None, 12), Ok(None)));
+        assert!(matches!(
+            admission.preempt_unconnected(address(1), None, 12),
+            Ok(None)
+        ));
         assert!(dialing.cancellation().is_cancelled());
         assert!(admission.next().is_none());
-        assert!(matches!(admission.preempt_unconnected(address(1), None, 13), Ok(Some(12))));
+        assert!(matches!(
+            admission.preempt_unconnected(address(1), None, 13),
+            Ok(Some(12))
+        ));
         drop(dialing);
         let (candidate, connected) = admission.next().unwrap();
         assert_eq!(candidate, 13);
 
         // A connected entry is never replaced.
         admission.connected(address(1), connected.generation());
-        assert!(matches!(admission.preempt_unconnected(address(1), None, 14), Err(14)));
+        assert!(matches!(
+            admission.preempt_unconnected(address(1), None, 14),
+            Err(14)
+        ));
         assert!(!connected.cancellation().is_cancelled());
     }
 

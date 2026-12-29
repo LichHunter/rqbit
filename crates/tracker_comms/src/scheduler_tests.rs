@@ -1625,7 +1625,9 @@ async fn stop_waits_for_in_flight_regular_announce_instead_of_aborting_it() {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let Some(line) = read_request_line(&mut stream).await else {
-                outcome_tx.send(("aborted before request".to_owned(), true)).unwrap();
+                outcome_tx
+                    .send(("aborted before request".to_owned(), true))
+                    .unwrap();
                 continue;
             };
             let event = if line.contains("event=started") {
@@ -1691,7 +1693,9 @@ async fn stop_waits_for_in_flight_regular_announce_instead_of_aborting_it() {
         "a tracker connection was aborted: {seen:?}"
     );
     assert_eq!(
-        seen.iter().map(|(event, _)| event.as_str()).collect::<Vec<_>>(),
+        seen.iter()
+            .map(|(event, _)| event.as_str())
+            .collect::<Vec<_>>(),
         ["started", "none", "stopped"],
     );
 }

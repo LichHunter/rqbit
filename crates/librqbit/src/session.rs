@@ -976,7 +976,10 @@ impl Session {
                 if listen.enable_upnp_port_forwarding
                     && let Some(announce_port) = listen.announce_port
                 {
-                    info!(port = announce_port, forward_udp, "starting UPnP port forwarder");
+                    info!(
+                        port = announce_port,
+                        forward_udp, "starting UPnP port forwarder"
+                    );
                     let bind_device = bind_device.clone();
                     session.spawn(
                         debug_span!(parent: session.rs(), "upnp_forward", port = announce_port),

@@ -168,7 +168,10 @@ fn insert_bounded<V: Copy>(
     if !map.contains_key(&key) && map.len() >= limit {
         map.retain(|_, value| !expired(value));
         if map.len() >= limit {
-            let Some(oldest) = map.iter().min_by_key(|(_, value)| age(value)).map(|(k, _)| *k)
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, value)| age(value))
+                .map(|(k, _)| *k)
             else {
                 return false;
             };
@@ -417,7 +420,6 @@ pub(super) fn is_local(ip: IpAddr) -> bool {
     };
 }
 
-
 /// Outcome of a BEP 55 simultaneous-open conflict for an incoming connection.
 pub(super) enum DuplicateResolution {
     /// The incoming connection replaced our dial; carries a displaced pending
@@ -622,7 +624,11 @@ impl TorrentStateLive {
         if !supports {
             return reply_error(HolepunchErrorCode::NoSupport);
         }
-        debug!(?initiator_endpoint, ?target, "holepunch: relaying rendezvous");
+        debug!(
+            ?initiator_endpoint,
+            ?target,
+            "holepunch: relaying rendezvous"
+        );
         if send(&target_tx, UtHolepunch::Connect(initiator_endpoint))
             && send(initiator_tx, UtHolepunch::Connect(target))
         {
@@ -688,7 +694,9 @@ impl TorrentStateLive {
         self.queue_outgoing_peer(endpoint);
         let queued = self
             .peers
-            .with_peer(endpoint, |peer| matches!(peer.get_state(), PeerState::Queued))
+            .with_peer(endpoint, |peer| {
+                matches!(peer.get_state(), PeerState::Queued)
+            })
             .unwrap_or(false);
         if !queued {
             self.holepunch.lock().cancel_dial(endpoint);
@@ -725,10 +733,11 @@ impl TorrentStateLive {
             return DuplicateResolution::Kept;
         }
         let priority = self.canonical_peer_priority(address);
-        return match self
-            .admission
-            .preempt_unconnected(address, priority, PendingPeer::Incoming(checked))
-        {
+        return match self.admission.preempt_unconnected(
+            address,
+            priority,
+            PendingPeer::Incoming(checked),
+        ) {
             Ok(displaced) => {
                 debug!(?address, "holepunch: incoming connection replaces our dial");
                 self.holepunch.lock().stats.dials_preempted += 1;
@@ -961,7 +970,10 @@ mod tests {
             assert!(state.mark_dial(addr(100 + port), now));
         }
         assert!(!state.mark_dial(addr(9), now));
-        assert!(state.mark_dial(addr(100), now), "re-marking is not a new slot");
+        assert!(
+            state.mark_dial(addr(100), now),
+            "re-marking is not a new slot"
+        );
         assert!(state.mark_dial(addr(9), now + DIAL_TIMEOUT));
         assert!(!state.start_dial(addr(9), now + DIAL_TIMEOUT * 2));
     }
@@ -972,7 +984,10 @@ mod tests {
         let mut state = HolepunchState::new();
         assert!(state.mark_dial(addr(1), now));
         state.finish_dial(addr(1));
-        assert!(state.is_punching(addr(1), now), "queued mark survives an unrelated dial");
+        assert!(
+            state.is_punching(addr(1), now),
+            "queued mark survives an unrelated dial"
+        );
         state.cancel_dial(addr(1));
         assert!(!state.is_punching(addr(1), now));
     }
@@ -994,12 +1009,25 @@ mod tests {
     fn endpoint_validation_and_locality() {
         assert!(valid_endpoint(addr(1)));
         assert!(!valid_endpoint(addr(0)));
-        for invalid in ["0.0.0.0:1", "224.0.0.1:1", "255.255.255.255:1", "[::]:1", "[ff02::1]:1"] {
+        for invalid in [
+            "0.0.0.0:1",
+            "224.0.0.1:1",
+            "255.255.255.255:1",
+            "[::]:1",
+            "[ff02::1]:1",
+        ] {
             assert!(!valid_endpoint(invalid.parse().unwrap()), "{invalid}");
         }
         for local in [
-            "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.0.1", "::1",
-            "fd00::1", "fe80::1", "::ffff:192.168.0.1",
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.0.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:192.168.0.1",
         ] {
             assert!(is_local(local.parse().unwrap()), "{local}");
         }

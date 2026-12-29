@@ -121,7 +121,10 @@ impl Node {
     }
 
     fn address(&self) -> Result<SocketAddr> {
-        return self.session.listen_addr().context("session has no listener");
+        return self
+            .session
+            .listen_addr()
+            .context("session has no listener");
     }
 
     async fn add(
@@ -190,7 +193,10 @@ fn live_peers(
         .into_iter()
         .filter(|(address, peer)| peer.state == "live" && !excluded.contains(address))
         .map(|(address, peer)| {
-            let kind = peer.conn_kind.map(|kind| kind.to_string()).unwrap_or_default();
+            let kind = peer
+                .conn_kind
+                .map(|kind| kind.to_string())
+                .unwrap_or_default();
             (address, kind)
         })
         .collect();
@@ -231,7 +237,10 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     let length = reader.read_u32().await.context("reading frame length")?;
     ensure!(length <= 64 * 1024, "oversized peer frame: {length}");
     let mut frame = vec![0; usize::try_from(length)?];
-    reader.read_exact(&mut frame).await.context("reading frame body")?;
+    reader
+        .read_exact(&mut frame)
+        .await
+        .context("reading frame body")?;
     return Ok(frame);
 }
 
@@ -271,7 +280,10 @@ impl RawPeer {
             .context("session handshake timed out")??;
         ensure!(greeting[0] == 19 && &greeting[1..20] == b"BitTorrent protocol");
         ensure!(greeting[28..48] == fixture.info_hash, "wrong info hash");
-        ensure!(greeting[25] & 0x10 != 0, "extension protocol not advertised");
+        ensure!(
+            greeting[25] & 0x10 != 0,
+            "extension protocol not advertised"
+        );
 
         // Advertise our ephemeral TCP port as listen port: it is unique and is
         // never the session's own listener port.
@@ -301,7 +313,13 @@ impl RawPeer {
         let keepalive_task = tokio::spawn(async move {
             loop {
                 sleep(Duration::from_secs(2)).await;
-                if keepalive_writer.lock().await.write_all(&[0; 4]).await.is_err() {
+                if keepalive_writer
+                    .lock()
+                    .await
+                    .write_all(&[0; 4])
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -317,7 +335,9 @@ impl RawPeer {
         };
         let deadline = Instant::now() + DEADLINE;
         while !peer.handshake_seen() {
-            peer.receive_until(deadline).await?.context("no extended handshake")?;
+            peer.receive_until(deadline)
+                .await?
+                .context("no extended handshake")?;
         }
         return Ok(peer);
     }
@@ -339,14 +359,20 @@ impl RawPeer {
     async fn send_holepunch(&self, payload: &[u8]) -> Result<()> {
         // Use the session's advertised ID, or the engine's constant when it
         // advertised none (to test that such messages are ignored).
-        let id = self.remote_ids.ut_holepunch.unwrap_or(MY_EXTENDED_UT_HOLEPUNCH);
+        let id = self
+            .remote_ids
+            .ut_holepunch
+            .unwrap_or(MY_EXTENDED_UT_HOLEPUNCH);
         let mut message = vec![id];
         message.extend_from_slice(payload);
         return self.send(&wire_message(20, &message)).await;
     }
 
     async fn send_pex(&self, contacts: &[(SocketAddrV4, u8)]) -> Result<()> {
-        let id = self.remote_ids.ut_pex.context("session did not advertise ut_pex")?;
+        let id = self
+            .remote_ids
+            .ut_pex
+            .context("session did not advertise ut_pex")?;
         let mut addresses = Vec::new();
         let mut flags = Vec::new();
         for (address, flag) in contacts {
@@ -436,10 +462,34 @@ async fn advertisement_requires_opt_in_utp_listener_and_public_torrent() -> Resu
     let public = fixture("advert.bin", 5501)?;
     let private = fixture("advert-private.bin", 5502)?.with_private(true);
     for (case, torrent, mode, enable, expected) in [
-        ("enabled", &public, ListenerMode::TcpAndUtp, true, Some(MY_EXTENDED_UT_HOLEPUNCH)),
-        ("not opted in", &public, ListenerMode::TcpAndUtp, false, None),
-        ("no uTP listener", &public, ListenerMode::TcpOnly, true, None),
-        ("private torrent", &private, ListenerMode::TcpAndUtp, true, None),
+        (
+            "enabled",
+            &public,
+            ListenerMode::TcpAndUtp,
+            true,
+            Some(MY_EXTENDED_UT_HOLEPUNCH),
+        ),
+        (
+            "not opted in",
+            &public,
+            ListenerMode::TcpAndUtp,
+            false,
+            None,
+        ),
+        (
+            "no uTP listener",
+            &public,
+            ListenerMode::TcpOnly,
+            true,
+            None,
+        ),
+        (
+            "private torrent",
+            &private,
+            ListenerMode::TcpAndUtp,
+            true,
+            None,
+        ),
     ] {
         let root = TempDir::new()?;
         let node = Node::new(root.path(), mode, 0, None).await?;
@@ -617,14 +667,22 @@ async fn messages_from_a_peer_without_the_extension_are_ignored() -> Result<()> 
     target.expect_no_holepunch(SILENCE).await?;
     let deadline = Instant::now() + SILENCE;
     while let Some(frame) = silent.receive_until(deadline).await? {
-        ensure!(!frame.starts_with(&[20, RAW_HOLEPUNCH_ID]), "reply to silent peer");
+        ensure!(
+            !frame.starts_with(&[20, RAW_HOLEPUNCH_ID]),
+            "reply to silent peer"
+        );
     }
     let stats = stats(&handle)?;
     ensure!(stats.messages_ignored == 2, "{stats:?}");
-    ensure!(stats.rendezvous_relayed == 0 && stats.errors_sent == 0, "{stats:?}");
+    ensure!(
+        stats.rendezvous_relayed == 0 && stats.errors_sent == 0,
+        "{stats:?}"
+    );
     let peers = live_peers(&handle, &[])?;
     ensure!(
-        peers.iter().any(|(address, _)| *address == silent.local.to_string()),
+        peers
+            .iter()
+            .any(|(address, _)| *address == silent.local.to_string()),
         "ignored peer was disconnected: {peers:?}"
     );
     return Ok(());
@@ -651,8 +709,14 @@ async fn target_dials_connect_endpoint_over_utp_and_ignores_duplicates() -> Resu
     sleep(SILENCE).await;
     let ignored = stats(&handle)?;
     ensure!(ignored.connects_ignored == 3, "{ignored:?}");
-    ensure!(ignored.connects_accepted == 0 && ignored.dials_started == 0, "{ignored:?}");
-    ensure!(dials(&downloader) == (0, 0, 0, 0), "an ignored connect was dialed");
+    ensure!(
+        ignored.connects_accepted == 0 && ignored.dials_started == 0,
+        "{ignored:?}"
+    );
+    ensure!(
+        dials(&downloader) == (0, 0, 0, 0),
+        "an ignored connect was dialed"
+    );
 
     // Unsolicited connect: the downloader is the target and has no other peers.
     relay
@@ -667,11 +731,21 @@ async fn target_dials_connect_endpoint_over_utp_and_ignores_duplicates() -> Resu
         "all payload must come from the seed: {supplied:?}"
     );
     // The only outgoing dial was the holepunch dial: uTP, never TCP.
-    ensure!(dials(&downloader) == (0, 0, 1, 1), "dials: {:?}", dials(&downloader));
+    ensure!(
+        dials(&downloader) == (0, 0, 1, 1),
+        "dials: {:?}",
+        dials(&downloader)
+    );
     let stats = stats(&handle)?;
-    ensure!(stats.connects_accepted == 1 && stats.dials_started == 1, "{stats:?}");
+    ensure!(
+        stats.connects_accepted == 1 && stats.dials_started == 1,
+        "{stats:?}"
+    );
     ensure!(stats.connects_ignored == 3, "{stats:?}");
-    ensure!(stats.rendezvous_sent == 0 && stats.errors_sent == 0, "{stats:?}");
+    ensure!(
+        stats.rendezvous_sent == 0 && stats.errors_sent == 0,
+        "{stats:?}"
+    );
     return Ok(());
 }
 
@@ -699,7 +773,13 @@ async fn initiator_sends_rendezvous_to_introducer_after_failed_dial() -> Result<
 
     // The target becomes reachable only now, so a direct retry did not reach it.
     let seed_root = TempDir::new()?;
-    let seed = Node::new(seed_root.path(), ListenerMode::TcpAndUtp, flagged.port(), None).await?;
+    let seed = Node::new(
+        seed_root.path(),
+        ListenerMode::TcpAndUtp,
+        flagged.port(),
+        None,
+    )
+    .await?;
     seed.seed(&torrent, seed_root.path(), false).await?;
     relay
         .send_holepunch(&holepunch_payload(CONNECT, SocketAddr::V4(flagged), 0))
@@ -720,7 +800,10 @@ async fn initiator_sends_rendezvous_to_introducer_after_failed_dial() -> Result<
         dials(&downloader)
     );
     let stats = stats(&handle)?;
-    ensure!(stats.connects_accepted == 1 && stats.dials_started == 1, "{stats:?}");
+    ensure!(
+        stats.connects_accepted == 1 && stats.dials_started == 1,
+        "{stats:?}"
+    );
     return Ok(());
 }
 
@@ -743,16 +826,25 @@ async fn initiator_stops_on_relay_error_and_needs_a_negotiating_introducer() -> 
         .expect_holepunch(&holepunch_payload(RENDEZVOUS, SocketAddr::V4(target), 0))
         .await?;
     relay
-        .send_holepunch(&holepunch_payload(ERROR, SocketAddr::V4(target), NOT_CONNECTED))
+        .send_holepunch(&holepunch_payload(
+            ERROR,
+            SocketAddr::V4(target),
+            NOT_CONNECTED,
+        ))
         .await?;
     // A late connect for the failed rendezvous counts as unsolicited; the
     // error itself must not produce any dial.
-    legacy.expect_no_holepunch(CONNECT_TIMEOUT + SILENCE).await?;
+    legacy
+        .expect_no_holepunch(CONNECT_TIMEOUT + SILENCE)
+        .await?;
     relay.expect_no_holepunch(SILENCE).await?;
     let stats = stats(&handle)?;
     ensure!(stats.rendezvous_sent == 1, "{stats:?}");
     ensure!(stats.errors_received == 1, "{stats:?}");
-    ensure!(stats.dials_started == 0 && stats.connects_accepted == 0, "{stats:?}");
+    ensure!(
+        stats.dials_started == 0 && stats.connects_accepted == 0,
+        "{stats:?}"
+    );
     return Ok(());
 }
 
@@ -796,7 +888,10 @@ async fn simultaneous_open(seed_id: u8, downloader_id: u8) -> Result<HolepunchSt
         "all payload must come from the seed: {supplied:?}"
     );
     // Neither side made a TCP dial: every connection between them is uTP.
-    ensure!(dials(&seed).0 == 0 && dials(&downloader).0 == 0, "TCP dial made");
+    ensure!(
+        dials(&seed).0 == 0 && dials(&downloader).0 == 0,
+        "TCP dial made"
+    );
     let seed_stats = stats(&seed_handle)?;
     let downloader_stats = stats(&handle)?;
     // A connect that arrives after the other side's dial already connected
@@ -812,7 +907,10 @@ async fn simultaneous_open(seed_id: u8, downloader_id: u8) -> Result<HolepunchSt
     } else {
         (downloader_stats, seed_stats)
     };
-    ensure!(larger.dials_preempted == 0, "larger ID gave up its dial: {larger:?}");
+    ensure!(
+        larger.dials_preempted == 0,
+        "larger ID gave up its dial: {larger:?}"
+    );
     return Ok(smaller);
 }
 

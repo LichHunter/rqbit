@@ -917,16 +917,12 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let now = Instant::now();
-        let (ckind, mut read, mut write) = with_timeout(
-            "connecting",
-            connect_timeout,
-            async {
-                if self.utp_only {
-                    return self.connector.connect_utp(self.addr).await;
-                }
-                return self.connector.connect(self.addr).await;
-            },
-        )
+        let (ckind, mut read, mut write) = with_timeout("connecting", connect_timeout, async {
+            if self.utp_only {
+                return self.connector.connect_utp(self.addr).await;
+            }
+            return self.connector.connect(self.addr).await;
+        })
         .await?;
 
         async move {

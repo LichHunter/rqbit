@@ -265,7 +265,9 @@ pub enum SerializeError {
     NeedPex,
     #[error("need peer's handshake to serialize lt_donthave, or peer doesn't support lt_donthave")]
     NeedLtDontHave,
-    #[error("need peer's handshake to serialize ut_holepunch, or peer doesn't support ut_holepunch")]
+    #[error(
+        "need peer's handshake to serialize ut_holepunch, or peer doesn't support ut_holepunch"
+    )]
     NeedUtHolepunch,
     #[error("cannot serialize an unrecognized ut_holepunch message")]
     InvalidHolepunch,

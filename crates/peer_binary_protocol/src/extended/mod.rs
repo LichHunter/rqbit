@@ -179,7 +179,9 @@ impl<'a> ExtendedMessage<ByteBuf<'a>> {
                 return Ok(ExtendedMessage::LtDontHave(lt_donthave::deserialize(buf)?));
             }
             MY_EXTENDED_UT_HOLEPUNCH => {
-                return Ok(ExtendedMessage::UtHolepunch(ut_holepunch::deserialize(buf)?));
+                return Ok(ExtendedMessage::UtHolepunch(ut_holepunch::deserialize(
+                    buf,
+                )?));
             }
             _ => Ok(ExtendedMessage::Dyn(emsg_id, from_bytes_contig(&buf)?)),
         }

@@ -653,8 +653,7 @@ impl TorrentStateLive {
         if holepunch_dial {
             state.holepunch_finish_dial(addr);
         }
-        let connect_failed =
-            res.is_err() && !handler.transport_connected.load(Ordering::Relaxed);
+        let connect_failed = res.is_err() && !handler.transport_connected.load(Ordering::Relaxed);
         match res {
             // We disconnected the peer ourselves as we don't need it
             Ok(()) => {

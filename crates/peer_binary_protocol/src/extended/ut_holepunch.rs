@@ -129,10 +129,18 @@ pub(super) fn deserialize(
     let ip_len = match addr_type {
         ADDR_TYPE_IPV4 => 4,
         ADDR_TYPE_IPV6 => 16,
-        _ => return Ok(UtHolepunch::Unrecognized { msg_type, addr_type }),
+        _ => {
+            return Ok(UtHolepunch::Unrecognized {
+                msg_type,
+                addr_type,
+            });
+        }
     };
     if msg_type > MSG_TYPE_ERROR {
-        return Ok(UtHolepunch::Unrecognized { msg_type, addr_type });
+        return Ok(UtHolepunch::Unrecognized {
+            msg_type,
+            addr_type,
+        });
     }
     let without_code = 2 + ip_len + 2;
     let with_code = without_code + 4;
@@ -349,8 +357,7 @@ mod tests {
 
     #[test]
     fn mapping_key_is_exact_and_not_advertised_by_default() {
-        let mapping: PeerExtendedMessageIds =
-            bencode::from_bytes(b"d12:ut_holepunchi4ee").unwrap();
+        let mapping: PeerExtendedMessageIds = bencode::from_bytes(b"d12:ut_holepunchi4ee").unwrap();
         assert_eq!(mapping.ut_holepunch, Some(4));
         let mut encoded = Vec::new();
         bencode::bencode_serialize_to_writer(mapping, &mut encoded).unwrap();

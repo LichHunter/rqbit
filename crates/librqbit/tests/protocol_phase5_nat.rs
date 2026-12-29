@@ -230,7 +230,10 @@ fn peers(handle: &Arc<ManagedTorrent>) -> Result<Value> {
 }
 
 fn holepunch_stats(handle: &Arc<ManagedTorrent>) -> Result<Value> {
-    let stats = handle.live().context("torrent is not live")?.holepunch_stats();
+    let stats = handle
+        .live()
+        .context("torrent is not live")?
+        .holepunch_stats();
     return Ok(serde_json::to_value(stats)?);
 }
 
@@ -376,7 +379,10 @@ impl Namespace {
             {
                 return Ok(Self { child, pid });
             }
-            ensure!(Instant::now() < deadline, "network namespace was not created");
+            ensure!(
+                Instant::now() < deadline,
+                "network namespace was not created"
+            );
             sleep(Duration::from_millis(20)).await;
         }
     }
@@ -454,7 +460,11 @@ async fn orchestrate(test: &str, holepunch: bool) -> Result<Outcome> {
         for (name, namespace) in [("NAT A", nat_a), ("NAT B", nat_b)] {
             let dump = Command::new("nsenter")
                 .arg(format!("--net=/proc/{}/ns/net", namespace.pid))
-                .args(["sh", "-c", "nft list ruleset; cat /proc/net/nf_conntrack 2>&1 || true"])
+                .args([
+                    "sh",
+                    "-c",
+                    "nft list ruleset; cat /proc/net/nf_conntrack 2>&1 || true",
+                ])
                 .output()
                 .await?;
             eprintln!("--- {name} ---\n{}", String::from_utf8_lossy(&dump.stdout));
@@ -526,15 +536,24 @@ async fn holepunch_traverses_two_filtering_nats() -> Result<()> {
         relay,
     } = outcome;
     eprintln!("initiator: {initiator}\ntarget: {target}\nrelay: {relay}");
-    ensure!(initiator["completed"] == true, "download did not complete: {initiator}");
+    ensure!(
+        initiator["completed"] == true,
+        "download did not complete: {initiator}"
+    );
     let total = initiator["total"].as_u64().context("total")?;
     let from_target = target_bytes(&initiator);
     ensure!(
         from_target * 2 > total,
         "most payload must come from the NATed target, got {from_target} of {total}"
     );
-    ensure!(initiator["stats"]["rendezvous_sent"] == 1, "initiator: {initiator}");
-    ensure!(relay["stats"]["rendezvous_relayed"].as_u64() >= Some(1), "relay: {relay}");
+    ensure!(
+        initiator["stats"]["rendezvous_sent"] == 1,
+        "initiator: {initiator}"
+    );
+    ensure!(
+        relay["stats"]["rendezvous_relayed"].as_u64() >= Some(1),
+        "relay: {relay}"
+    );
     // At least one side dialed the other over uTP because of the relay's connect.
     let dials = initiator["stats"]["dials_started"].as_u64().unwrap_or(0)
         + target["stats"]["dials_started"].as_u64().unwrap_or(0);
@@ -559,9 +578,18 @@ async fn without_holepunch_the_nat_blocks_the_target() -> Result<()> {
         "the NATed target was reached without holepunching: {initiator}"
     );
     // The initiator did learn the target and tried to dial it directly.
-    ensure!(initiator["utp_attempts"].as_u64() >= Some(1), "no direct dial: {initiator}");
-    ensure!(initiator["stats"]["rendezvous_sent"] == 0, "initiator: {initiator}");
+    ensure!(
+        initiator["utp_attempts"].as_u64() >= Some(1),
+        "no direct dial: {initiator}"
+    );
+    ensure!(
+        initiator["stats"]["rendezvous_sent"] == 0,
+        "initiator: {initiator}"
+    );
     ensure!(relay["stats"]["rendezvous_relayed"] == 0, "relay: {relay}");
-    ensure!(target["stats"]["connects_accepted"] == 0, "target: {target}");
+    ensure!(
+        target["stats"]["connects_accepted"] == 0,
+        "target: {target}"
+    );
     return Ok(());
 }

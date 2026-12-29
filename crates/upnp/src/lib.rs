@@ -485,8 +485,14 @@ impl UpnpPortForwarder {
 
         loop {
             interval.tick().await;
-            if let Err(e) =
-                forward_port(control_url.clone(), local_ip, port, protocol, lease_duration).await
+            if let Err(e) = forward_port(
+                control_url.clone(),
+                local_ip,
+                port,
+                protocol,
+                lease_duration,
+            )
+            .await
             {
                 warn!("failed to forward port: {e:#}");
             }
