@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::Context;
 use futures::{StreamExt, stream::BoxStream};
-use librqbit_core::{Id20, spawn_utils::spawn};
+use librqbit_core::{Id20, Id32, spawn_utils::spawn};
 use sqlx::{Pool, Postgres};
 use tracing::debug_span;
 
@@ -21,6 +21,8 @@ pub struct PostgresSessionStorage {
 struct TorrentsTableRecord {
     id: i32,
     info_hash: Vec<u8>,
+    // NULL for v1 torrents and for rows written before BEP 52 identities existed.
+    info_hash_v2: Option<Vec<u8>>,
     torrent_bytes: Vec<u8>,
     trackers: Vec<String>,
     output_folder: String,
@@ -34,6 +36,10 @@ impl TorrentsTableRecord {
             self.id as TorrentId,
             SerializedTorrent {
                 info_hash: Id20::from_bytes(&self.info_hash).ok()?,
+                info_hash_v2: match self.info_hash_v2 {
+                    Some(v2) => Some(Id32::from_bytes(&v2).ok()?),
+                    None => None,
+                },
                 torrent_bytes: self.torrent_bytes.into(),
                 trackers: self.trackers.into_iter().collect(),
                 output_folder: PathBuf::from(self.output_folder),
@@ -80,6 +86,9 @@ impl PostgresSessionStorage {
         );
 
         exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS have_bitfield BYTEA");
+        // BEP 52: the full v2 info hash of v2 and hybrid torrents (`info_hash` stays the primary
+        // 20-byte hash). Older rqbit ignores the column.
+        exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS info_hash_v2 BYTEA");
 
         Ok(Self { pool })
     }
@@ -102,12 +111,13 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .as_ref()
             .map(|i| i.torrent_bytes.clone())
             .unwrap_or_default();
-        let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused)
-        VALUES($1, $2, $3, $4, $5, $6, $7)
+        let q = "INSERT INTO torrents (id, info_hash, info_hash_v2, torrent_bytes, trackers, output_folder, only_files, is_paused)
+        VALUES($1, $2, $3, $4, $5, $6, $7, $8)
         ON CONFLICT(id) DO NOTHING";
         sqlx::query(q)
             .bind::<i32>(id.try_into()?)
             .bind(&torrent.info_hash().0[..])
+            .bind(torrent.info_hashes().v2().map(|v2| v2.0.to_vec()))
             .bind(torrent_bytes.as_ref())
             .bind(
                 torrent
@@ -253,6 +263,13 @@ impl BitV for PgBitfield {
                                 &h.0[..]
                             )?;
                         }
+                        TorrentIdOrHash::HashV2(h) => {
+                            exec!(
+                                "UPDATE torrents SET have_bitfield = $1 WHERE info_hash_v2 = $2",
+                                &hb,
+                                &h.0[..]
+                            )?;
+                        }
                     };
                     Ok::<_, anyhow::Error>(())
                 }
@@ -289,6 +306,12 @@ impl BitVFactory for PostgresSessionStorage {
             TorrentIdOrHash::Hash(h) => {
                 exec!(
                     "SELECT have_bitfield FROM torrents WHERE info_hash = $1",
+                    &h.0[..]
+                )
+            }
+            TorrentIdOrHash::HashV2(h) => {
+                exec!(
+                    "SELECT have_bitfield FROM torrents WHERE info_hash_v2 = $1",
                     &h.0[..]
                 )
             }
@@ -339,6 +362,12 @@ impl BitVFactory for PostgresSessionStorage {
             TorrentIdOrHash::Hash(h) => {
                 exec!(
                     "UPDATE torrents SET have_bitfield = NULL WHERE info_hash = $1",
+                    &h.0[..]
+                );
+            }
+            TorrentIdOrHash::HashV2(h) => {
+                exec!(
+                    "UPDATE torrents SET have_bitfield = NULL WHERE info_hash_v2 = $1",
                     &h.0[..]
                 );
             }

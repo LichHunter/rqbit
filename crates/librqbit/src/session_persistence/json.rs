@@ -81,6 +81,17 @@ impl JsonSessionPersistenceStore {
                 .map(|v| *v.info_hash())
                 .context("not found"),
             TorrentIdOrHash::Hash(h) => Ok(h),
+            // Files are keyed by the primary hash: find the torrent with that v2 hash, or, for a
+            // torrent without a v1 hash, it is the truncated v2 hash.
+            TorrentIdOrHash::HashV2(h) => Ok(self
+                .db_content
+                .read()
+                .await
+                .torrents
+                .values()
+                .find(|v| v.info_hash_v2 == Some(h))
+                .map(|v| v.info_hash)
+                .unwrap_or_else(|| h.truncate_for_dht())),
         }
     }
 
@@ -143,6 +154,7 @@ impl JsonSessionPersistenceStore {
                 .map(|u| u.to_string())
                 .collect(),
             info_hash: torrent.info_hash(),
+            info_hash_v2: torrent.info_hashes().v2(),
             // we don't serialize this here, but to a file instead.
             torrent_bytes: Default::default(),
             only_files: torrent.only_files().clone(),

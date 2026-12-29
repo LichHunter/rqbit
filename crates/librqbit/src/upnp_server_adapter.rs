@@ -418,6 +418,7 @@ mod tests {
                     sha1: None,
                     symlink_path: None,
                     private: false,
+                    meta_version: None,
                 },
                 raw_bytes: Default::default(),
             },

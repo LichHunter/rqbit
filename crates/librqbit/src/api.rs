@@ -4,7 +4,11 @@ use anyhow::Context;
 use buffers::ByteBufOwned;
 use dht::{DhtStats, Id20};
 use http::StatusCode;
-use librqbit_core::torrent_metainfo::{FileDetailsAttrs, ValidatedTorrentMetaV1Info};
+use librqbit_core::{
+    Id32,
+    info_hash::{InfoHashes, TorrentVersion},
+    torrent_metainfo::{FileDetailsAttrs, ValidatedTorrentMetaV1Info},
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -46,7 +50,10 @@ pub struct Api {
 #[derive(Debug, Clone, Copy)]
 pub enum TorrentIdOrHash {
     Id(TorrentId),
+    /// A 20-byte info hash: matches a torrent's v1 hash or its truncated v2 hash.
     Hash(Id20),
+    /// A full 32-byte (BEP 52) v2 info hash.
+    HashV2(Id32),
 }
 
 impl Serialize for TorrentIdOrHash {
@@ -57,6 +64,7 @@ impl Serialize for TorrentIdOrHash {
         match self {
             TorrentIdOrHash::Id(id) => id.serialize(serializer),
             TorrentIdOrHash::Hash(h) => h.as_string().serialize(serializer),
+            TorrentIdOrHash::HashV2(h) => h.as_string().serialize(serializer),
         }
     }
 }
@@ -82,7 +90,7 @@ impl<'de> Deserialize<'de> for TorrentIdOrHash {
             type Value = TorrentIdOrHash;
 
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("integer or 40 byte info hash")
+                f.write_str("integer, 40 hex character info hash or 64 hex character v2 info hash")
             }
 
             fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
@@ -119,7 +127,7 @@ impl<'de> Deserialize<'de> for TorrentIdOrHash {
             {
                 TorrentIdOrHash::parse(v).map_err(|e| {
                     E::custom(format!(
-                        "expected integer or 40 byte info hash, couldn't parse string: {e:#}"
+                        "expected integer, 40 hex character info hash or 64 hex character v2 info hash, couldn't parse string: {e:#}"
                     ))
                 })
             }
@@ -134,6 +142,7 @@ impl std::fmt::Display for TorrentIdOrHash {
         match self {
             TorrentIdOrHash::Id(id) => write!(f, "{id}"),
             TorrentIdOrHash::Hash(h) => write!(f, "{h:?}"),
+            TorrentIdOrHash::HashV2(h) => write!(f, "{h:?}"),
         }
     }
 }
@@ -150,6 +159,12 @@ impl From<Id20> for TorrentIdOrHash {
     }
 }
 
+impl From<Id32> for TorrentIdOrHash {
+    fn from(value: Id32) -> Self {
+        TorrentIdOrHash::HashV2(value)
+    }
+}
+
 impl<'a> TryFrom<&'a str> for TorrentIdOrHash {
     type Error = anyhow::Error;
 
@@ -159,9 +174,15 @@ impl<'a> TryFrom<&'a str> for TorrentIdOrHash {
 }
 
 impl TorrentIdOrHash {
+    /// Parse a torrent id (a number), a 40 character hex info hash (v1, or a truncated v2) or a
+    /// 64 character hex v2 info hash.
     pub fn parse(s: &str) -> anyhow::Result<Self> {
         if s.len() == 40 {
             let id = Id20::from_str(s)?;
+            return Ok(id.into());
+        }
+        if s.len() == 64 {
+            let id = Id32::from_str(s)?;
             return Ok(id.into());
         }
         let id: TorrentId = s.parse()?;
@@ -216,6 +237,8 @@ impl Api {
                     let mut r = TorrentDetailsResponse {
                         id: Some(id),
                         info_hash: mgr.shared().info_hash.as_string(),
+                        info_hash_v2: mgr.shared().info_hashes.v2().map(|h| h.as_string()),
+                        version: mgr.version(),
                         name: mgr.name(),
                         output_folder: mgr
                             .shared()
@@ -241,7 +264,7 @@ impl Api {
 
     pub fn api_torrent_details(&self, idx: TorrentIdOrHash) -> Result<TorrentDetailsResponse> {
         let handle = self.mgr_handle(idx)?;
-        let info_hash = handle.shared().info_hash;
+        let info_hashes = handle.info_hashes();
         let only_files = handle.only_files();
         let output_folder = handle
             .shared()
@@ -252,7 +275,7 @@ impl Api {
             .to_string();
         make_torrent_details(
             Some(handle.id()),
-            &info_hash,
+            &info_hashes,
             handle.metadata.load().as_ref().map(|r| &r.info),
             handle.name().as_deref(),
             only_files.as_deref(),
@@ -388,7 +411,7 @@ impl Api {
             AddTorrentResponse::AlreadyManaged(id, handle) => {
                 let details = make_torrent_details(
                     Some(id),
-                    &handle.info_hash(),
+                    &handle.info_hashes(),
                     handle.metadata.load().as_ref().map(|r| &r.info),
                     handle.name().as_deref(),
                     handle.only_files().as_deref(),
@@ -413,7 +436,7 @@ impl Api {
                 }
             }
             AddTorrentResponse::ListOnly(ListOnlyResponse {
-                info_hash,
+                info_hashes,
                 info,
                 only_files,
                 seen_peers,
@@ -425,7 +448,7 @@ impl Api {
                 seen_peers: Some(seen_peers),
                 details: make_torrent_details(
                     None,
-                    &info_hash,
+                    &info_hashes,
                     Some(&info),
                     None,
                     only_files.as_deref(),
@@ -436,7 +459,7 @@ impl Api {
             AddTorrentResponse::Added(id, handle) => {
                 let details = make_torrent_details(
                     Some(id),
-                    &handle.info_hash(),
+                    &handle.info_hashes(),
                     handle.metadata.load().as_ref().map(|r| &r.info),
                     handle.name().as_deref(),
                     handle.only_files().as_deref(),
@@ -534,7 +557,15 @@ pub struct EmptyJsonResponse {}
 pub struct TorrentDetailsResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<usize>,
+    /// The torrent's primary 20-byte info hash: the v1 hash if there is one, otherwise the
+    /// truncated v2 hash.
     pub info_hash: String,
+    /// The full BEP 52 (v2) info hash, for v2 and hybrid torrents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info_hash_v2: Option<String>,
+    /// Which BitTorrent versions the torrent's identity covers.
+    #[serde(default)]
+    pub version: TorrentVersion,
     pub name: Option<String>,
     pub output_folder: String,
 
@@ -557,7 +588,7 @@ pub struct ApiAddTorrentResponse {
 
 fn make_torrent_details(
     id: Option<TorrentId>,
-    info_hash: &Id20,
+    info_hashes: &InfoHashes,
     info: Option<&ValidatedTorrentMetaV1Info<ByteBufOwned>>,
     name: Option<&str>,
     only_files: Option<&[usize]>,
@@ -585,7 +616,9 @@ fn make_torrent_details(
     let total_pieces = info.map(|i| i.lengths().total_pieces()).unwrap_or(0);
     Ok(TorrentDetailsResponse {
         id,
-        info_hash: info_hash.as_string(),
+        info_hash: info_hashes.primary().as_string(),
+        info_hash_v2: info_hashes.v2().map(|h| h.as_string()),
+        version: info_hashes.version(),
         name: name
             .map(|s| s.to_owned())
             .or_else(|| info.and_then(|i| i.name().map(|n| n.into_owned()))),

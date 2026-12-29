@@ -23,6 +23,9 @@ export interface TorrentFileAttributes {
 export interface TorrentDetails {
   name: string | null;
   info_hash: string;
+  // The full BEP 52 (v2) info hash, for v2 and hybrid torrents.
+  info_hash_v2?: string;
+  version?: "v1" | "v2" | "hybrid";
   files: Array<TorrentFile>;
   total_pieces?: number;
   output_folder: string;
@@ -33,6 +36,8 @@ export interface TorrentDetails {
 export interface TorrentListItem {
   id: number;
   info_hash: string;
+  info_hash_v2?: string;
+  version?: "v1" | "v2" | "hybrid";
   name: string | null;
   output_folder: string;
   total_pieces: number;
