@@ -9,17 +9,22 @@ use std::{
 
 use anyhow::{Context, bail, ensure};
 use hickory_proto::{
-    op::{Message, MessageType, OpCode, Query, ResponseCode},
+    op::{Edns, Message, MessageType, OpCode, Query, ResponseCode},
     rr::{DNSClass, Name, RData, RecordType},
     serialize::binary::{BinDecodable, BinDecoder},
 };
-use librqbit_dualstack_sockets::{BindDevice, BindOpts, UdpSocket};
+use librqbit_dualstack_sockets::{BindDevice, BindOpts, ConnectOpts, UdpSocket, tcp_connect};
 use parking_lot::Mutex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Instant, timeout};
 use url::{Host, Position, Url};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_PACKET: usize = 4096;
+// Advertised EDNS0 UDP payload size; 1232 avoids IP fragmentation (DNS flag day 2020).
+const EDNS_PAYLOAD: u16 = 1232;
+// DNS-over-TCP messages are limited by the 2-byte length prefix.
+const MAX_TCP_PACKET: usize = u16::MAX as usize;
 const MAX_CACHE_ENTRIES: usize = 256;
 const MAX_ALIASES: usize = 8;
 const NEGATIVE_TTL: u32 = 30;
@@ -253,21 +258,66 @@ impl TrackerDnsResolver {
     async fn query(&self, name: &Name, kind: RecordType) -> anyhow::Result<Answer> {
         let mut last_error = anyhow::anyhow!("no usable DNS name servers configured");
         for server in &self.inner.name_servers {
-            match timeout(QUERY_TIMEOUT, self.query_server(*server, name, kind)).await {
-                Ok(Ok(answer)) => return Ok(answer),
-                Ok(Err(error)) => last_error = error,
-                Err(_) => last_error = anyhow::anyhow!("DNS query to {server} timed out"),
+            match self.query_server(*server, name, kind).await {
+                Ok(answer) => return Ok(answer),
+                Err(error) => last_error = error,
             }
         }
         return Err(last_error);
     }
 
+    /// Asks one name server. Advertises EDNS0 first and retries once without it
+    /// if the server rejects the OPT record (FORMERR / NOTIMP) or silently drops
+    /// the EDNS query (UDP timeout), so a dead server costs one extra `QUERY_TIMEOUT`.
     async fn query_server(
         &self,
         server: SocketAddr,
         name: &Name,
         kind: RecordType,
     ) -> anyhow::Result<Answer> {
+        for edns in [true, false] {
+            let request = build_request(name, kind, edns);
+            let response = match self.exchange(server, &request).await {
+                Ok(response) => response,
+                Err(error) if edns && error.is::<UdpTimeout>() => continue,
+                Err(error) => return Err(error),
+            };
+            if edns
+                && matches!(
+                    response.response_code(),
+                    ResponseCode::FormErr | ResponseCode::NotImp
+                )
+            {
+                continue;
+            }
+            return parse_answer(&response, name, kind);
+        }
+        bail!("DNS server {server} rejected the query");
+    }
+
+    /// Sends the query over UDP; if the answer is truncated, repeats it over TCP.
+    async fn exchange(&self, server: SocketAddr, request: &Message) -> anyhow::Result<Message> {
+        let packet = request.to_vec().context("encoding DNS query")?;
+        let response =
+            match timeout(QUERY_TIMEOUT, self.exchange_udp(server, request, &packet)).await {
+                Ok(result) => result?,
+                Err(_) => return Err(UdpTimeout(server).into()),
+            };
+        if !response.truncated() {
+            return Ok(response);
+        }
+        return match timeout(QUERY_TIMEOUT, self.exchange_tcp(server, request, &packet)).await {
+            Ok(result) => result,
+            Err(_) => bail!("DNS TCP query to {server} timed out"),
+        };
+    }
+
+    async fn exchange_udp(
+        &self,
+        server: SocketAddr,
+        request: &Message,
+        packet: &[u8],
+    ) -> anyhow::Result<Message> {
         let local = SocketAddr::new(
             if server.is_ipv4() {
                 Ipv4Addr::UNSPECIFIED.into()
@@ -285,15 +335,7 @@ impl TrackerDnsResolver {
             },
         )
         .context("binding DNS socket")?;
-        let mut request = Message::new();
-        request
-            .set_id(rand::random())
-            .set_message_type(MessageType::Query)
-            .set_op_code(OpCode::Query)
-            .set_recursion_desired(true)
-            .add_query(Query::query(name.clone(), kind));
-        let packet = request.to_vec().context("encoding DNS query")?;
-        let written = socket.send_to(&packet, server).await?;
+        let written = socket.send_to(packet, server).await?;
         ensure!(written == packet.len(), "short DNS query send");
         let mut buffer = [0u8; MAX_PACKET + 1];
         loop {
@@ -301,22 +343,93 @@ impl TrackerDnsResolver {
             if source != server || !(12..=MAX_PACKET).contains(&length) {
                 continue;
             }
-            let mut decoder = BinDecoder::new(&buffer[..length]);
-            let Ok(response) = Message::read(&mut decoder) else {
-                continue;
-            };
-            if !decoder.is_empty()
-                || response.id() != request.id()
-                || response.message_type() != MessageType::Response
-                || response.op_code() != OpCode::Query
-                || response.queries() != request.queries()
-            {
-                continue;
+            if let Some(response) = decode_response(&buffer[..length], request) {
+                return Ok(response);
             }
-            ensure!(!response.truncated(), "truncated DNS UDP response");
-            return parse_answer(&response, name, kind);
         }
     }
+
+    /// RFC 1035 section 4.2.2 / RFC 7766 framing: 2-byte big-endian length prefix.
+    /// The socket is created through `tcp_connect`, which applies the same
+    /// bind device (and address family) policy as the UDP socket.
+    async fn exchange_tcp(
+        &self,
+        server: SocketAddr,
+        request: &Message,
+        packet: &[u8],
+    ) -> anyhow::Result<Message> {
+        let length = u16::try_from(packet.len()).context("DNS query too large for TCP")?;
+        let mut stream = tcp_connect(
+            server,
+            ConnectOpts {
+                source_port: None,
+                bind_device: self.inner.bind_device.as_ref(),
+            },
+        )
+        .await
+        .context("connecting DNS TCP socket")?;
+        let mut framed = Vec::with_capacity(packet.len() + 2);
+        framed.extend_from_slice(&length.to_be_bytes());
+        framed.extend_from_slice(packet);
+        stream.write_all(&framed).await?;
+        let mut prefix = [0u8; 2];
+        stream.read_exact(&mut prefix).await?;
+        let length = usize::from(u16::from_be_bytes(prefix));
+        ensure!(
+            (12..=MAX_TCP_PACKET).contains(&length),
+            "invalid DNS TCP response length {length}"
+        );
+        let mut buffer = vec![0u8; length];
+        stream.read_exact(&mut buffer).await?;
+        let Some(response) = decode_response(&buffer, request) else {
+            bail!("DNS TCP response does not match the query");
+        };
+        ensure!(!response.truncated(), "truncated DNS TCP response");
+        return Ok(response);
+    }
+}
+
+/// The UDP phase of a query got no valid answer in time.
+#[derive(Debug)]
+struct UdpTimeout(SocketAddr);
+
+impl std::fmt::Display for UdpTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        return write!(f, "DNS query to {} timed out", self.0);
+    }
+}
+
+impl std::error::Error for UdpTimeout {}
+
+fn build_request(name: &Name, kind: RecordType, edns: bool) -> Message {
+    let mut request = Message::new();
+    request
+        .set_id(rand::random())
+        .set_message_type(MessageType::Query)
+        .set_op_code(OpCode::Query)
+        .set_recursion_desired(true)
+        .add_query(Query::query(name.clone(), kind));
+    if edns {
+        let mut opt = Edns::new();
+        opt.set_version(0).set_max_payload(EDNS_PAYLOAD);
+        request.set_edns(opt);
+    }
+    return request;
+}
+
+/// Decodes a DNS message and returns it only if it is a well-formed response to `request`.
+fn decode_response(bytes: &[u8], request: &Message) -> Option<Message> {
+    let mut decoder = BinDecoder::new(bytes);
+    let response = Message::read(&mut decoder).ok()?;
+    if !decoder.is_empty()
+        || response.id() != request.id()
+        || response.message_type() != MessageType::Response
+        || response.op_code() != OpCode::Query
+        || response.queries() != request.queries()
+    {
+        return None;
+    }
+    return Some(response);
 }
 
 fn dns_name(host: &str) -> anyhow::Result<Name> {
@@ -533,7 +646,7 @@ mod tests {
         Record,
         rdata::{A, AAAA, CNAME, SOA, TXT},
     };
-    use tokio::net::UdpSocket as TestSocket;
+    use tokio::net::{TcpListener, TcpStream, UdpSocket as TestSocket};
 
     fn txt(chunks: &[&str]) -> RData {
         return RData::TXT(TXT::new(
@@ -1134,7 +1247,365 @@ mod tests {
         );
         let started = Instant::now();
         assert_eq!(resolver.tracker_urls(&url).await.unwrap(), vec![url]);
-        assert!(started.elapsed() < Duration::from_millis(1500));
+        // EDNS attempt times out, then one plain retry also times out.
+        assert!(started.elapsed() < Duration::from_millis(2500));
+        task.await.unwrap();
+    }
+
+    /// UDP and TCP listeners on the same loopback port, like a real name server.
+    async fn bind_pair() -> (TestSocket, TcpListener) {
+        for _ in 0..100 {
+            let udp = TestSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = udp.local_addr().unwrap().port();
+            if let Ok(tcp) = TcpListener::bind(("127.0.0.1", port)).await {
+                return (udp, tcp);
+            }
+        }
+        panic!("no free UDP+TCP port pair");
+    }
+
+    async fn tcp_receive(listener: &TcpListener) -> (Message, TcpStream) {
+        let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut prefix = [0u8; 2];
+        stream.read_exact(&mut prefix).await.unwrap();
+        let mut buffer = vec![0u8; usize::from(u16::from_be_bytes(prefix))];
+        stream.read_exact(&mut buffer).await.unwrap();
+        return (Message::from_vec(&buffer).unwrap(), stream);
+    }
+
+    async fn tcp_send_raw(stream: &mut TcpStream, bytes: &[u8]) {
+        stream
+            .write_all(&(bytes.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(bytes).await.unwrap();
+    }
+
+    async fn tcp_send(stream: &mut TcpStream, response: &Message) {
+        tcp_send_raw(stream, &response.to_vec().unwrap()).await;
+    }
+
+    /// Answers every UDP query with an empty truncated response; returns the queries seen.
+    fn truncating_udp(server: TestSocket, count: usize) -> tokio::task::JoinHandle<Vec<Message>> {
+        return tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..count {
+                let (request, target) = receive(&server).await;
+                let mut answer = response(&request);
+                answer.set_truncated(true);
+                send(&server, &answer, target).await;
+                seen.push(request);
+            }
+            return seen;
+        });
+    }
+
+    fn big_txt_answer(request: &Message) -> Message {
+        let mut answer = response(request);
+        let name = request.queries()[0].name().clone();
+        for index in 0..4 {
+            answer.add_answer(Record::from_rdata(
+                name.clone(),
+                30,
+                txt(&[&format!("filler{index}{}", "x".repeat(240))]),
+            ));
+        }
+        answer.add_answer(Record::from_rdata(
+            name,
+            30,
+            txt(&["BITTORRENT UDP:1337 TCP:8080"]),
+        ));
+        assert!(answer.to_vec().unwrap().len() > 512);
+        return answer;
+    }
+
+    #[tokio::test]
+    async fn udp_truncation_retries_over_tcp_for_large_txt() {
+        let mut devices = vec![None];
+        #[cfg(target_os = "linux")]
+        devices.push(Some(BindDevice::new_from_name("lo").unwrap()));
+        for device in devices {
+            let (udp, tcp) = bind_pair().await;
+            let resolver = TrackerDnsResolver::with_name_servers(
+                vec![udp.local_addr().unwrap()],
+                device,
+                true,
+            )
+            .unwrap();
+            let udp_task = truncating_udp(udp, 1);
+            let tcp_task = tokio::spawn(async move {
+                let (request, mut stream) = tcp_receive(&tcp).await;
+                assert_eq!(request.queries()[0].query_type(), RecordType::TXT);
+                tcp_send(&mut stream, &big_txt_answer(&request)).await;
+            });
+            let url = Url::parse("http://tracker.example/announce?key=%2f").unwrap();
+            let expected = vec![
+                Url::parse("udp://tracker.example:1337/announce?key=%2f").unwrap(),
+                Url::parse("http://tracker.example:8080/announce?key=%2f").unwrap(),
+            ];
+            assert_eq!(resolver.tracker_urls(&url).await.unwrap(), expected);
+            // Cached with the TCP answer's TTL: no further network traffic.
+            assert_eq!(resolver.tracker_urls(&url).await.unwrap(), expected);
+            let key = (dns_name("tracker.example").unwrap(), RecordType::TXT);
+            assert_eq!(resolver.cached(&key, Instant::now()).unwrap().len(), 5);
+            let seen = udp_task.await.unwrap();
+            assert_eq!(seen.len(), 1);
+            tcp_task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_truncation_retries_over_tcp_for_a_and_aaaa() {
+        let (udp, tcp) = bind_pair().await;
+        let resolver = resolver(udp.local_addr().unwrap(), false);
+        let udp_task = truncating_udp(udp, 2);
+        let tcp_task = tokio::spawn(async move {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (request, mut stream) = tcp_receive(&tcp).await;
+                handlers.push(tokio::spawn(async move {
+                    let name = request.queries()[0].name().clone();
+                    let mut answer = response(&request);
+                    match request.queries()[0].query_type() {
+                        RecordType::A => {
+                            for index in 0..40u8 {
+                                answer.add_answer(Record::from_rdata(
+                                    name.clone(),
+                                    30,
+                                    RData::A(A(Ipv4Addr::new(10, 0, 0, index))),
+                                ));
+                            }
+                        }
+                        RecordType::AAAA => {
+                            for index in 0..20u16 {
+                                answer.add_answer(Record::from_rdata(
+                                    name.clone(),
+                                    30,
+                                    RData::AAAA(AAAA(Ipv6Addr::new(
+                                        0xfd00, 0, 0, 0, 0, 0, 0, index,
+                                    ))),
+                                ));
+                            }
+                        }
+                        kind => panic!("unexpected query: {kind:?}"),
+                    }
+                    assert!(answer.to_vec().unwrap().len() > 512);
+                    tcp_send(&mut stream, &answer).await;
+                }));
+            }
+            for handler in handlers {
+                handler.await.unwrap();
+            }
+        });
+        let addresses = resolver.resolve("tracker.example", 6969).await.unwrap();
+        assert_eq!(addresses.len(), 60);
+        assert_eq!(addresses.iter().filter(|a| a.is_ipv4()).count(), 40);
+        assert_eq!(addresses.iter().filter(|a| a.is_ipv6()).count(), 20);
+        assert_eq!(
+            resolver.resolve("tracker.example", 6969).await.unwrap(),
+            addresses
+        );
+        assert_eq!(udp_task.await.unwrap().len(), 2);
+        tcp_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_fallback_failures_are_bounded_errors() {
+        // TCP server that accepts, reads the query and never answers.
+        let (udp, tcp) = bind_pair().await;
+        let resolver = resolver(udp.local_addr().unwrap(), true);
+        let udp_task = truncating_udp(udp, 2);
+        let tcp_task = tokio::spawn(async move {
+            let (_, stream) = tcp_receive(&tcp).await;
+            tokio::time::sleep(QUERY_TIMEOUT + Duration::from_millis(300)).await;
+            drop(stream);
+        });
+        let started = Instant::now();
+        assert!(resolver.resolve("tracker.example", 1).await.is_err());
+        assert!(started.elapsed() < Duration::from_millis(2500));
+        tcp_task.await.unwrap();
+        // The failure is not cached; tracker_urls falls back to the original URL
+        // (connection is now refused or closed, so this one is quick).
+        let url = Url::parse("http://tracker.example/announce").unwrap();
+        assert_eq!(resolver.tracker_urls(&url).await.unwrap(), vec![url]);
+        assert!(resolver.inner.cache.lock().is_empty());
+        udp_task.await.unwrap();
+
+        // TCP server that closes immediately after reading the query.
+        let (udp, tcp) = bind_pair().await;
+        let resolver = resolver_for(&udp);
+        let udp_task = truncating_udp(udp, 1);
+        let tcp_task = tokio::spawn(async move {
+            let (_, stream) = tcp_receive(&tcp).await;
+            drop(stream);
+        });
+        assert!(resolver.resolve("tracker.example", 1).await.is_err());
+        tcp_task.await.unwrap();
+        udp_task.await.unwrap();
+    }
+
+    fn resolver_for(udp: &TestSocket) -> TrackerDnsResolver {
+        return resolver(udp.local_addr().unwrap(), true);
+    }
+
+    #[tokio::test]
+    async fn tcp_response_is_validated_like_udp() {
+        for case in [
+            "wrong_id",
+            "wrong_question",
+            "query_flag",
+            "trailing_byte",
+            "still_truncated",
+            "short_length",
+        ] {
+            let (udp, tcp) = bind_pair().await;
+            let resolver = resolver_for(&udp);
+            let udp_task = truncating_udp(udp, 1);
+            let tcp_task = tokio::spawn(async move {
+                let (request, mut stream) = tcp_receive(&tcp).await;
+                let mut answer = big_txt_answer(&request);
+                match case {
+                    "wrong_id" => {
+                        answer.set_id(request.id().wrapping_add(1));
+                    }
+                    "wrong_question" => {
+                        answer.queries_mut()[0] =
+                            Query::query(dns_name("other.example").unwrap(), RecordType::TXT);
+                    }
+                    "query_flag" => {
+                        answer.set_message_type(MessageType::Query);
+                    }
+                    "still_truncated" => {
+                        answer.set_truncated(true);
+                    }
+                    "trailing_byte" => {
+                        let mut bytes = answer.to_vec().unwrap();
+                        bytes.push(0);
+                        tcp_send_raw(&mut stream, &bytes).await;
+                        return;
+                    }
+                    "short_length" => {
+                        tcp_send_raw(&mut stream, &[0u8; 5]).await;
+                        return;
+                    }
+                    _ => unreachable!(),
+                }
+                tcp_send(&mut stream, &answer).await;
+            });
+            assert!(
+                resolver.resolve("tracker.example", 1).await.is_err(),
+                "{case}"
+            );
+            assert!(resolver.inner.cache.lock().is_empty(), "{case}");
+            tcp_task.await.unwrap();
+            udp_task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn edns_is_advertised_and_formerr_falls_back_without_it() {
+        let server = TestSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolver = resolver(server.local_addr().unwrap(), true);
+        let task = tokio::spawn(async move {
+            let (request, target) = receive(&server).await;
+            let edns = request
+                .extensions()
+                .as_ref()
+                .expect("EDNS0 OPT record advertised");
+            assert_eq!(edns.max_payload(), EDNS_PAYLOAD);
+            assert_eq!(edns.version(), 0);
+            let mut rejected = response(&request);
+            rejected.set_response_code(ResponseCode::FormErr);
+            send(&server, &rejected, target).await;
+            let (request, target) = receive(&server).await;
+            assert!(request.extensions().is_none());
+            let mut answer = response(&request);
+            answer.add_answer(Record::from_rdata(
+                request.queries()[0].name().clone(),
+                30,
+                txt(&["BITTORRENT UDP:6969"]),
+            ));
+            send(&server, &answer, target).await;
+        });
+        let url = Url::parse("http://tracker.example/announce").unwrap();
+        assert_eq!(
+            resolver.tracker_urls(&url).await.unwrap(),
+            vec![Url::parse("udp://tracker.example:6969/announce").unwrap()]
+        );
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_dropping_edns_queries_is_retried_without_opt() {
+        let server = TestSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolver = resolver(server.local_addr().unwrap(), false);
+        let task = tokio::spawn(async move {
+            // Ignores every query carrying an OPT record, answers plain ones.
+            let mut dropped = 0;
+            let mut answered = 0;
+            while answered < 3 {
+                let mut buffer = [0u8; MAX_PACKET];
+                let Ok(Ok((length, target))) =
+                    timeout(Duration::from_secs(5), server.recv_from(&mut buffer)).await
+                else {
+                    break;
+                };
+                let request = Message::from_vec(&buffer[..length]).unwrap();
+                if request.extensions().is_some() {
+                    dropped += 1;
+                    continue;
+                }
+                let name = request.queries()[0].name().clone();
+                let mut answer = response(&request);
+                let data = match request.queries()[0].query_type() {
+                    RecordType::A => RData::A(A(Ipv4Addr::LOCALHOST)),
+                    RecordType::AAAA => RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+                    RecordType::TXT => txt(&["BITTORRENT UDP:6969"]),
+                    kind => panic!("unexpected query: {kind:?}"),
+                };
+                answer.add_answer(Record::from_rdata(name, 30, data));
+                send(&server, &answer, target).await;
+                answered += 1;
+            }
+            return (dropped, answered);
+        });
+        let started = Instant::now();
+        let addresses = resolver.resolve("tracker.example", 80).await.unwrap();
+        assert_eq!(addresses.len(), 2);
+        let url = Url::parse("http://tracker.example/announce").unwrap();
+        assert_eq!(
+            resolver.tracker_urls(&url).await.unwrap(),
+            vec![Url::parse("udp://tracker.example:6969/announce").unwrap()]
+        );
+        // One dropped EDNS attempt (QUERY_TIMEOUT) per lookup, run concurrently for A/AAAA.
+        assert!(started.elapsed() < Duration::from_millis(2600));
+        assert_eq!(task.await.unwrap(), (3, 3));
+    }
+
+    #[tokio::test]
+    async fn responses_carrying_opt_records_parse() {
+        let server = TestSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolver = resolver(server.local_addr().unwrap(), true);
+        let task = tokio::spawn(async move {
+            let (request, target) = receive(&server).await;
+            let mut answer = response(&request);
+            let mut opt = Edns::new();
+            opt.set_max_payload(1232);
+            answer.set_edns(opt);
+            answer.add_answer(Record::from_rdata(
+                request.queries()[0].name().clone(),
+                30,
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
+            ));
+            send(&server, &answer, target).await;
+        });
+        assert_eq!(
+            resolver.resolve("tracker.example", 80).await.unwrap(),
+            vec!["192.0.2.1:80".parse::<SocketAddr>().unwrap()]
+        );
         task.await.unwrap();
     }
 }
