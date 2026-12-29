@@ -179,6 +179,13 @@ impl PeerConnectionHandler for Handler {
         return Ok(());
     }
 
+    #[allow(clippy::needless_return)]
+    fn expecting_data(&self) -> bool {
+        // This connection exists only to fetch metadata: from the handshake until the last
+        // piece arrives, the peer is always expected to be sending us something.
+        return true;
+    }
+
     fn should_send_bitfield(&self) -> bool {
         false
     }

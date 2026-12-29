@@ -91,10 +91,7 @@ use crate::{
     chunk_tracker::{ChunkMarkingResult, ChunkTracker, HaveNeededSelected},
     file_ops::FileOps,
     limits::Limits,
-    peer_connection::{
-        PeerConnection, PeerConnectionHandler, PeerConnectionOptions, UploadRequestToken,
-        WriterRequest,
-    },
+    peer_connection::{PeerConnection, PeerConnectionHandler, UploadRequestToken, WriterRequest},
     piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
@@ -543,11 +540,7 @@ impl TorrentStateLive {
             client_name_and_version: self.shared.client_name_and_version().to_owned(),
         };
         let _token_guard = handler.cancel_token.clone().drop_guard();
-        let options = PeerConnectionOptions {
-            connect_timeout: self.shared.options.peer_connect_timeout,
-            read_write_timeout: self.shared.options.peer_read_write_timeout,
-            ..Default::default()
-        };
+        let options = self.shared.options.peer_connection_options();
         let peer_connection = PeerConnection::new(
             checked_peer.addr,
             self.shared.info_hash,
@@ -620,11 +613,7 @@ impl TorrentStateLive {
         };
         let _token_guard = handler.cancel_token.clone().drop_guard();
 
-        let options = PeerConnectionOptions {
-            connect_timeout: state.shared.options.peer_connect_timeout,
-            read_write_timeout: state.shared.options.peer_read_write_timeout,
-            ..Default::default()
-        };
+        let options = state.shared.options.peer_connection_options();
         let holepunch_dial = state.holepunch_start_dial(addr);
         let peer_connection = PeerConnection::new(
             addr,
@@ -1778,6 +1767,15 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     }
     fn fast_extension_enabled(&self) -> bool {
         return self.state.shared.options.enable_fast;
+    }
+    fn expecting_data(&self) -> bool {
+        // Outstanding requests (including cancelled ones the peer still owes a reply for)
+        // mean the peer should be sending us something soon.
+        return self
+            .state
+            .peers
+            .with_live(self.addr, |live| live.requested_inflight_count() > 0)
+            .unwrap_or(false);
     }
     fn on_connected(&self, connection_time: Duration) {
         self.transport_connected.store(true, Ordering::Relaxed);

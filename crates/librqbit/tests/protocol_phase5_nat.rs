@@ -131,21 +131,16 @@ host $hostA 10.1.0.2 10.1.0.1
 host $hostB 10.2.0.2 10.2.0.1
 "#;
 
-/// Large enough that the rate-limited relay cannot complete it during the
-/// scenario: a complete relay would drop the complete target as "not needed"
-/// and stop advertising it through PEX.
-/// rqbit sends keep-alives every 120 s but times out silent peers after 10 s,
-/// and torrents ignore `keep_alive_interval`. Idle peers (such as a relay with
-/// nothing to exchange) would otherwise disconnect, and restart the relay's
-/// PEX timer, every 10 s. The read timeout is the option torrents honor.
 fn peer_options() -> PeerConnectionOptions {
     return PeerConnectionOptions {
         connect_timeout: Some(Duration::from_secs(3)),
-        read_write_timeout: Some(Duration::from_secs(120)),
         ..Default::default()
     };
 }
 
+/// Large enough that the rate-limited relay cannot complete it during the
+/// scenario: a complete relay would drop the complete target as "not needed"
+/// and stop advertising it through PEX.
 fn fixture() -> Result<TorrentFixture> {
     return TorrentFixture::single_file("nat.bin", 5555, 4 * 1024 * 1024 + 77, 256 * 1024);
 }
