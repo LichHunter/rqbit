@@ -79,7 +79,7 @@ use peer_binary_protocol::{
         ExtendedMessage,
         handshake::ExtendedHandshake,
         ut_metadata::{UtMetadata, UtMetadataData},
-        ut_pex::{PexPeerInfo, UtPex},
+        ut_pex::{PEX_PROCESS_LIMIT, PexError, PexPeerInfo, UtPex},
     },
 };
 use tokio::sync::{Notify, mpsc::unbounded_channel};
@@ -1165,9 +1165,10 @@ impl TorrentStateLive {
                 {
                     flags |= 0x10;
                 }
-                if live.has_full_torrent(self.lengths.total_pieces() as usize) {
-                    flags |= 0x02;
-                }
+                flags |= pex_seed_flag(
+                    live.has_full_torrent(self.lengths.total_pieces() as usize),
+                    live.upload_only,
+                );
                 if matches!(live.connection_kind, ConnectionKind::Utp) {
                     flags |= 0x04;
                 }
@@ -1206,6 +1207,21 @@ impl TorrentStateLive {
 }
 
 const PEX_INTERVAL: Duration = Duration::from_secs(60);
+/// Minimum spacing between two PEX messages whose additions the receiver
+/// accepts. Deliberately below `PEX_INTERVAL`: a sender pacing at 60 s with
+/// jitter or scheduling delay must not lose its updates.
+const PEX_RECEIVE_MIN_INTERVAL: Duration = Duration::from_secs(45);
+/// BEP 11 flag 0x02: the peer is a seed / upload-only.
+const PEX_FLAG_SEED: u8 = 0x02;
+
+/// The BEP 11 seed flag is set for peers holding every piece and for peers
+/// that announced BEP 21 `upload_only` (partial seeds).
+fn pex_seed_flag(has_full_torrent: bool, upload_only: bool) -> u8 {
+    if has_full_torrent || upload_only {
+        return PEX_FLAG_SEED;
+    }
+    return 0;
+}
 const PEX_MAX_CONTACTS: usize = 50;
 
 #[derive(Default)]
@@ -1328,31 +1344,84 @@ struct PexReceiverState {
     last_received: Option<Instant>,
 }
 
+/// What `PexReceiverState::apply` accepted from a message.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PexApplied {
+    /// Newly learned contacts to try connecting to.
+    added: Vec<SocketAddr>,
+    /// How many leading entries of the message's `added` list were
+    /// considered; 0 when additions were not accepted.
+    added_considered: usize,
+}
+
 impl PexReceiverState {
+    /// Apply an incoming message.
+    ///
+    /// - A message with none of the four contact fields is invalid but not
+    ///   egregious: it is ignored. A message whose fields are all empty is a
+    ///   valid no-op. Neither consumes the rate-limit slot, so a keepalive-like
+    ///   empty message cannot make the next real update look early.
+    /// - Non-initial lists above `PEX_PROCESS_LIMIT` are truncated to their
+    ///   first `PEX_PROCESS_LIMIT` entries; far larger ones are an error.
+    /// - A message less than `PEX_RECEIVE_MIN_INTERVAL` after the last
+    ///   accepted one still has its `dropped` applied (the contact set stays
+    ///   accurate) but its `added` ignored. It does not move `last_received`:
+    ///   otherwise a peer sending faster than the interval would push the
+    ///   window forward forever and never have an addition accepted, and
+    ///   additions are bounded to one batch per interval either way.
     fn apply(
         &mut self,
         message: &UtPex<ByteBuf<'_>>,
         now: Instant,
-    ) -> Result<Vec<SocketAddr>, &'static str> {
-        message.validate(self.last_received.is_none())?;
-        if self
-            .last_received
-            .is_some_and(|previous| now.saturating_duration_since(previous) < PEX_INTERVAL)
-        {
-            return Ok(Vec::new());
+    ) -> Result<PexApplied, PexError> {
+        let initial = self.last_received.is_none();
+        match message.validate(initial) {
+            Ok(()) => {}
+            Err(PexError::NoFields) => {
+                debug!("ignoring PEX message without any contact field");
+                return Ok(PexApplied::default());
+            }
+            Err(error) => return Err(error),
         }
-        for contact in message.dropped_peers() {
+        if message.is_empty() {
+            return Ok(PexApplied::default());
+        }
+        let limit = if initial {
+            usize::MAX
+        } else {
+            PEX_PROCESS_LIMIT
+        };
+        let dropped_total = message.dropped_peers().count();
+        let added_total = message.added_peers().count();
+        if dropped_total > limit || added_total > limit {
+            debug!(
+                added = added_total,
+                dropped = dropped_total,
+                limit,
+                "truncating oversized PEX update"
+            );
+        }
+        for contact in message.dropped_peers().take(limit) {
             self.contacts.remove(&canonical_pex_address(contact.addr));
         }
+        if self.last_received.is_some_and(|previous| {
+            now.saturating_duration_since(previous) < PEX_RECEIVE_MIN_INTERVAL
+        }) {
+            debug!("PEX update arrived early, applied dropped contacts only");
+            return Ok(PexApplied::default());
+        }
         let mut added = Vec::new();
-        for contact in message.added_peers() {
+        for contact in message.added_peers().take(limit) {
             let address = canonical_pex_address(contact.addr);
             if address.port() != 0 && self.contacts.insert(address) {
                 added.push(address);
             }
         }
         self.last_received = Some(now);
-        return Ok(added);
+        return Ok(PexApplied {
+            added,
+            added_considered: added_total.min(limit),
+        });
     }
 }
 
@@ -1451,35 +1520,153 @@ mod pex_runtime_tests {
     }
 
     #[test]
+    fn seed_flag_follows_full_torrent_or_upload_only() {
+        assert_eq!(pex_seed_flag(false, false), 0);
+        assert_eq!(pex_seed_flag(true, false), 0x02);
+        assert_eq!(pex_seed_flag(false, true), 0x02);
+        assert_eq!(pex_seed_flag(true, true), 0x02);
+    }
+
+    #[test]
     fn receiver_initial_limit_is_independent_of_handshakes_and_later_updates_are_paced() {
         let mut receiver = PexReceiverState::default();
         let now = Instant::now();
         let initial = UtPex::from_peers((0..80).map(contact), std::iter::empty());
         assert_eq!(
-            receiver.apply(&initial.as_borrowed(), now).unwrap().len(),
+            receiver
+                .apply(&initial.as_borrowed(), now)
+                .unwrap()
+                .added
+                .len(),
             80
         );
+        // A 60 s sender with jitter (59.9 s) must not lose its update.
         let added = UtPex::from_peers([contact(90)].into_iter(), [contact(0).addr].into_iter());
-        assert!(
-            receiver
-                .apply(&added.as_borrowed(), now + Duration::from_secs(59))
-                .unwrap()
-                .is_empty()
-        );
-        assert!(receiver.contacts.contains(&contact(0).addr));
+        let now = now + Duration::from_millis(59_900);
         assert_eq!(
-            receiver
-                .apply(&added.as_borrowed(), now + PEX_INTERVAL)
-                .unwrap(),
+            receiver.apply(&added.as_borrowed(), now).unwrap().added,
             vec![contact(90).addr]
         );
         assert!(!receiver.contacts.contains(&contact(0).addr));
-        let oversized = UtPex::from_peers((100..151).map(contact), std::iter::empty());
+        assert_eq!(receiver.last_received, Some(now));
+        // Non-initial lists beyond the violation limit are an error.
+        let oversized = UtPex::from_peers((1000..1501).map(contact), std::iter::empty());
+        assert_eq!(
+            receiver.apply(&oversized.as_borrowed(), now + PEX_INTERVAL),
+            Err(PexError::TooManyAdded { count: 501 })
+        );
+    }
+
+    #[test]
+    fn receiver_early_message_applies_drops_but_ignores_adds_and_keeps_the_timer() {
+        let mut receiver = PexReceiverState::default();
+        let t0 = Instant::now();
+        let initial = UtPex::from_peers((0..3).map(contact), std::iter::empty());
+        receiver.apply(&initial.as_borrowed(), t0).unwrap();
+        let update = UtPex::from_peers([contact(90)].into_iter(), [contact(0).addr].into_iter());
+        for early in [Duration::from_secs(10), Duration::from_millis(44_900)] {
+            let applied = receiver.apply(&update.as_borrowed(), t0 + early).unwrap();
+            assert_eq!(applied, PexApplied::default());
+            assert!(!receiver.contacts.contains(&contact(0).addr), "{early:?}");
+            assert!(!receiver.contacts.contains(&contact(90).addr), "{early:?}");
+            assert_eq!(receiver.last_received, Some(t0), "{early:?}");
+        }
+        // Exactly the minimum interval after the last *accepted* message.
+        let at = t0 + PEX_RECEIVE_MIN_INTERVAL;
+        let applied = receiver.apply(&update.as_borrowed(), at).unwrap();
+        assert_eq!(applied.added, vec![contact(90).addr]);
+        assert_eq!(applied.added_considered, 1);
+        assert_eq!(receiver.last_received, Some(at));
+    }
+
+    #[test]
+    fn receiver_early_message_is_still_validated() {
+        let mut receiver = PexReceiverState::default();
+        let t0 = Instant::now();
+        let initial = UtPex::from_peers([contact(0)].into_iter(), std::iter::empty());
+        receiver.apply(&initial.as_borrowed(), t0).unwrap();
+        let oversized = UtPex::from_peers((1000..1501).map(contact), std::iter::empty());
         assert!(
             receiver
-                .apply(&oversized.as_borrowed(), now + 2 * PEX_INTERVAL)
+                .apply(&oversized.as_borrowed(), t0 + Duration::from_secs(1))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn receiver_empty_and_fieldless_messages_are_noops_that_keep_the_timer() {
+        let mut receiver = PexReceiverState::default();
+        let t0 = Instant::now();
+        let empty: UtPex<ByteBuf<'_>> = bencode::from_bytes(b"d5:added0:7:dropped0:e").unwrap();
+        let fieldless: UtPex<ByteBuf<'_>> = bencode::from_bytes(b"de").unwrap();
+        // Before the initial message: state stays "initial", so a large first
+        // message is still accepted in full.
+        for message in [&empty, &fieldless] {
+            assert_eq!(receiver.apply(message, t0), Ok(PexApplied::default()));
+            assert!(receiver.last_received.is_none());
+        }
+        let initial = UtPex::from_peers((0..80).map(contact), std::iter::empty());
+        assert_eq!(
+            receiver
+                .apply(&initial.as_borrowed(), t0)
+                .unwrap()
+                .added
+                .len(),
+            80
+        );
+        // An empty message must not consume the slot: the real update 10 s
+        // after it is 60 s after the last accepted one.
+        let t1 = t0 + Duration::from_secs(50);
+        for message in [&empty, &fieldless] {
+            assert_eq!(receiver.apply(message, t1), Ok(PexApplied::default()));
+            assert_eq!(receiver.last_received, Some(t0));
+        }
+        assert_eq!(receiver.contacts.len(), 80);
+        let update = UtPex::from_peers([contact(90)].into_iter(), std::iter::empty());
+        let t2 = t0 + PEX_INTERVAL;
+        assert_eq!(
+            receiver.apply(&update.as_borrowed(), t2).unwrap().added,
+            vec![contact(90).addr]
+        );
+    }
+
+    #[test]
+    fn receiver_truncates_non_initial_lists_to_the_processing_limit() {
+        let mut receiver = PexReceiverState::default();
+        let t0 = Instant::now();
+        let initial = UtPex::from_peers((0..150).map(contact), std::iter::empty());
+        assert_eq!(
+            receiver
+                .apply(&initial.as_borrowed(), t0)
+                .unwrap()
+                .added
+                .len(),
+            150
+        );
+        // 100 entries are processed in full.
+        let hundred = UtPex::from_peers((200..300).map(contact), (0..100).map(|i| contact(i).addr));
+        let t1 = t0 + PEX_INTERVAL;
+        let applied = receiver.apply(&hundred.as_borrowed(), t1).unwrap();
+        assert_eq!(applied.added.len(), 100);
+        assert_eq!(applied.added_considered, 100);
+        assert_eq!(receiver.contacts.len(), 150);
+        // 150 added and 150 dropped: only the first 100 of each list count.
+        // The dropped list is 100 unknown contacts followed by 50 known ones,
+        // so the known ones fall beyond the limit and are kept.
+        let big = UtPex::from_peers(
+            (300..450).map(contact),
+            (1000..1100).chain(200..250).map(|i| contact(i).addr),
+        );
+        let t2 = t1 + PEX_INTERVAL;
+        let applied = receiver.apply(&big.as_borrowed(), t2).unwrap();
+        assert_eq!(
+            applied.added,
+            (300..400).map(|i| contact(i).addr).collect::<Vec<_>>()
+        );
+        assert_eq!(applied.added_considered, 100);
+        assert!(receiver.contacts.contains(&contact(200).addr));
+        assert!(receiver.contacts.contains(&contact(249).addr));
+        assert!(!receiver.contacts.contains(&contact(400).addr));
     }
 
     #[test]
@@ -1498,6 +1685,7 @@ mod pex_runtime_tests {
             first
                 .apply(&dropped.as_borrowed(), now + PEX_INTERVAL)
                 .unwrap()
+                .added
                 .is_empty()
         );
         assert!(first.contacts.is_empty());
@@ -2085,11 +2273,15 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             }
         }
 
+        // `hs` is the merged view of all of the peer's extended handshakes, so
+        // a later `upload_only: 0` clears an earlier `1`.
+        let upload_only = hs.upload_only.is_some_and(|value| value != 0);
         let supports_holepunch = hs.m.ut_holepunch.is_some_and(|identifier| identifier != 0);
         self.state
             .peers
-            .with_live_mut(self.addr, "holepunch support", |live| {
+            .with_live_mut(self.addr, "holepunch and upload_only support", |live| {
                 live.supports_holepunch = supports_holepunch;
+                live.upload_only = upload_only;
             });
 
         let pex_enabled = !self.state.metadata.info.info().private
@@ -3255,15 +3447,16 @@ impl PeerHandler {
     }
 
     fn on_pex_message(&self, msg: UtPex<ByteBuf<'_>>) -> anyhow::Result<()> {
-        let added = self
+        let applied = self
             .pex_receiver
             .lock()
             .apply(&msg, Instant::now())
-            .map_err(anyhow::Error::msg)?;
+            .map_err(anyhow::Error::from)?;
         if self.state.holepunch_enabled() {
-            self.state.record_holepunch_introductions(self.addr, &msg);
+            self.state
+                .record_holepunch_introductions(self.addr, &msg, applied.added_considered);
         }
-        for address in added {
+        for address in applied.added {
             self.state.add_peer_if_not_seen(address)?;
         }
         return Ok(());

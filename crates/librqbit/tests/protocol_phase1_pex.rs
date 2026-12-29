@@ -192,45 +192,14 @@ async fn pex_after_repeated_extension_updates_adds_seed_but_never_dropped_canary
         })
         .await
         .context("bootstrap download never became live")?;
-        let mut bootstrap = timeout(
-            Duration::from_secs(5),
-            TcpStream::connect(
-                download_session
-                    .listen_addr()
-                    .context("missing downloader listener")?,
-            ),
+        let mut bootstrap = connect_raw_pex_peer(
+            fixture.info_hash,
+            download_session
+                .listen_addr()
+                .context("missing downloader listener")?,
+            download.live().context("download stopped")?.peer_id(),
         )
-        .await
-        .context("bootstrap connection timed out")??;
-        let mut reserved = [0; 8];
-        reserved[5] = 0x10;
-        let greeting = handshake(fixture.info_hash, [89; 20], reserved);
-        bootstrap.write_all(&greeting).await?;
-        timeout(Duration::from_secs(5), async {
-            let mut received = [0; 68];
-            bootstrap.read_exact(&mut received).await?;
-            let (response, consumed) = Handshake::deserialize(&received)?;
-            ensure!(consumed == received.len());
-            ensure!(response.info_hash.0 == fixture.info_hash);
-            ensure!(response.peer_id == download.live().context("download stopped")?.peer_id());
-            ensure!(response.supports_extended());
-            loop {
-                let frame = read_frame(&mut bootstrap).await?;
-                if frame.starts_with(&[20, 0]) {
-                    let extended: ExtendedHandshake<buffers::ByteBuf<'_>> =
-                        bencode::from_bytes(&frame[2..])
-                            .map_err(|error| anyhow::anyhow!("{error}"))?;
-                    ensure!(extended.m.ut_pex == Some(1), "unexpected PEX receive ID");
-                    return Ok::<_, anyhow::Error>(());
-                }
-                ensure!(
-                    frame.is_empty() || matches!(frame.first(), Some(1 | 5)),
-                    "unexpected initial bootstrap frame: {frame:?}"
-                );
-            }
-        })
-        .await
-        .context("bootstrap wire handshake timed out")??;
+        .await?;
         for update in [
             b"\0d1:md6:ut_pexi41eee".as_slice(),
             b"\0d1:v9:unrelatede",
@@ -287,4 +256,135 @@ async fn pex_after_repeated_extension_updates_adds_seed_but_never_dropped_canary
     })
     .await
     .context("PEX extension-update bootstrap scenario timed out")?;
+}
+
+/// Connect a raw peer that speaks BEP 10 and wait for the downloader's
+/// extended handshake, which must advertise the receive id 1 for `ut_pex`.
+async fn connect_raw_pex_peer(
+    info_hash: [u8; 20],
+    address: std::net::SocketAddr,
+    expected_peer_id: librqbit_core::Id20,
+) -> Result<TcpStream> {
+    let mut bootstrap = timeout(Duration::from_secs(5), TcpStream::connect(address))
+        .await
+        .context("bootstrap connection timed out")??;
+    let mut reserved = [0; 8];
+    reserved[5] = 0x10;
+    let greeting = handshake(info_hash, [89; 20], reserved);
+    bootstrap.write_all(&greeting).await?;
+    timeout(Duration::from_secs(5), async {
+        let mut received = [0; 68];
+        bootstrap.read_exact(&mut received).await?;
+        let (response, consumed) = Handshake::deserialize(&received)?;
+        ensure!(consumed == received.len());
+        ensure!(response.info_hash.0 == info_hash);
+        ensure!(response.peer_id == expected_peer_id);
+        ensure!(response.supports_extended());
+        loop {
+            let frame = read_frame(&mut bootstrap).await?;
+            if frame.starts_with(&[20, 0]) {
+                let extended: ExtendedHandshake<buffers::ByteBuf<'_>> =
+                    bencode::from_bytes(&frame[2..]).map_err(|error| anyhow::anyhow!("{error}"))?;
+                ensure!(extended.m.ut_pex == Some(1), "unexpected PEX receive ID");
+                return Ok::<_, anyhow::Error>(());
+            }
+            ensure!(
+                frame.is_empty() || matches!(frame.first(), Some(1 | 5)),
+                "unexpected initial bootstrap frame: {frame:?}"
+            );
+        }
+    })
+    .await
+    .context("bootstrap wire handshake timed out")??;
+    return Ok(bootstrap);
+}
+
+async fn send_pex(stream: &mut TcpStream, message: &UtPex<buffers::ByteBufOwned>) -> Result<()> {
+    let mut payload = vec![1];
+    bencode::bencode_serialize_to_writer(message, &mut payload)?;
+    stream.write_all(&wire_message(20, &payload)).await?;
+    return Ok(());
+}
+
+/// The remote end keeps the connection open: it stays idle (or sends
+/// ordinary frames) for `window` without closing.
+async fn assert_connection_stays_open(stream: &mut TcpStream, window: Duration) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        match tokio::time::timeout_at(deadline, read_frame(stream)).await {
+            Err(_) => return Ok(()),
+            Ok(Ok(_)) => continue,
+            Ok(Err(error)) => anyhow::bail!("connection closed unexpectedly: {error}"),
+        }
+    }
+}
+
+async fn assert_connection_closes(stream: &mut TcpStream) -> Result<()> {
+    return timeout(Duration::from_secs(5), async {
+        loop {
+            if read_frame(stream).await.is_err() {
+                return;
+            }
+        }
+    })
+    .await
+    .context("connection stayed open after an egregious PEX violation");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pex_tolerates_100_entry_updates_and_disconnects_beyond_500() -> Result<()> {
+    return timeout(DEADLINE, async {
+        let fixture = TorrentFixture::single_file("pex-limits.bin", 131, 7 * 16384 + 5, 16384)?;
+        let download_root = TempDir::new()?;
+        let download_session =
+            LocalSession::new(download_root.path(), ListenerMode::TcpOnly, false).await?;
+        let download = download_session
+            .add_torrent(
+                AddTorrent::from_bytes(fixture.metainfo.clone()),
+                Some(AddTorrentOptions {
+                    disable_trackers: true,
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("missing download torrent")?;
+        timeout(Duration::from_secs(5), async {
+            while download.live().is_none() {
+                yield_now().await;
+            }
+        })
+        .await
+        .context("download never became live")?;
+        let address = |index: u16| std::net::SocketAddr::from(([203, 0, 113, 7], 20000 + index));
+        let listen_addr = download_session
+            .listen_addr()
+            .context("missing downloader listener")?;
+        let peer_id = download.live().context("download stopped")?.peer_id();
+
+        // 100 entries in each list of a non-initial update are tolerated.
+        let mut peer = connect_raw_pex_peer(fixture.info_hash, listen_addr, peer_id).await?;
+        let initial = UtPex::from_addrs(std::iter::empty(), [address(0)].into_iter());
+        send_pex(&mut peer, &initial).await?;
+        let hundred = UtPex::from_addrs((1..=100).map(address), (101..=200).map(address));
+        send_pex(&mut peer, &hundred).await?;
+        assert_connection_stays_open(&mut peer, Duration::from_secs(1)).await?;
+
+        // An empty update and one without any contact field are ignored too.
+        for payload in [b"d5:added0:e".as_slice(), b"de"] {
+            let mut framed = vec![1];
+            framed.extend_from_slice(payload);
+            peer.write_all(&wire_message(20, &framed)).await?;
+        }
+        assert_connection_stays_open(&mut peer, Duration::from_secs(1)).await?;
+
+        // 501 entries in one list of a non-initial update are egregious.
+        let excessive = UtPex::from_addrs((1..=501).map(address), std::iter::empty());
+        send_pex(&mut peer, &excessive).await?;
+        assert_connection_closes(&mut peer).await?;
+        download_session.shutdown().await?;
+        return Ok(());
+    })
+    .await
+    .context("PEX update limit scenario timed out")?;
 }
