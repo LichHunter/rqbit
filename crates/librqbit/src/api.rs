@@ -577,13 +577,14 @@ pub struct TorrentDetailsResponse {
     #[serde(default)]
     pub total_pieces: u32,
 
-    /// For v2 and hybrid torrents: whether the torrent carries the piece layer of every file
-    /// that needs one (a `.torrent` may omit them, magnet metadata always does).
+    /// For v2 and hybrid torrents: whether the torrent has the piece layer of every file that
+    /// needs one. A `.torrent` may omit them and magnet metadata always does; the missing ones
+    /// are fetched from peers, so this turns `true` while the torrent runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_piece_layers_complete: Option<bool>,
 
-    /// For v2 and hybrid torrents: whether pieces are checked against the v2 hashes. `false`
-    /// for a hybrid without all of its piece layers: it is verified over v1 only.
+    /// For v2 and hybrid torrents: whether every piece is checked against the v2 hashes. `false`
+    /// while a piece layer is missing: a hybrid goes by v1 for the files that lack one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2_verified: Option<bool>,
 
@@ -655,7 +656,9 @@ fn make_torrent_details(
         files: Some(files),
         output_folder,
         total_pieces,
-        v2_piece_layers_complete: v2.map(|v2| v2.piece_layers_complete()),
+        v2_piece_layers_complete: metadata
+            .and_then(|m| m.verifier.layers())
+            .map(|layers| layers.is_complete()),
         v2_verified: metadata.and_then(|m| m.v2.is_some().then(|| m.verifier.verifies_v2())),
         stats: None,
     })

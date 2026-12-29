@@ -298,6 +298,10 @@ pub(crate) struct LivePeerState {
     /// handshake.
     pub upload_only: bool,
 
+    /// The peer set the BEP 52 v2 bit in its handshake: it speaks v2, and understands the
+    /// hash messages.
+    pub supports_v2: bool,
+
     /// Our choking state towards this peer.
     pub choke: Box<UploadChoke>,
 }
@@ -347,6 +351,7 @@ impl LivePeerState {
             connection_kind,
             supports_holepunch: false,
             upload_only: false,
+            supports_v2: false,
             choke: Box::new(UploadChoke {
                 slot: None,
                 last_unchoked_seq: 0,

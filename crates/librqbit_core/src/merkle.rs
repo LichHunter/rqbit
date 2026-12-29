@@ -177,6 +177,275 @@ pub fn root_from_file_leaves(leaves: &[Hash], piece_len: u64) -> Result<Hash, Me
     return Ok(fold_to_root(layer, piece_height(piece_len)?));
 }
 
+// ---------------------------------------------------------------------------------------------
+// Proofs: the slices of a tree that the BEP 52 `hash request` / `hashes` messages carry.
+//
+// A file's tree has `leaf_count` real leaves (one per 16 KiB block), padded to the next power of
+// two. Its *height* is `ceil(log2(leaf_count))`: the number of levels above the leaves. A node
+// is addressed by its `level` (0 = leaves) and its `index` in that level. Nodes past the end of
+// a level are padding: `pad_hash(level)`.
+// ---------------------------------------------------------------------------------------------
+
+/// What a `hash request` asks for, in the terms of the merkle code: `length` hashes of the layer
+/// `base_layer` levels above the leaves, from `index`, and `proof_layers` ancestor layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HashSlice {
+    pub base_layer: u32,
+    pub index: u64,
+    pub length: u32,
+    pub proof_layers: u32,
+}
+
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofError {
+    #[error("length {0} is not a power of two that is at least 2")]
+    BadLength(u32),
+    #[error("index {index} is not a multiple of length {length}")]
+    Misaligned { index: u64, length: u32 },
+    #[error("base layer {base} is not below the root of a tree of height {height}")]
+    BaseLayerOutOfTree { base: u32, height: u32 },
+    #[error("[{index}, {index} + {length}) is outside the {level_size} nodes of that layer")]
+    OutsideLayer {
+        index: u64,
+        length: u32,
+        level_size: u64,
+    },
+    #[error("{proof_layers} proof layers are more than the {available} above the base layer")]
+    TooManyProofLayers { proof_layers: u32, available: u32 },
+    #[error("the node at level {level}, index {index} is not known")]
+    Unavailable { level: u32, index: u64 },
+    #[error("the answer has {actual} hashes, expected {expected}")]
+    WrongHashCount { expected: usize, actual: usize },
+    #[error("the proof does not reach the root: {proof_layers} proof layers, {needed} are needed")]
+    ProofDoesNotReachRoot { proof_layers: u32, needed: u32 },
+    #[error("the hashes do not belong to the root")]
+    RootMismatch,
+}
+
+/// `ceil(log2(leaf_count))`: the number of levels above the leaves of a tree with this many
+/// real leaves (0 for a single leaf, which is its own root).
+pub fn tree_height(leaf_count: u64) -> u32 {
+    return leaf_count.max(1).next_power_of_two().trailing_zeros();
+}
+
+/// How many real nodes there are in `level` of a tree with `leaf_count` real leaves:
+/// `ceil(leaf_count / 2^level)`.
+pub fn nodes_at_level(leaf_count: u64, level: u32) -> u64 {
+    if level >= 64 {
+        return u64::from(leaf_count > 0);
+    }
+    return leaf_count.div_ceil(1u64 << level);
+}
+
+/// Whether `slice` is a request that can be answered for a tree of `leaf_count` real leaves:
+/// everything libtorrent's `validate_hash_request` checks of the shape (besides its limit
+/// on the length), which is that the slice and its proof lie inside the tree.
+pub fn check_slice(slice: &HashSlice, leaf_count: u64) -> Result<(), ProofError> {
+    if slice.length < 2 || !slice.length.is_power_of_two() {
+        return Err(ProofError::BadLength(slice.length));
+    }
+    if !slice.index.is_multiple_of(u64::from(slice.length)) {
+        return Err(ProofError::Misaligned {
+            index: slice.index,
+            length: slice.length,
+        });
+    }
+    let height = tree_height(leaf_count);
+    if slice.base_layer >= height {
+        return Err(ProofError::BaseLayerOutOfTree {
+            base: slice.base_layer,
+            height,
+        });
+    }
+    // The width of the padded tree at the base layer.
+    let level_size = 1u64 << (height - slice.base_layer);
+    if slice.index >= level_size || slice.index + u64::from(slice.length) > level_size {
+        return Err(ProofError::OutsideLayer {
+            index: slice.index,
+            length: slice.length,
+            level_size,
+        });
+    }
+    let available = height - slice.base_layer;
+    if slice.proof_layers >= available {
+        return Err(ProofError::TooManyProofLayers {
+            proof_layers: slice.proof_layers,
+            available,
+        });
+    }
+    return Ok(());
+}
+
+/// The number of uncle hashes of an answer: `max(0, proof_layers - (log2(length) - 1))`.
+pub fn uncle_count(length: u32, proof_layers: u32) -> u32 {
+    return proof_layers.saturating_sub(length.trailing_zeros().saturating_sub(1));
+}
+
+/// The hashes that answer `slice`, for a tree of `leaf_count` real leaves: the `length` hashes of
+/// the base layer, then the uncles from the lowest layer to the one nearest the root.
+///
+/// `node(level, index)` gives a real node of the tree (a node with `index <
+/// nodes_at_level(leaf_count, level)`, padding included inside it), or `None` if the caller
+/// can't tell. Nodes past the end of a level are padding and are never asked for.
+///
+/// The uncle at relative layer `i` (counted from the base layer) is the sibling of the
+/// ancestor of the first requested node, from the layer that `length` implies (`i =
+/// log2(length)`) up to `i = proof_layers`.
+pub fn hashes_for_slice(
+    slice: &HashSlice,
+    leaf_count: u64,
+    mut node: impl FnMut(u32, u64) -> Option<Hash>,
+) -> Result<Vec<Hash>, ProofError> {
+    check_slice(slice, leaf_count)?;
+    let mut get = |level: u32, index: u64| -> Result<Hash, ProofError> {
+        if index >= nodes_at_level(leaf_count, level) {
+            return Ok(pad_hash(level));
+        }
+        return node(level, index).ok_or(ProofError::Unavailable { level, index });
+    };
+    let uncles = uncle_count(slice.length, slice.proof_layers) as usize;
+    let mut hashes = Vec::with_capacity(slice.length as usize + uncles);
+    for index in slice.index..slice.index + u64::from(slice.length) {
+        hashes.push(get(slice.base_layer, index)?);
+    }
+    let implied = slice.length.trailing_zeros();
+    for relative in implied..=slice.proof_layers {
+        let sibling = (slice.index >> relative) ^ 1;
+        hashes.push(get(slice.base_layer + relative, sibling)?);
+    }
+    debug_assert_eq!(hashes.len(), slice.length as usize + uncles);
+    return Ok(hashes);
+}
+
+/// Check the answer to `slice` against the `pieces root` of the file, whose tree has
+/// `leaf_count` real leaves. `hashes` are the base-layer hashes followed by the uncles, as
+/// [`hashes_for_slice`] makes them.
+///
+/// The proof has to reach the root: `proof_layers` must be the most the tree allows
+/// (`height - base_layer - 1`), so the root follows from the hashes alone.
+pub fn verify_slice(
+    slice: &HashSlice,
+    leaf_count: u64,
+    hashes: &[Hash],
+    root: &Hash,
+) -> Result<(), ProofError> {
+    check_slice(slice, leaf_count)?;
+    let height = tree_height(leaf_count);
+    let needed = height - slice.base_layer - 1;
+    if slice.proof_layers != needed {
+        return Err(ProofError::ProofDoesNotReachRoot {
+            proof_layers: slice.proof_layers,
+            needed,
+        });
+    }
+    let expected = slice.length as usize + uncle_count(slice.length, slice.proof_layers) as usize;
+    if hashes.len() != expected {
+        return Err(ProofError::WrongHashCount {
+            expected,
+            actual: hashes.len(),
+        });
+    }
+    let (base, uncles) = hashes.split_at(slice.length as usize);
+    let mut current: Vec<Hash> = base.to_vec();
+    while current.len() > 1 {
+        current = current
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[left, right]| hash_pair(left, right))
+            .collect();
+    }
+    let mut node = current[0];
+    let mut position = slice.index >> slice.length.trailing_zeros();
+    for uncle in uncles {
+        node = if position.is_multiple_of(2) {
+            hash_pair(&node, uncle)
+        } else {
+            hash_pair(uncle, &node)
+        };
+        position >>= 1;
+    }
+    if &node != root {
+        return Err(ProofError::RootMismatch);
+    }
+    return Ok(());
+}
+
+/// The root of a subtree of `2^height` leaves that starts with `leaves` (fewer than that
+/// many are padded with zero leaves): the node `level = height` that covers them.
+pub fn subtree_root(leaves: &[Hash], height: u32) -> Hash {
+    if leaves.is_empty() {
+        return pad_hash(height);
+    }
+    let mut nodes = leaves.to_vec();
+    for level in 0..height {
+        if nodes.len() % 2 == 1 {
+            nodes.push(pad_hash(level));
+        }
+        nodes = nodes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[left, right]| hash_pair(left, right))
+            .collect();
+    }
+    return nodes[0];
+}
+
+/// All the levels above a piece layer, up to the root, so that any node of a file's tree at or
+/// above the piece layer can be read in constant time. A file with the layer of `n` pieces has
+/// `n` hashes at `level = piece_height`, `ceil(n / 2)` above, down to the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerTree {
+    piece_height: u32,
+    /// `levels[0]` is the piece layer, `levels[k]` the nodes `k` levels above it.
+    levels: Vec<Vec<Hash>>,
+}
+
+impl LayerTree {
+    /// `layer` is the piece layer of a file, `piece_len` the piece length.
+    pub fn new(layer: &[Hash], piece_len: u64) -> Result<Self, MerkleError> {
+        let piece_height = piece_height(piece_len)?;
+        let mut levels = vec![layer.to_vec()];
+        let mut height = piece_height;
+        while levels.last().is_some_and(|level| level.len() > 1) {
+            let below = levels.last().expect("just checked");
+            let mut nodes = Vec::with_capacity(below.len().div_ceil(2));
+            for pair in below.chunks(2) {
+                let right = pair.get(1).copied().unwrap_or_else(|| pad_hash(height));
+                nodes.push(hash_pair(&pair[0], &right));
+            }
+            levels.push(nodes);
+            height += 1;
+        }
+        return Ok(Self {
+            piece_height,
+            levels,
+        });
+    }
+
+    /// The node at `level` (counted from the leaves, so at least the height of a piece) and
+    /// `index`, if it is a real node of the tree.
+    pub fn node(&self, level: u32, index: u64) -> Option<Hash> {
+        let relative = level.checked_sub(self.piece_height)? as usize;
+        return self
+            .levels
+            .get(relative)?
+            .get(usize::try_from(index).ok()?)
+            .copied();
+    }
+
+    /// The root of the tree: the file's `pieces root`.
+    pub fn root(&self) -> Hash {
+        return self
+            .levels
+            .last()
+            .and_then(|l| l.first())
+            .copied()
+            .unwrap_or(ZERO_HASH);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +735,392 @@ mod tests {
                 }
             }
         }
+    }
+
+    // --- proofs ---------------------------------------------------------------------------
+
+    /// The whole padded tree of `leaves` the slow way: `tree[level][index]`, padding with zero
+    /// hashes at the leaves and nothing else. Independent of `pad_hash`.
+    fn naive_tree(leaves: &[Hash]) -> Vec<Vec<Hash>> {
+        let mut level = leaves.to_vec();
+        level.resize(leaves.len().next_power_of_two(), ZERO_HASH);
+        let mut tree = vec![level];
+        while tree.last().unwrap().len() > 1 {
+            let next = tree
+                .last()
+                .unwrap()
+                .chunks(2)
+                .map(|pair| hash_pair(&pair[0], &pair[1]))
+                .collect();
+            tree.push(next);
+        }
+        return tree;
+    }
+
+    /// A file with `pieces` pieces of `piece_len` (the last one a single byte short of full when
+    /// `partial`), its leaves, its tree and root.
+    fn file_with_pieces(
+        pieces: usize,
+        piece_len: u64,
+        partial: bool,
+    ) -> (Vec<Hash>, Vec<Vec<Hash>>) {
+        let len = (pieces as u64 - 1) * piece_len + if partial { 777 } else { piece_len };
+        // Every leaf different, so that swapping two subtrees is always noticed.
+        let blocks = len.div_ceil(BLOCK_SIZE as u64);
+        let leaves: Vec<Hash> = (0..blocks).map(|i| sha256(&i.to_be_bytes())).collect();
+        let tree = naive_tree(&leaves);
+        return (leaves, tree);
+    }
+
+    fn slice(base: u32, index: u64, length: u32, proof_layers: u32) -> HashSlice {
+        return HashSlice {
+            base_layer: base,
+            index,
+            length,
+            proof_layers,
+        };
+    }
+
+    /// What the answer to `slice` has to be, read off the naive tree.
+    fn expected_answer(tree: &[Vec<Hash>], s: &HashSlice) -> Vec<Hash> {
+        let mut out: Vec<Hash> = (s.index..s.index + u64::from(s.length))
+            .map(|i| tree[s.base_layer as usize][i as usize])
+            .collect();
+        for relative in s.length.trailing_zeros()..=s.proof_layers {
+            let level = (s.base_layer + relative) as usize;
+            out.push(tree[level][((s.index >> relative) ^ 1) as usize]);
+        }
+        return out;
+    }
+
+    #[test]
+    fn heights_and_level_sizes() {
+        assert_eq!(tree_height(1), 0);
+        assert_eq!(tree_height(2), 1);
+        assert_eq!(tree_height(3), 2);
+        assert_eq!(tree_height(4), 2);
+        assert_eq!(tree_height(5), 3);
+        assert_eq!(tree_height(600), 10);
+        assert_eq!(tree_height(1024), 10);
+        assert_eq!(tree_height(1025), 11);
+        assert_eq!(nodes_at_level(5, 0), 5);
+        assert_eq!(nodes_at_level(5, 1), 3);
+        assert_eq!(nodes_at_level(5, 2), 2);
+        assert_eq!(nodes_at_level(5, 3), 1);
+        assert_eq!(nodes_at_level(8, 3), 1);
+        assert_eq!(uncle_count(2, 0), 0);
+        assert_eq!(uncle_count(2, 3), 3);
+        assert_eq!(uncle_count(4, 1), 0);
+        assert_eq!(uncle_count(4, 4), 3);
+        assert_eq!(uncle_count(512, 8), 0);
+        assert_eq!(uncle_count(512, 12), 4);
+    }
+
+    #[test]
+    fn answers_match_the_naive_tree_for_every_valid_slice() {
+        // Pieces of 1 (leaf layer = piece layer), 2 and 4 blocks, and counts of pieces around
+        // the interesting sizes, both with a short and with a full last piece.
+        for piece_len in [16384u64, 32768, 65536] {
+            for pieces in [2usize, 3, 4, 5, 7, 8, 17, 33] {
+                for partial in [false, true] {
+                    let (leaves, tree) = file_with_pieces(pieces, piece_len, partial);
+                    let height = tree_height(leaves.len() as u64);
+                    let ph = piece_height(piece_len).unwrap();
+                    let root = tree.last().unwrap()[0];
+                    for base in [0, ph] {
+                        let level_size = 1u64 << (height - base);
+                        let mut length = 2u32;
+                        while u64::from(length) <= level_size {
+                            for index in (0..level_size).step_by(length as usize) {
+                                for proof_layers in 0..height - base {
+                                    let s = slice(base, index, length, proof_layers);
+                                    let mut asked = Vec::new();
+                                    let got = hashes_for_slice(&s, leaves.len() as u64, |l, i| {
+                                        asked.push((l, i));
+                                        return Some(tree[l as usize][i as usize]);
+                                    })
+                                    .unwrap_or_else(|e| panic!("{s:?}: {e}"));
+                                    assert_eq!(got, expected_answer(&tree, &s), "{s:?}");
+                                    // Only real nodes are asked for; padding is never read.
+                                    for (level, i) in asked {
+                                        assert!(
+                                            i < nodes_at_level(leaves.len() as u64, level),
+                                            "{s:?} asked for padding {level}/{i}"
+                                        );
+                                    }
+                                    if proof_layers == height - base - 1 {
+                                        verify_slice(&s, leaves.len() as u64, &got, &root)
+                                            .unwrap_or_else(|e| panic!("{s:?}: {e}"));
+                                    }
+                                }
+                            }
+                            length *= 2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sizes_libtorrent_uses_round_trip() {
+        // 1, 2, 3, 5, 17 and 600 pieces of 64 KiB; the requests are what libtorrent's
+        // `pick_hashes` makes: the piece layer in aligned runs of up to 512 (padded to a power
+        // of two), and the leaves of one piece, each with the proof up to the root.
+        for pieces in [2usize, 3, 5, 17, 600] {
+            let piece_len = 65536u64;
+            let (leaves, tree) = file_with_pieces(pieces, piece_len, true);
+            let count = leaves.len() as u64;
+            let height = tree_height(count);
+            let ph = piece_height(piece_len).unwrap();
+            let root = tree.last().unwrap()[0];
+            let width = 1u64 << (height - ph);
+            let length = width.min(512) as u32;
+            for index in (0..width).step_by(length as usize) {
+                let s = slice(ph, index, length, height - ph - 1);
+                let hashes =
+                    hashes_for_slice(&s, count, |l, i| Some(tree[l as usize][i as usize])).unwrap();
+                assert_eq!(
+                    hashes.len(),
+                    length as usize + uncle_count(length, s.proof_layers) as usize
+                );
+                verify_slice(&s, count, &hashes, &root).unwrap();
+            }
+            // Leaves of a piece, with proof layers all the way up.
+            for piece in 0..width {
+                let s = slice(0, piece * 4, 4, height - 1);
+                let hashes =
+                    hashes_for_slice(&s, count, |l, i| Some(tree[l as usize][i as usize])).unwrap();
+                verify_slice(&s, count, &hashes, &root).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn requests_at_the_end_of_a_file_pad_with_zero_and_pad_hashes() {
+        // 5 pieces of 4 blocks and a 1-block tail: 17 leaves, padded to 32.
+        let (leaves, tree) = file_with_pieces(5, 65536, true);
+        let count = leaves.len() as u64;
+        assert_eq!(count, 17);
+        // Leaf layer, the last 4 hashes of the first 32: leaf 16 is real, 17..20 are padding.
+        let s = slice(0, 16, 4, 4);
+        let got = hashes_for_slice(&s, count, |l, i| Some(tree[l as usize][i as usize])).unwrap();
+        assert_eq!(got[0], leaves[16]);
+        assert_eq!(&got[1..4], &[ZERO_HASH; 3]);
+        // The three uncles above it: two padding subtrees (of 4 and of 8 leaves), then the
+        // real node that covers the first 16 leaves.
+        assert_eq!(got.len(), 4 + 3);
+        assert_eq!(got[4], pad_hash(2));
+        assert_eq!(got[5], pad_hash(3));
+        assert_eq!(got[6], tree[4][0]);
+        // Piece layer: 5 real pieces in a layer of 8.
+        let ph = 2;
+        let s = slice(ph, 4, 4, 2);
+        let got = hashes_for_slice(&s, count, |l, i| Some(tree[l as usize][i as usize])).unwrap();
+        assert_eq!(got.len(), 4 + 1);
+        assert_eq!(got[0], tree[2][4]);
+        assert_eq!(&got[1..4], &[pad_hash(2); 3]);
+        assert_eq!(got[4], tree[4][0]);
+        let root = tree.last().unwrap()[0];
+        verify_slice(&s, count, &got, &root).unwrap();
+    }
+
+    #[test]
+    fn unknown_nodes_are_reported() {
+        let (leaves, tree) = file_with_pieces(4, 65536, false);
+        let s = slice(0, 0, 4, 3);
+        let err = hashes_for_slice(&s, leaves.len() as u64, |l, i| {
+            // The tree above the piece layer is known, the leaves are not.
+            return (l >= 2).then(|| tree[l as usize][i as usize]);
+        })
+        .unwrap_err();
+        assert_eq!(err, ProofError::Unavailable { level: 0, index: 0 });
+    }
+
+    #[test]
+    fn invalid_slices_are_refused() {
+        // 600 blocks: height 10.
+        let count = 600u64;
+        let check = |s: HashSlice| check_slice(&s, count);
+        assert_eq!(check(slice(0, 0, 2, 0)), Ok(()));
+        assert_eq!(check(slice(0, 1022, 2, 8)), Ok(()));
+        assert_eq!(check(slice(2, 0, 256, 7)), Ok(()));
+        assert_eq!(check(slice(0, 0, 3, 0)), Err(ProofError::BadLength(3)));
+        assert_eq!(check(slice(0, 0, 1, 0)), Err(ProofError::BadLength(1)));
+        assert_eq!(check(slice(0, 0, 0, 0)), Err(ProofError::BadLength(0)));
+        assert_eq!(
+            check(slice(0, 1, 2, 0)),
+            Err(ProofError::Misaligned {
+                index: 1,
+                length: 2
+            })
+        );
+        assert_eq!(
+            check(slice(10, 0, 2, 0)),
+            Err(ProofError::BaseLayerOutOfTree {
+                base: 10,
+                height: 10
+            })
+        );
+        assert!(matches!(
+            check(slice(0, 1024, 2, 0)),
+            Err(ProofError::OutsideLayer { .. })
+        ));
+        assert!(matches!(
+            check(slice(1, 512, 2, 0)),
+            Err(ProofError::OutsideLayer { .. })
+        ));
+        assert!(matches!(
+            check(slice(0, 0, 2048, 0)),
+            Err(ProofError::OutsideLayer { .. })
+        ));
+        // At most height - base - 1 proof layers.
+        assert_eq!(check(slice(0, 0, 2, 9)), Ok(()));
+        assert_eq!(
+            check(slice(0, 0, 2, 10)),
+            Err(ProofError::TooManyProofLayers {
+                proof_layers: 10,
+                available: 10
+            })
+        );
+        assert_eq!(
+            check(slice(3, 0, 2, 7)),
+            Err(ProofError::TooManyProofLayers {
+                proof_layers: 7,
+                available: 7
+            })
+        );
+        // A single block has no layer to ask for.
+        assert!(matches!(
+            check_slice(&slice(0, 0, 2, 0), 1),
+            Err(ProofError::BaseLayerOutOfTree { .. })
+        ));
+    }
+
+    #[test]
+    fn tampering_with_any_hash_fails_verification() {
+        for pieces in [2usize, 5, 17] {
+            let (leaves, tree) = file_with_pieces(pieces, 32768, true);
+            let count = leaves.len() as u64;
+            let height = tree_height(count);
+            let root = tree.last().unwrap()[0];
+            for (base, length) in [(0u32, 2u32), (0, 4), (1, 2), (1, 4)] {
+                if base + length.trailing_zeros() >= height {
+                    continue;
+                }
+                let s = slice(base, 0, length, height - base - 1);
+                let good =
+                    hashes_for_slice(&s, count, |l, i| Some(tree[l as usize][i as usize])).unwrap();
+                verify_slice(&s, count, &good, &root).unwrap();
+                for at in 0..good.len() {
+                    for bit in [0usize, 100, 255] {
+                        let mut bad = good.clone();
+                        bad[at][bit / 8] ^= 1 << (bit % 8);
+                        assert_eq!(
+                            verify_slice(&s, count, &bad, &root),
+                            Err(ProofError::RootMismatch),
+                            "pieces {pieces}, {s:?}, hash {at}"
+                        );
+                    }
+                }
+                // The right hashes for the wrong place or the wrong root.
+                let mut wrong_root = root;
+                wrong_root[0] ^= 1;
+                assert_eq!(
+                    verify_slice(&s, count, &good, &wrong_root),
+                    Err(ProofError::RootMismatch)
+                );
+                if length as u64 <= (1 << (height - base)) / 2 {
+                    let moved = slice(base, u64::from(length), length, s.proof_layers);
+                    assert_eq!(
+                        verify_slice(&moved, count, &good, &root),
+                        Err(ProofError::RootMismatch)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn answers_of_the_wrong_size_or_without_a_full_proof_are_refused() {
+        let (leaves, tree) = file_with_pieces(8, 65536, false);
+        let count = leaves.len() as u64;
+        let height = tree_height(count);
+        assert_eq!(height, 5);
+        let root = tree.last().unwrap()[0];
+        let s = slice(2, 0, 4, height - 2 - 1);
+        let good = hashes_for_slice(&s, count, |l, i| Some(tree[l as usize][i as usize])).unwrap();
+        verify_slice(&s, count, &good, &root).unwrap();
+        for len in [0, 3, good.len() - 1, good.len() + 1] {
+            let mut hashes = good.clone();
+            hashes.resize(len, ZERO_HASH);
+            assert_eq!(
+                verify_slice(&s, count, &hashes, &root),
+                Err(ProofError::WrongHashCount {
+                    expected: good.len(),
+                    actual: len
+                })
+            );
+        }
+        // Fewer proof layers than the root needs can't be checked against the root alone.
+        let short = slice(2, 0, 4, 1);
+        let hashes =
+            hashes_for_slice(&short, count, |l, i| Some(tree[l as usize][i as usize])).unwrap();
+        assert_eq!(
+            verify_slice(&short, count, &hashes, &root),
+            Err(ProofError::ProofDoesNotReachRoot {
+                proof_layers: 1,
+                needed: 2
+            })
+        );
+    }
+
+    #[test]
+    fn layer_tree_serves_the_levels_above_the_piece_layer() {
+        for pieces in [2usize, 3, 5, 17, 600] {
+            let piece_len = 32768u64;
+            let (leaves, tree) = file_with_pieces(pieces, piece_len, true);
+            let layer = piece_layer_from_leaves(&leaves, piece_len).unwrap();
+            let layer_tree = LayerTree::new(&layer, piece_len).unwrap();
+            let count = leaves.len() as u64;
+            let ph = piece_height(piece_len).unwrap();
+            assert_eq!(layer_tree.root(), tree.last().unwrap()[0]);
+            assert_eq!(
+                layer_tree.root(),
+                root_from_piece_layer(&layer, (pieces as u64 - 1) * piece_len + 777, piece_len)
+                    .unwrap()
+            );
+            for level in ph..=tree_height(count) {
+                for index in 0..nodes_at_level(count, level) {
+                    assert_eq!(
+                        layer_tree.node(level, index),
+                        Some(tree[level as usize][index as usize]),
+                        "{pieces} pieces, {level}/{index}"
+                    );
+                }
+                // Only real nodes.
+                assert_eq!(layer_tree.node(level, nodes_at_level(count, level)), None);
+            }
+            assert_eq!(layer_tree.node(ph - 1, 0), None);
+            // It answers the requests for the piece layer.
+            let height = tree_height(count);
+            let width = 1u64 << (height - ph);
+            let length = width.min(512) as u32;
+            let s = slice(ph, 0, length, height - ph - 1);
+            let from_tree = hashes_for_slice(&s, count, |l, i| layer_tree.node(l, i)).unwrap();
+            assert_eq!(from_tree, expected_answer(&tree, &s));
+        }
+    }
+
+    #[test]
+    fn subtree_roots_pad_with_zero_leaves() {
+        let (leaves, tree) = file_with_pieces(3, 65536, true);
+        // 4 leaves per piece: the pieces.
+        assert_eq!(subtree_root(&leaves[0..4], 2), tree[2][0]);
+        assert_eq!(subtree_root(&leaves[0..2], 1), tree[1][0]);
+        assert_eq!(subtree_root(&leaves[8..9], 2), tree[2][2]);
+        assert_eq!(subtree_root(&leaves[8..9], 0), leaves[8]);
+        assert_eq!(subtree_root(&[], 3), pad_hash(3));
+        assert_eq!(subtree_root(&leaves[8..9], 3), tree[3][1]);
     }
 }

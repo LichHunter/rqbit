@@ -8,6 +8,7 @@ mod double_buf;
 pub mod extended;
 #[cfg(any(feature = "sha1-crypto-hash", feature = "sha1-ring"))]
 mod fast;
+mod hashes;
 
 use std::hint::unreachable_unchecked;
 
@@ -22,6 +23,10 @@ use serde_derive::{Deserialize, Serialize};
 pub use crate::double_buf::DoubleBufHelper;
 #[cfg(any(feature = "sha1-crypto-hash", feature = "sha1-ring"))]
 pub use crate::fast::allowed_fast_set;
+pub use crate::hashes::{
+    HASH_REQUEST_LEN, Hash, HashRequest, HashRequestError, Hashes, HashesError,
+    MAX_HASH_REQUEST_LENGTH, MAX_HASHES_PER_MESSAGE, MAX_PROOF_LAYERS,
+};
 
 use self::extended::ExtendedMessage;
 
@@ -31,13 +36,20 @@ const PREAMBLE_LEN: usize = INTEGER_LEN + MSGID_LEN;
 const PIECE_MESSAGE_PREAMBLE_LEN: usize = PREAMBLE_LEN + INTEGER_LEN * 2;
 pub const PIECE_MESSAGE_DEFAULT_LEN: usize = PIECE_MESSAGE_PREAMBLE_LEN + CHUNK_SIZE as usize;
 
-// extended message ut_metadata request is the largest known message.
+// extended message ut_metadata request is the largest known message, apart from the BEP 52
+// `hashes` message, which carries up to 512 hashes of the base layer and the uncles.
 const MAX_MSG_LEN_LEN_JUST_IN_CASE_EXTRA: usize = 64;
-pub const MAX_MSG_LEN: usize = PREAMBLE_LEN
+const MAX_EXTENDED_MSG_LEN: usize = PREAMBLE_LEN
     + 1
     + b"d8:msg_typei1e5:piecei42e10:total_sizei16384ee".len()
     + CHUNK_SIZE as usize
     + MAX_MSG_LEN_LEN_JUST_IN_CASE_EXTRA;
+const MAX_HASHES_MSG_LEN: usize = PREAMBLE_LEN + HASH_REQUEST_LEN + 32 * MAX_HASHES_PER_MESSAGE;
+pub const MAX_MSG_LEN: usize = if MAX_EXTENDED_MSG_LEN > MAX_HASHES_MSG_LEN {
+    MAX_EXTENDED_MSG_LEN
+} else {
+    MAX_HASHES_MSG_LEN
+};
 
 const PSTR_BT1: &str = "BitTorrent protocol";
 
@@ -59,6 +71,9 @@ const MSGID_HAVE_NONE: MsgId = 15;
 const MSGID_REJECT_REQUEST: MsgId = 16;
 const MSGID_ALLOWED_FAST: MsgId = 17;
 const MSGID_EXTENDED: MsgId = 20;
+const MSGID_HASH_REQUEST: MsgId = 21;
+const MSGID_HASHES: MsgId = 22;
+const MSGID_HASH_REJECT: MsgId = 23;
 
 pub const EXTENDED_UT_METADATA_KEY: &[u8] = b"ut_metadata";
 pub const MY_EXTENDED_UT_METADATA: u8 = 3;
@@ -87,6 +102,9 @@ impl MsgIdDebug {
             MSGID_REJECT_REQUEST => "reject_request",
             MSGID_ALLOWED_FAST => "allowed_fast",
             MSGID_EXTENDED => "extended",
+            MSGID_HASH_REQUEST => "hash_request",
+            MSGID_HASHES => "hashes",
+            MSGID_HASH_REJECT => "hash_reject",
             _ => return None,
         };
         Some(n)
@@ -135,6 +153,8 @@ pub enum MessageDeserializeError {
         expected_size: u32,
         received_size: u32,
     },
+    #[error("invalid hashes message: {0}")]
+    InvalidHashes(#[from] HashRequestError),
     #[error("pstr doesn't match {PSTR_BT1:?}")]
     HandshakePstrWrongContent,
     #[error("pstr should be 19 bytes long but got {0}")]
@@ -251,6 +271,12 @@ pub enum Message<'a> {
     HaveNone,
     RejectRequest(Request),
     AllowedFast(u32),
+    /// BEP 52: ask for a slice of a file's merkle tree.
+    HashRequest(HashRequest),
+    /// BEP 52: the answer to a hash request.
+    Hashes(Hashes<ByteBuf<'a>>),
+    /// BEP 52: the peer will not answer a hash request.
+    HashReject(HashRequest),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -388,6 +414,26 @@ impl Message<'_> {
                 write_preamble!(msg_len as u32, MSGID_EXTENDED);
                 Ok(PREAMBLE_LEN + msg_len)
             }
+            Message::HashRequest(request) | Message::HashReject(request) => {
+                const TOTAL_LEN: usize = PREAMBLE_LEN + HASH_REQUEST_LEN;
+                check_len!(TOTAL_LEN);
+                let msg_id = if matches!(self, Message::HashRequest(..)) {
+                    MSGID_HASH_REQUEST
+                } else {
+                    MSGID_HASH_REJECT
+                };
+                write_preamble!(HASH_REQUEST_LEN as u32, msg_id);
+                request.serialize_unchecked_len(&mut out[PREAMBLE_LEN..]);
+                return Ok(TOTAL_LEN);
+            }
+            Message::Hashes(hashes) => {
+                let payload_len = HASH_REQUEST_LEN + hashes.hash_count() * 32;
+                let total_len = PREAMBLE_LEN + payload_len;
+                check_len!(total_len);
+                write_preamble!(payload_len as u32, MSGID_HASHES);
+                hashes.serialize_unchecked_len(&mut out[PREAMBLE_LEN..]);
+                return Ok(total_len);
+            }
         }
     }
 }
@@ -434,6 +480,24 @@ impl Message<'_> {
                     return Err(MessageDeserializeError::IncorrectMsgLen {
                         received: len_prefix - 1,
                         expected: $expected,
+                        msg_id: MsgIdDebug(msg_id),
+                    });
+                }
+            }};
+        }
+
+        // Like `check_msg_len!`, for expected lengths that are computed (as `usize`).
+        macro_rules! check_computed_msg_len {
+            ($expected:expr, $min:expr) => {{
+                let expected: usize = $expected;
+                if (if $min {
+                    msg_len < expected
+                } else {
+                    msg_len != expected
+                }) {
+                    return Err(MessageDeserializeError::IncorrectMsgLen {
+                        received: len_prefix - 1,
+                        expected: expected as u32,
                         msg_id: MsgIdDebug(msg_id),
                     });
                 }
@@ -541,6 +605,27 @@ impl Message<'_> {
                 Message::Extended(ExtendedMessage::deserialize(buf.with_max_len(msg_len))?),
                 PREAMBLE_LEN + msg_len,
             )),
+            MSGID_HASH_REQUEST | MSGID_HASH_REJECT => {
+                check_computed_msg_len!(HASH_REQUEST_LEN, false);
+                let request = HashRequest::from_bytes(&buf.consume::<HASH_REQUEST_LEN>().unwrap());
+                let message = if msg_id == MSGID_HASH_REQUEST {
+                    Message::HashRequest(request)
+                } else {
+                    Message::HashReject(request)
+                };
+                return Ok((message, total_len));
+            }
+            MSGID_HASHES => {
+                check_computed_msg_len!(HASH_REQUEST_LEN, true);
+                let request = HashRequest::from_bytes(&buf.consume::<HASH_REQUEST_LEN>().unwrap());
+                request.validate()?;
+                check_computed_msg_len!(HASH_REQUEST_LEN + request.hash_count() * 32, false);
+                let (data_0, data_1) = buf.consume_variable(request.hash_count() * 32).unwrap();
+                return Ok((
+                    Message::Hashes(Hashes::from_parts(request, data_0, data_1)),
+                    total_len,
+                ));
+            }
             msg_id => Err(MessageDeserializeError::UnsupportedMessageId(msg_id)),
         }
     }
@@ -598,6 +683,12 @@ impl Handshake {
 
     pub fn supports_dht(&self) -> bool {
         return self.reserved & 0x01 != 0;
+    }
+
+    /// BEP 52: the peer sets the 4th most significant bit of the last reserved byte (`0x10` of
+    /// `reserved[7]`) if it speaks v2, and so understands the hash messages.
+    pub fn supports_v2(&self) -> bool {
+        return self.reserved & 0x10 != 0;
     }
 
     #[must_use]
@@ -866,6 +957,36 @@ mod tests {
         assert!(decoded.supports_fast());
         assert_eq!(decoded, fast);
         assert_eq!(decoded.with_fast(false), legacy);
+    }
+
+    #[test]
+    fn test_v2_bit_is_the_4th_most_significant_bit_of_the_last_reserved_byte() {
+        let info_hash = Id20::new([0xaa; 20]);
+        let peer_id = Id20::new([0xbb; 20]);
+        let ours = Handshake::new(info_hash, peer_id);
+        // We do not claim to speak v2 (yet).
+        assert!(!ours.supports_v2());
+        let mut wire = [0u8; 68];
+        assert_eq!(ours.serialize_unchecked_len(&mut wire), 68);
+        assert_eq!(wire[27] & 0x10, 0);
+        // What a v2 peer sends: the bit set in the last reserved byte.
+        wire[27] |= 0x10;
+        let (decoded, _) = Handshake::deserialize(&wire).unwrap();
+        assert!(decoded.supports_v2());
+        assert_eq!(decoded.reserved & 0xff, 0x10);
+        assert!(
+            decoded.supports_extended(),
+            "the extension bit is unrelated"
+        );
+        // Neighbouring bits of that byte are not it.
+        for bit in [0x01u8, 0x04, 0x08, 0x20, 0x40, 0x80] {
+            let mut wire = wire;
+            wire[27] = bit;
+            assert!(
+                !Handshake::deserialize(&wire).unwrap().0.supports_v2(),
+                "{bit:#x}"
+            );
+        }
     }
 
     #[test]

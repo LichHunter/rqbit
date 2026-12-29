@@ -113,7 +113,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .unwrap_or_default();
         let q = "INSERT INTO torrents (id, info_hash, info_hash_v2, torrent_bytes, trackers, output_folder, only_files, is_paused)
         VALUES($1, $2, $3, $4, $5, $6, $7, $8)
-        ON CONFLICT(id) DO NOTHING";
+        ON CONFLICT(id) DO UPDATE SET torrent_bytes = EXCLUDED.torrent_bytes";
         sqlx::query(q)
             .bind::<i32>(id.try_into()?)
             .bind(&torrent.info_hash().0[..])

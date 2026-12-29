@@ -2,7 +2,8 @@
 
 //! BEP 52 slice 1: versioned identity. A `.torrent` that declares `meta version` 2 next to the v1
 //! fields is a hybrid: one info dict, two hashes. A v2-only torrent with all of its piece layers is
-//! accepted (slice 3), one without them or a `btmh`-only magnet is refused.
+//! accepted (slice 3), one without them is accepted too and fetches them from peers (slice 4), a
+//! `btmh`-only magnet is refused.
 //!
 //! The hybrids built here have a valid v2 half (slice 2 validates it): a `file tree` with the
 //! real `pieces root`, and the matching `piece layers`.
@@ -33,8 +34,6 @@ const DEADLINE: Duration = Duration::from_secs(15);
 const PIECE_LENGTH: usize = 16384;
 const METADATA_PIECE_SIZE: usize = 16 * 1024;
 const V2_ONLY_MESSAGE: &str = "v2-only magnet links are not supported yet";
-const MISSING_LAYERS_MESSAGE: &str =
-    "missing piece layers; fetching them from peers is not supported yet";
 
 fn sha1(bytes: &[u8]) -> [u8; 20] {
     let mut digest = sha1w::Sha1::new();
@@ -478,7 +477,7 @@ async fn v2_only_torrent_file_with_all_piece_layers_is_accepted() -> Result<()> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_only_torrent_file_without_piece_layers_is_refused() -> Result<()> {
+async fn v2_only_torrent_file_without_piece_layers_is_accepted() -> Result<()> {
     let session = TestSession::new().await?;
     let torrent = IdentityTorrent::new("v2-only-no-layers.bin", 6, Kind::V2Only);
     // The same torrent, without its `piece layers` entry.
@@ -489,13 +488,16 @@ async fn v2_only_torrent_file_without_piece_layers_is_refused() -> Result<()> {
         .context("the torrent has piece layers")?;
     let mut bytes = torrent.torrent[..at].to_vec();
     bytes.push(b'e');
-    let error = match session.add(AddTorrent::from_bytes(bytes)).await {
-        Ok(_) => anyhow::bail!("a v2-only torrent without piece layers must be refused"),
-        Err(error) => error,
+    // The layers are fetched from peers (BEP 52 hash requests), see protocol_phase6_bep52_hashes.
+    let AddTorrentResponse::Added(_, handle) = session.add(AddTorrent::from_bytes(bytes)).await?
+    else {
+        anyhow::bail!("expected the torrent to be added");
     };
-    let text = error_text(&error);
-    assert!(text.contains(MISSING_LAYERS_MESSAGE), "{text}");
-    assert_eq!(session.torrent_count(), 0);
+    assert_eq!(handle.version(), TorrentVersion::V2);
+    assert_eq!(handle.info_hashes(), InfoHashes::from_v2(torrent.v2()));
+    assert_eq!(session.torrent_count(), 1);
+    let complete = handle.with_metadata(|m| m.piece_layers().map(|l| l.is_complete()))?;
+    assert_eq!(complete, Some(false), "the one layer is missing");
     return Ok(());
 }
 
@@ -833,9 +835,9 @@ async fn libtorrent_hybrids_with_empty_files_are_accepted() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn libtorrent_v2_only_torrents_are_accepted_when_the_piece_layers_are_there() -> Result<()> {
-    let session = TestSession::new().await?;
-    // (name, bytes, has all of its piece layers)
+async fn libtorrent_v2_only_torrents_are_accepted_with_or_without_the_piece_layers() -> Result<()> {
+    // (name, bytes, has all of its piece layers). `v2_no_piece_layers` is `v2_only` without its
+    // layers: the same info hash, so each goes to a session of its own.
     let cases: [(&str, &[u8], bool); 3] = [
         ("v2_only", corpus!("v2_only.torrent"), true),
         (
@@ -850,28 +852,20 @@ async fn libtorrent_v2_only_torrents_are_accepted_when_the_piece_layers_are_ther
         ),
     ];
     for (name, bytes, complete) in cases {
-        let result = session.add(AddTorrent::from_bytes(bytes.to_vec())).await;
-        if complete {
-            let handle = result
-                .with_context(|| name.to_owned())?
-                .into_handle()
-                .with_context(|| name.to_owned())?;
-            assert_eq!(handle.version(), TorrentVersion::V2, "{name}");
-        } else {
-            let error = match result {
-                Ok(_) => anyhow::bail!("{name}: must be refused"),
-                Err(error) => error,
-            };
-            let text = error_text(&error);
-            assert!(text.contains(MISSING_LAYERS_MESSAGE), "{name}: {text}");
-            // It is valid, so this isn't an error of its metadata.
-            assert!(
-                error.downcast_ref::<MetaV2Error>().is_none(),
-                "{name}: {text}"
-            );
-        }
+        let session = TestSession::new().await?;
+        let handle = session
+            .add(AddTorrent::from_bytes(bytes.to_vec()))
+            .await
+            .with_context(|| name.to_owned())?
+            .into_handle()
+            .with_context(|| name.to_owned())?;
+        assert_eq!(handle.version(), TorrentVersion::V2, "{name}");
+        // Whatever is missing is fetched from peers.
+        let layers_complete =
+            handle.with_metadata(|m| m.piece_layers().map(|l| l.is_complete()))?;
+        assert_eq!(layers_complete, Some(complete), "{name}");
+        assert_eq!(session.torrent_count(), 1, "{name}");
     }
-    assert_eq!(session.torrent_count(), 2);
     return Ok(());
 }
 

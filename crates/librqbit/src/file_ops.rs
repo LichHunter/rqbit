@@ -2,13 +2,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
 use buffers::ByteBuf;
-use librqbit_core::lengths::{ChunkInfo, UploadRange, ValidPieceIndex};
+use librqbit_core::{
+    lengths::{ChunkInfo, UploadRange, ValidPieceIndex},
+    merkle,
+};
 use peer_binary_protocol::{DoubleBufHelper, Piece};
 use tracing::{debug, trace, warn};
 
 use crate::{
     file_info::FileInfo,
-    piece_verifier::PieceHasher,
+    piece_verifier::{PieceHasher, VerifyError},
     storage::TorrentStorage,
     torrent_state::TorrentMetadata,
     type_aliases::{BF, FileInfos, PeerHandle},
@@ -96,12 +99,19 @@ impl<'a> FileOps<'a> {
 
         for piece_info in self.metadata.lengths().iter_piece_infos() {
             piece_files.clear();
-            let mut computed_hash = self
+            // A v2-only torrent can't check the pieces of a file whose piece layer is not known
+            // yet: they count as missing (and are downloaded again once the layer is fetched).
+            let mut computed_hash = match self
                 .metadata
                 .verifier
-                .hasher(self.metadata.lengths(), piece_info.piece_index)?;
+                .hasher(self.metadata.lengths(), piece_info.piece_index)
+            {
+                Ok(hasher) => Some(hasher),
+                Err(VerifyError::NoLayerHash { .. }) => None,
+                Err(error) => return Err(error.into()),
+            };
             let mut piece_remaining = piece_info.len as usize;
-            let mut some_files_broken = false;
+            let mut some_files_broken = computed_hash.is_none();
             progress.fetch_add(piece_info.len as u64, Ordering::Relaxed);
 
             while piece_remaining > 0 {
@@ -123,18 +133,20 @@ impl<'a> FileOps<'a> {
                 piece_remaining -= to_read_in_file;
                 current_file.mark_processed_bytes(to_read_in_file as u64);
 
-                if current_file.is_broken {
-                    // No need to read: the piece can't be verified without this file's bytes.
+                let Some(hasher) = computed_hash.as_mut().filter(|_| !current_file.is_broken)
+                else {
+                    // No need to read: the piece can't be verified without this file's bytes (or
+                    // without its layer).
                     some_files_broken = true;
                     continue;
-                }
+                };
 
                 if let Err(err) = update_hash_from_file(
                     current_file.index,
                     current_file.fi,
                     pos,
                     self.files,
-                    &mut computed_hash,
+                    hasher,
                     &mut read_buffer,
                     to_read_in_file,
                 ) {
@@ -155,6 +167,9 @@ impl<'a> FileOps<'a> {
                 continue;
             }
 
+            let Some(computed_hash) = computed_hash else {
+                continue;
+            };
             if computed_hash
                 .finish()
                 .with_context(|| format!("error verifying piece {}", piece_info.piece_index))?
@@ -231,6 +246,47 @@ impl<'a> FileOps<'a> {
             absolute_offset, "the piece={} hash does not match", piece_index
         );
         Ok(false)
+    }
+
+    /// The SHA-256 leaves (one per 16 KiB block) of the part of a v2 file that lies in one of its
+    /// pieces, read from disk. `piece_in_file` counts from the first piece of the file.
+    ///
+    /// The caller must have checked that we have this piece.
+    #[allow(clippy::needless_return)]
+    pub fn read_piece_leaves(
+        &self,
+        file: &crate::piece_verifier::V2DataFile,
+        piece_in_file: u32,
+        piece_length: u64,
+    ) -> anyhow::Result<Vec<merkle::Hash>> {
+        let file_idx = self
+            .file_infos
+            .iter()
+            .position(|fi| {
+                !fi.is_virtual() && fi.len == file.len && fi.offset_in_torrent == file.start
+            })
+            .context("the file of the piece is not in the file list")?;
+        let start = u64::from(piece_in_file) * piece_length;
+        anyhow::ensure!(start < file.len, "the piece is past the end of the file");
+        let end = (start + piece_length).min(file.len);
+        let mut buf = vec![0u8; merkle::BLOCK_SIZE];
+        let mut leaves = Vec::with_capacity(
+            usize::try_from((end - start).div_ceil(merkle::BLOCK_SIZE as u64)).unwrap_or(0),
+        );
+        let mut position = start;
+        while position < end {
+            let len = usize::try_from(end - position)
+                .unwrap_or(usize::MAX)
+                .min(merkle::BLOCK_SIZE);
+            self.files
+                .pread_exact(file_idx, position, &mut buf[..len])
+                .with_context(|| {
+                    format!("error reading {len} bytes at {position} of file {file_idx}")
+                })?;
+            leaves.push(merkle::sha256(&buf[..len]));
+            position += len as u64;
+        }
+        return Ok(leaves);
     }
 
     #[allow(clippy::needless_return)]
