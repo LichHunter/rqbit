@@ -360,6 +360,14 @@ pub struct HttpCreateTorrentOptions {
     #[serde(default)]
     trackers: Vec<String>,
     name: Option<String>,
+    #[serde(default)]
+    pad_files: bool,
+    #[serde(default)]
+    file_attributes: bool,
+    #[serde(default)]
+    file_sha1: bool,
+    #[serde(default)]
+    include_symlinks: bool,
 }
 
 pub async fn h_create_torrent(
@@ -384,6 +392,10 @@ pub async fn h_create_torrent(
         name: opts.name.as_deref(),
         trackers: opts.trackers,
         piece_length: None,
+        pad_files: opts.pad_files,
+        file_attributes: opts.file_attributes,
+        file_sha1: opts.file_sha1,
+        include_symlinks: opts.include_symlinks,
     };
 
     let (torrent, handle) = state

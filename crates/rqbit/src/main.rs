@@ -404,6 +404,22 @@ struct ShareOpts {
     #[arg(short = 'n', long)]
     name: Option<String>,
 
+    /// BEP 47: insert padding files so that every file starts on a piece boundary (multi-file torrents only).
+    #[arg(long)]
+    pad_files: bool,
+
+    /// BEP 47: record the executable (Unix) and hidden (leading dot) file attributes.
+    #[arg(long)]
+    file_attributes: bool,
+
+    /// BEP 47: record the SHA-1 of each file's contents.
+    #[arg(long)]
+    file_sha1: bool,
+
+    /// BEP 47: include symlinks that point to a file or directory inside the shared directory. Others are skipped.
+    #[arg(long)]
+    include_symlinks: bool,
+
     /// Tracker URLs to share to (comma separated). Will append these to trackers from RQBIT_TRACKERS_FILENAME.
     #[arg(value_delimiter = ',', num_args = 0..32)]
     trackers: Vec<url::Url>,
@@ -961,6 +977,10 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
                     CreateTorrentOptions {
                         name: share_opts.name.as_deref(),
                         trackers,
+                        pad_files: share_opts.pad_files,
+                        file_attributes: share_opts.file_attributes,
+                        file_sha1: share_opts.file_sha1,
+                        include_symlinks: share_opts.include_symlinks,
                         ..Default::default()
                     },
                 )
