@@ -1,32 +1,166 @@
-use std::net::IpAddr;
+use std::{marker::PhantomData, net::IpAddr};
 
 use buffers::{ByteBuf, ByteBufT};
-use librqbit_core::compact_ip::{CompactIpAddr, CompactIpV4, CompactIpV6};
+use librqbit_core::compact_ip::{
+    Compact, CompactIpAddr, CompactIpV4, CompactIpV6, CompactSerialize,
+};
+use serde::{
+    Deserializer,
+    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
 use serde_derive::{Deserialize, Serialize};
 
 use super::PeerExtendedMessageIds;
 
+/// Visitor behind the `lenient_*` helpers. BEP 10 only requires the handshake dictionary to be
+/// well-formed bencode; a single optional field with an unexpected type or an out-of-range
+/// value must not cost us the whole handshake (and the connection), so such a field is
+/// treated as absent. Nested lists and dictionaries are consumed so that decoding continues
+/// with the next key.
+struct Lenient<T, FromInt, FromBytes> {
+    from_int: FromInt,
+    from_bytes: FromBytes,
+    _out: PhantomData<T>,
+}
+
+impl<'de, T, FromInt, FromBytes> Visitor<'de> for Lenient<T, FromInt, FromBytes>
+where
+    FromInt: FnOnce(i128) -> Option<T>,
+    FromBytes: FnOnce(&'de [u8]) -> Option<T>,
+{
+    type Value = Option<T>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any bencode value")
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        return Ok((self.from_int)(v.into()));
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        return Ok((self.from_int)(v.into()));
+    }
+
+    fn visit_borrowed_bytes<E: serde::de::Error>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+        return Ok((self.from_bytes)(v));
+    }
+
+    fn visit_bytes<E: serde::de::Error>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        return Ok(None);
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        return Ok(None);
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        return Ok(None);
+    }
+}
+
+fn lenient<'de, D, T>(
+    deserializer: D,
+    from_int: impl FnOnce(i128) -> Option<T>,
+    from_bytes: impl FnOnce(&'de [u8]) -> Option<T>,
+) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    return deserializer.deserialize_any(Lenient {
+        from_int,
+        from_bytes,
+        _out: PhantomData,
+    });
+}
+
+/// An optional integer that becomes `None` if it is not an integer or does not fit `T`.
+pub(super) fn lenient_int<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: TryFrom<i128>,
+{
+    return lenient(deserializer, |v| T::try_from(v).ok(), |_| None);
+}
+
+/// An optional compact IP that becomes `None` if it is not a byte string of a valid length.
+fn lenient_compact<'de, D, T>(deserializer: D) -> Result<Option<Compact<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: CompactSerialize,
+{
+    return lenient(deserializer, |_| None, |b| T::from_slice(b).map(Compact));
+}
+
+/// An optional byte string that becomes `None` if it is not a byte string.
+fn lenient_bytes<'de, D, B>(deserializer: D) -> Result<Option<B>, D::Error>
+where
+    D: Deserializer<'de>,
+    B: From<&'de [u8]>,
+{
+    return lenient(deserializer, |_| None, |b| Some(B::from(b)));
+}
+
 #[derive(Deserialize, Serialize, Debug, Default, Eq, PartialEq)]
+#[serde(bound(deserialize = "ByteBuf: From<&'de [u8]>"))]
 pub struct ExtendedHandshake<ByteBuf: ByteBufT> {
     #[serde(default)]
     pub m: PeerExtendedMessageIds,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub p: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient_bytes",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub v: Option<ByteBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient_compact",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub yourip: Option<CompactIpAddr>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient_compact",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ipv6: Option<CompactIpV6>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient_compact",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ipv4: Option<CompactIpV4>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub reqq: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub metadata_size: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub complete_ago: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub upload_only: Option<u32>,
 }
 
@@ -92,7 +226,12 @@ mod tests {
     .as_bytes();
 
     fn decode(bytes: &[u8]) -> ExtendedHandshake<ByteBuf<'_>> {
-        return from_bytes(bytes).unwrap();
+        return from_bytes(bytes).unwrap_or_else(|error| {
+            panic!(
+                "cannot decode {:?}: {error:?}",
+                String::from_utf8_lossy(bytes)
+            )
+        });
     }
 
     #[test]
@@ -274,5 +413,114 @@ mod tests {
 
         state.merge_from(&decode(b"d12:complete_agoi0ee"));
         assert_eq!(state.complete_ago, Some(0));
+    }
+
+    #[test]
+    fn test_malformed_optional_scalar_becomes_none_and_rest_is_kept() {
+        for (fixture, check) in [
+            (
+                b"d1:md6:ut_pexi4ee1:p3:abc4:reqqi250ee".as_slice(),
+                (None, Some(250), None),
+            ),
+            (b"d1:pi-1e4:reqqi250ee", (None, Some(250), None)),
+            (b"d1:pi70000e4:reqqi250ee", (Some(70000), Some(250), None)),
+            (
+                b"d1:pl1:ai1ee4:reqqi250e11:upload_onlyi1ee",
+                (None, Some(250), Some(1)),
+            ),
+            (
+                b"d1:pd1:ai1ee4:reqqi250e11:upload_onlyi1ee",
+                (None, Some(250), Some(1)),
+            ),
+            (
+                b"d4:reqqi1099511627776e11:upload_onlyi1ee",
+                (None, None, Some(1)),
+            ),
+            (b"d4:reqqi-5e11:upload_onlyi1ee", (None, None, Some(1))),
+            (b"d4:reqq3:abc11:upload_onlyi1ee", (None, None, Some(1))),
+            (b"d11:upload_onlyi-1e4:reqqi7ee", (None, Some(7), None)),
+            (b"d11:upload_only1:x4:reqqi7ee", (None, Some(7), None)),
+        ] {
+            let handshake = decode(fixture);
+            assert_eq!(
+                (handshake.p, handshake.reqq, handshake.upload_only),
+                check,
+                "{}",
+                String::from_utf8_lossy(fixture)
+            );
+        }
+    }
+
+    #[test]
+    fn test_malformed_optional_fields_keep_mapping_and_other_fields() {
+        let handshake = decode(
+            concat!(
+                "d12:complete_agoi4294967296e4:ipv44:abcd",
+                "1:md11:ut_metadatai3e6:ut_pexi4ee13:metadata_sizei-1e",
+                "1:pl1:ae4:reqqi1099511627776e11:upload_only1:x1:vi5e",
+                "6:yourip5:abcdee"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(handshake.m.ut_metadata, Some(3));
+        assert_eq!(handshake.m.ut_pex, Some(4));
+        assert_eq!(handshake.complete_ago, None);
+        assert_eq!(handshake.ipv4.map(|ip| ip.0.octets()), Some(*b"abcd"));
+        assert_eq!(handshake.metadata_size, None);
+        assert_eq!(handshake.p, None);
+        assert_eq!(handshake.reqq, None);
+        assert_eq!(handshake.upload_only, None);
+        assert_eq!(handshake.v, None);
+        assert_eq!(handshake.yourip, None);
+    }
+
+    #[test]
+    fn test_malformed_compact_ips_and_version_become_none() {
+        for fixture in [
+            b"d4:ipv45:abcde4:ipv615:0123456789abcde6:yourip5:abcdee".as_slice(),
+            b"d4:ipv4i1e4:ipv6l1:ae6:youripdee",
+            b"d4:ipv40:4:ipv60:6:yourip0:e",
+        ] {
+            let handshake = decode(fixture);
+            assert_eq!(handshake.yourip, None);
+            assert_eq!(handshake.ipv6, None);
+        }
+        // metadata_size beyond u32 must not be truncated into a bogus value.
+        assert_eq!(
+            decode(b"d13:metadata_sizei4294967296ee").metadata_size,
+            None
+        );
+        assert_eq!(
+            decode(b"d13:metadata_sizei4294967295ee").metadata_size,
+            Some(u32::MAX)
+        );
+        assert_eq!(decode(b"d1:vl1:aee").v, None);
+        let owned: ExtendedHandshake<ByteBufOwned> = from_bytes(b"d1:vi1e4:reqqi3ee").unwrap();
+        assert_eq!((owned.v, owned.reqq), (None, Some(3)));
+    }
+
+    #[test]
+    fn test_malformed_mapping_entry_only_drops_that_entry() {
+        for fixture in [
+            b"d1:md11:ut_metadatai3e6:ut_pex3:abce1:pi6881ee".as_slice(),
+            b"d1:md11:ut_metadatai3e6:ut_pexi300ee1:pi6881ee",
+            b"d1:md11:ut_metadatai3e6:ut_pexi-1ee1:pi6881ee",
+            b"d1:md11:ut_metadatai3e6:ut_pexl1:aee1:pi6881ee",
+            b"d1:md11:ut_metadatai3e6:ut_pexd1:ai1eee1:pi6881ee",
+        ] {
+            let handshake = decode(fixture);
+            assert_eq!(handshake.m.ut_metadata, Some(3));
+            assert_eq!(handshake.m.ut_pex, None);
+            assert_eq!(handshake.port(), Some(6881));
+        }
+
+        // A bad entry in an update leaves the previously negotiated id alone.
+        let mut state = decode(INITIAL);
+        state.merge_from(&decode(b"d1:md6:ut_pex3:abc11:ut_metadatai8eee"));
+        assert_eq!(state.m.ut_metadata, Some(8));
+        assert_eq!(state.m.ut_pex, Some(4));
+
+        // 255 is the largest valid id.
+        assert_eq!(decode(b"d1:md6:ut_pexi255eee").m.ut_pex, Some(255));
     }
 }

@@ -125,8 +125,6 @@ pub enum MessageDeserializeError {
     UtMetadataTrailingBytes,
     #[error("ut_metadata: missing total_size")]
     UtMetadataMissingTotalSize,
-    #[error("ut_metadata: unrecognized message type: {0}")]
-    UtMetadataTypeUnknown(u32),
     #[error("ut_metadata: received piece {received_piece} > total pieces {total_pieces}")]
     UtMetadataPieceOutOfBounds {
         total_pieces: u32,
@@ -271,6 +269,8 @@ pub enum SerializeError {
     NeedUtHolepunch,
     #[error("cannot serialize an unrecognized ut_holepunch message")]
     InvalidHolepunch,
+    #[error("cannot serialize a ut_metadata message of an unrecognized type")]
+    UtMetadataUnknown,
 }
 
 impl From<std::io::Error> for SerializeError {
