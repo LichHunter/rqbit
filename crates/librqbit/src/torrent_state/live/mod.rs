@@ -93,6 +93,7 @@ use crate::{
     chunk_tracker::{ChunkMarkingResult, ChunkTracker, HaveNeededSelected},
     file_ops::FileOps,
     limits::Limits,
+    padding::PaddingRanges,
     peer_connection::{PeerConnection, PeerConnectionHandler, UploadRequestToken, WriterRequest},
     piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
     session::CheckedIncomingConnection,
@@ -200,6 +201,9 @@ pub struct TorrentStateLive {
 
     per_piece_locks: Vec<RwLock<()>>,
 
+    // BEP 47: chunks lying entirely in padding are never requested from peers.
+    padding: PaddingRanges,
+
     stats: AtomicStats,
     lengths: Lengths,
 
@@ -242,6 +246,7 @@ impl TorrentStateLive {
 
         let have_bytes = paused.chunk_tracker.get_hns().have_bytes;
         let lengths = *paused.chunk_tracker.get_lengths();
+        let padding = PaddingRanges::from_file_infos(&paused.metadata.file_infos);
         anyhow::ensure!(
             !paused.shared.options.super_seeding || have_bytes == lengths.total_length(),
             "superseeding requires a fully verified seed"
@@ -312,6 +317,7 @@ impl TorrentStateLive {
             have_broadcast_tx,
             session_stats,
             streams: paused.streams,
+            padding,
             per_piece_locks: (0..lengths.total_pieces())
                 .map(|_| RwLock::new(()))
                 .collect(),
@@ -3159,6 +3165,15 @@ impl PeerHandler {
             };
 
             for chunk in self.state.lengths.iter_chunk_infos(next) {
+                // BEP 47: don't ask for bytes that are known zeros (padding files). The chunk
+                // tracker already counts these chunks as received.
+                if self
+                    .state
+                    .padding
+                    .is_padding_chunk(&self.state.lengths, &chunk)
+                {
+                    continue;
+                }
                 let request = Request {
                     index: next.get(),
                     begin: chunk.offset,

@@ -367,6 +367,8 @@ mod tests {
             len: total_length,
             piece_range: 0..num_pieces,
             attrs: Default::default(),
+            symlink_target: None,
+            sha1_hint: None,
         }];
 
         ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap()
@@ -380,6 +382,8 @@ mod tests {
             len: piece_length * num_pieces as u64,
             piece_range: 0..num_pieces,
             attrs: Default::default(),
+            symlink_target: None,
+            sha1_hint: None,
         }]
     }
 

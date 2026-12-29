@@ -2288,7 +2288,14 @@ fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {
             continue;
         }
         let mut fname = &*fi.relative_filename;
-        if let Err(e) = files.remove_file(id, fname) {
+        if fi.attrs.symlink {
+            // Remove the link itself, never its target (BEP 47).
+            if let Err(e) = files.remove_symlink(id, fname) {
+                warn!(?fi.relative_filename, error=?e, "could not delete symlink");
+            } else {
+                debug!(?fi.relative_filename, "deleted the symlink")
+            }
+        } else if let Err(e) = files.remove_file(id, fname) {
             warn!(?fi.relative_filename, error=?e, "could not delete file");
         } else {
             debug!(?fi.relative_filename, "deleted the file")

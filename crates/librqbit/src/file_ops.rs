@@ -335,7 +335,8 @@ impl<'a> FileOps<'a> {
             );
             let slices = data.as_ioslices(to_write);
             debug_assert_eq!(slices[0].len() + slices[1].len(), to_write);
-            if !file_info.attrs.padding {
+            // Padding bytes are never stored, and a symlink owns no bytes at all (BEP 47).
+            if !file_info.is_virtual() && to_write > 0 {
                 let written = self
                     .files
                     .pwrite_all_vectored(file_idx, absolute_offset, slices)

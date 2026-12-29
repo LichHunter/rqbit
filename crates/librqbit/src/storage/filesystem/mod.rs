@@ -1,3 +1,4 @@
+pub(crate) mod bep47;
 mod fs;
 mod opened_file;
 mod sparse;

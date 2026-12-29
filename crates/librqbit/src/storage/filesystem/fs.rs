@@ -14,7 +14,7 @@ use crate::{
 
 use crate::storage::{StorageFactory, TorrentStorage};
 
-use super::opened_file::OpenedFile;
+use super::{bep47, opened_file::OpenedFile};
 
 #[derive(Default, Clone, Copy)]
 pub struct FilesystemStorageFactory {}
@@ -91,6 +91,10 @@ impl TorrentStorage for FilesystemStorage {
         Ok(std::fs::remove_file(self.output_folder.join(filename))?)
     }
 
+    fn remove_symlink(&self, _file_id: usize, filename: &Path) -> anyhow::Result<()> {
+        bep47::remove_symlink(&self.output_folder, filename)
+    }
+
     fn ensure_file_length(&self, file_id: usize, len: u64) -> anyhow::Result<()> {
         let f = &self.opened_files.get(file_id).context("no such file")?;
         #[cfg(windows)]
@@ -133,7 +137,8 @@ impl TorrentStorage for FilesystemStorage {
             let relative_path = &file_details.relative_filename;
             full_path.push(relative_path);
 
-            if file_details.attrs.padding {
+            // Padding files and symlinks (BEP 47) never get a regular file of their own.
+            if file_details.is_virtual() {
                 files.push(OpenedFile::new_dummy());
                 continue;
             };
@@ -160,10 +165,16 @@ impl TorrentStorage for FilesystemStorage {
                     })?;
                 OpenOptions::new().read(true).write(true).open(&full_path)?
             };
+            if file_details.attrs.executable {
+                bep47::apply_executable(&f, &full_path);
+            }
             files.push(OpenedFile::new(full_path.clone(), f));
         }
 
         self.opened_files = files;
+        // Only after all regular files are open: symlinks are never parents of other files, so
+        // writes to regular files can't traverse them.
+        bep47::create_symlinks(&self.output_folder, &metadata.file_infos);
         Ok(())
     }
 }

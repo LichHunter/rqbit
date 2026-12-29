@@ -440,6 +440,40 @@ where
         }
         result
     }
+
+    /// The BEP 47 `sha1` hint, if present and exactly 20 bytes long.
+    ///
+    /// This is only a hint (for deduplication, BEP 38): piece hashes stay the canonical
+    /// integrity reference. A malformed value is ignored (debug log), it never fails the torrent.
+    #[allow(clippy::needless_return)]
+    pub fn sha1_hint(&self) -> Option<Id20> {
+        let raw: &[u8] = self.sha1?.as_ref();
+        match Id20::from_bytes(raw) {
+            Ok(id) => return Some(id),
+            Err(_) => {
+                debug!(
+                    len = raw.len(),
+                    "ignoring BEP 47 sha1 hint of invalid length"
+                );
+                return None;
+            }
+        }
+    }
+
+    /// The BEP 47 `symlink path` as a relative path, decoded like the file's own name.
+    /// `None` unless the file has the `l` attribute and a non-empty `symlink path`.
+    #[allow(clippy::needless_return)]
+    pub fn symlink_target(&self) -> Option<PathBuf> {
+        if !self.attrs().symlink {
+            return None;
+        }
+        let components = self.symlink_path.filter(|c| !c.is_empty())?;
+        let mut buf = PathBuf::new();
+        for component in components {
+            buf.push(&*self.filename.encoding.decode(component.as_ref()).0);
+        }
+        return Some(buf);
+    }
 }
 
 pub struct FileDetailsExt<'a, BufType> {
@@ -1238,6 +1272,38 @@ mod tests {
             details[1].filename.to_vec(),
             vec![".pad".to_owned(), "5".to_owned()]
         );
+    }
+
+    #[test]
+    fn test_bep47_sha1_hint_validated() {
+        let good = format!("d6:lengthi10e4:pathl1:be4:sha120:{}e", "a".repeat(20));
+        let short = "d6:lengthi10e4:pathl1:ce4:sha15:tooshe";
+        let long = format!("d6:lengthi10e4:pathl1:de4:sha121:{}e", "a".repeat(21));
+        let info = bep47_validate(&[NORMAL_FILE, &good, short, &long]).unwrap();
+        let hints: Vec<_> = info.iter_file_details().map(|d| d.sha1_hint()).collect();
+        assert_eq!(hints[0], None);
+        assert_eq!(hints[1], Some(Id20::new([b'a'; 20])));
+        // Malformed hints are ignored, they never fail the torrent.
+        assert_eq!(hints[2], None);
+        assert_eq!(hints[3], None);
+    }
+
+    #[test]
+    fn test_bep47_symlink_target_accessor() {
+        let info = bep47_validate(&[
+            NORMAL_FILE,
+            "d4:attr1:l6:lengthi0e4:pathl1:le12:symlink pathl3:dir1:aee",
+            // Not a symlink: target ignored.
+            "d6:lengthi1e4:pathl1:zee",
+        ])
+        .unwrap();
+        let details: Vec<_> = info.iter_file_details().collect();
+        assert_eq!(details[0].symlink_target(), None);
+        assert_eq!(
+            details[1].symlink_target(),
+            Some(PathBuf::from("dir").join("a"))
+        );
+        assert_eq!(details[2].symlink_target(), None);
     }
 
     #[test]
