@@ -514,7 +514,7 @@ mod idle_timeout_tests {
 
         fn on_uploaded_bytes(&self, _bytes: u32) {}
 
-        fn read_chunk(&self, _chunk: &ChunkInfo, _buf: &mut [u8]) -> anyhow::Result<()> {
+        fn read_chunk(&self, _chunk: &UploadRange, _buf: &mut [u8]) -> anyhow::Result<()> {
             anyhow::bail!("unexpected upload in idle timeout test");
         }
     }

@@ -628,6 +628,9 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
 
     let mut sopts = SessionOptions {
         dht,
+        dht_nodes: None,
+        tracker_bind_addresses: Vec::new(),
+        tracker_dns_resolver: None,
         // This will be overridden by "server start" below if needed.
         persistence: None,
         peer_id: None,
