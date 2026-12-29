@@ -8,7 +8,15 @@ documentation = "https://docs.rs/librqbit-dht"
 repository = "https://github.com/ikatson/rqbit"
 readme = "README.md"
 
+[features]
+# Same convention as librqbit-core: pick exactly one SHA-1 backend. The workspace
+# dependency disables default features, librqbit selects the backend.
+default = ["sha1-crypto-hash"]
+sha1-crypto-hash = ["sha1w/sha1-crypto-hash"]
+sha1-ring = ["sha1w/sha1-ring"]
+
 [dependencies]
+sha1w.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync"] }
 tokio-stream = { workspace = true, features = ["sync"] }
 serde.workspace = true

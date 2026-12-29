@@ -396,6 +396,14 @@ pub enum MessageKind<BufT: ByteBufT> {
     Response(Response<BufT>),
     PingRequest(PingRequest),
     AnnouncePeer(AnnouncePeer<BufT>),
+    /// A well-formed KRPC query (it has a transaction id and a method name) for a method we
+    /// do not implement. Holds the method name. BEP 5 error 204 "Method Unknown".
+    /// Received only, it cannot be serialized.
+    UnknownRequest(BufT),
+    /// A KRPC query for a method we implement, but with missing or invalid arguments.
+    /// Holds the method name. BEP 5 error 203 "Protocol Error".
+    /// Received only, it cannot be serialized.
+    InvalidRequest(BufT),
 }
 
 impl<BufT: ByteBufT> core::fmt::Debug for MessageKind<BufT> {
@@ -407,6 +415,8 @@ impl<BufT: ByteBufT> core::fmt::Debug for MessageKind<BufT> {
             Self::Response(r) => write!(f, "{r:?}"),
             Self::PingRequest(r) => write!(f, "{r:?}"),
             Self::AnnouncePeer(r) => write!(f, "{r:?}"),
+            Self::UnknownRequest(method) => write!(f, "UnknownRequest({method:?})"),
+            Self::InvalidRequest(method) => write!(f, "InvalidRequest({method:?})"),
         }
     }
 }
@@ -516,7 +526,87 @@ pub fn serialize_message_with_read_only<'a, W: Write, BufT: ByteBufT + From<&'a 
             };
             Ok(bencode::bencode_serialize_to_writer(msg, writer)?)
         }
+        MessageKind::UnknownRequest(_) | MessageKind::InvalidRequest(_) => {
+            Err(crate::Error::NotSerializable)
+        }
     }
+}
+
+/// Deserializes a query. Queries that are well-formed KRPC (a transaction id and a method
+/// name) but cannot be served become `UnknownRequest` / `InvalidRequest`, so that the caller
+/// can answer them with the BEP 5 errors 204 / 203 instead of dropping them.
+fn deserialize_request<'de, BufT>(
+    buf: &'de [u8],
+    envelope: &RawMessage<ByteBuf<'_>>,
+) -> anyhow::Result<Message<BufT>>
+where
+    BufT: ByteBufT + Deserialize<'de>,
+{
+    let Some(method_name) = envelope.method_name.as_ref() else {
+        anyhow::bail!(
+            "cannot deserialize message as request, \"q\" is not set. Message: {:?}",
+            envelope
+        );
+    };
+    let method: &[u8] = method_name.as_ref();
+    let envelope_is_query =
+        envelope.arguments.is_some() && envelope.response.is_none() && envelope.error.is_none();
+
+    macro_rules! typed_query {
+        ($args:ty, $variant:ident) => {{
+            let typed = if envelope_is_query {
+                bencode::from_bytes::<RawMessage<BufT, $args>>(buf).ok()
+            } else {
+                None
+            };
+            match typed {
+                Some(RawMessage {
+                    transaction_id,
+                    version,
+                    ip,
+                    read_only,
+                    arguments: Some(arguments),
+                    ..
+                }) => Ok(Message {
+                    transaction_id,
+                    version,
+                    ip: ip.map(|c| c.0),
+                    kind: MessageKind::$variant(arguments),
+                    read_only: read_only.unwrap_or(false),
+                }),
+                _ => rejected_request(buf, MessageKind::InvalidRequest),
+            }
+        }};
+    }
+
+    match method {
+        b"find_node" => typed_query!(FindNodeRequest, FindNodeRequest),
+        b"get_peers" => typed_query!(GetPeersRequest, GetPeersRequest),
+        b"ping" => typed_query!(PingRequest, PingRequest),
+        b"announce_peer" => typed_query!(AnnouncePeer<BufT>, AnnouncePeer),
+        _ => rejected_request(buf, MessageKind::UnknownRequest),
+    }
+}
+
+/// Builds a `Message` for a query we cannot serve, keeping only the envelope fields.
+fn rejected_request<'de, BufT>(
+    buf: &'de [u8],
+    kind: fn(BufT) -> MessageKind<BufT>,
+) -> anyhow::Result<Message<BufT>>
+where
+    BufT: ByteBufT + Deserialize<'de>,
+{
+    let de: RawMessage<BufT> = bencode::from_bytes(buf).map_err(|e| e.into_anyhow())?;
+    let method_name = de
+        .method_name
+        .ok_or_else(|| anyhow::anyhow!("rejected request without a method name"))?;
+    return Ok(Message {
+        transaction_id: de.transaction_id,
+        version: de.version,
+        ip: de.ip.map(|c| c.0),
+        kind: kind(method_name),
+        read_only: de.read_only.unwrap_or(false),
+    });
 }
 
 pub fn deserialize_message<'de, BufT>(buf: &'de [u8]) -> anyhow::Result<Message<BufT>>
@@ -529,59 +619,7 @@ where
     );
     let de: RawMessage<ByteBuf> = bencode::from_bytes(buf).map_err(|e| e.into_anyhow())?;
     match de.message_type {
-        MessageType::Request => match (&de.arguments, &de.method_name, &de.response, &de.error) {
-            (Some(_), Some(method_name), None, None) => match method_name.as_ref() {
-                b"find_node" => {
-                    let de: RawMessage<BufT, FindNodeRequest> =
-                        bencode::from_bytes(buf).map_err(|e| e.into_anyhow())?;
-                    Ok(Message {
-                        transaction_id: de.transaction_id,
-                        version: de.version,
-                        ip: de.ip.map(|c| c.0),
-                        kind: MessageKind::FindNodeRequest(de.arguments.unwrap()),
-                        read_only: de.read_only.unwrap_or(false),
-                    })
-                }
-                b"get_peers" => {
-                    let de: RawMessage<BufT, GetPeersRequest> =
-                        bencode::from_bytes(buf).map_err(|e| e.into_anyhow())?;
-                    Ok(Message {
-                        transaction_id: de.transaction_id,
-                        version: de.version,
-                        ip: de.ip.map(|c| c.0),
-                        kind: MessageKind::GetPeersRequest(de.arguments.unwrap()),
-                        read_only: de.read_only.unwrap_or(false),
-                    })
-                }
-                b"ping" => {
-                    let de: RawMessage<BufT, PingRequest> =
-                        bencode::from_bytes(buf).map_err(|e| e.into_anyhow())?;
-                    Ok(Message {
-                        transaction_id: de.transaction_id,
-                        version: de.version,
-                        ip: de.ip.map(|c| c.0),
-                        kind: MessageKind::PingRequest(de.arguments.unwrap()),
-                        read_only: de.read_only.unwrap_or(false),
-                    })
-                }
-                b"announce_peer" => {
-                    let de: RawMessage<BufT, AnnouncePeer<BufT>> =
-                        bencode::from_bytes(buf).map_err(|e| e.into_anyhow())?;
-                    Ok(Message {
-                        transaction_id: de.transaction_id,
-                        version: de.version,
-                        ip: de.ip.map(|c| c.0),
-                        kind: MessageKind::AnnouncePeer(de.arguments.unwrap()),
-                        read_only: de.read_only.unwrap_or(false),
-                    })
-                }
-                other => anyhow::bail!("unsupported method {:?}", ByteBuf(other)),
-            },
-            _ => anyhow::bail!(
-                "cannot deserialize message as request, expected exactly \"a\" and \"q\" to be set. Message: {:?}",
-                de
-            ),
-        },
+        MessageType::Request => deserialize_request(buf, &de),
         MessageType::Response => match (&de.arguments, &de.method_name, &de.response, &de.error) {
             // some peers are sending method name against the protocol, so ignore it.
             (None, _, Some(_), None) => {
@@ -1027,13 +1065,90 @@ mod tests {
         }
         for invalid in [
             &b"d1:t2:aa1:y1:xe"[..],
-            b"d1:q4:ping1:t2:aa1:y1:qe",
             b"d1:ad2:id20:abcdefghij0123456789e1:t2:aa1:y1:qe",
+            // No usable transaction id: nothing to reply to.
+            b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:y1:qe",
+            b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:ti5e1:y1:qe",
+            b"d1:ad2:id20:abcdefghij0123456789e1:q3:get1:y1:qe",
+            // The method name is not a string.
+            b"d1:ad2:id20:abcdefghij0123456789e1:qi1e1:t2:aa1:y1:qe",
             b"d1:rd2:id20:abcdefghij0123456789e1:eli203e3:bade1:t2:aa1:y1:re",
             b"d1:rd2:id20:abcdefghij0123456789e1:t2:aa1:y1:ee",
         ] {
             assert_invalid_packet(invalid);
         }
+    }
+
+    #[test]
+    fn unknown_methods_become_unknown_request_keeping_the_envelope() {
+        for method in ["get", "put", "sample_infohashes", "vote", "Ping", ""] {
+            let packet = format!(
+                "d1:ad2:id20:abcdefghij01234567896:target20:mnopqrstuvwxyz123456e1:q{}:{method}2:roi1e1:t2:aa1:v4:rq041:y1:qe",
+                method.len()
+            );
+            let borrowed = bprotocol::deserialize_message::<ByteBuf>(packet.as_bytes()).unwrap();
+            let owned = bprotocol::deserialize_message::<ByteBufOwned>(packet.as_bytes()).unwrap();
+            let MessageKind::UnknownRequest(name) = &owned.kind else {
+                panic!(
+                    "expected UnknownRequest for {method:?}, got {:?}",
+                    owned.kind
+                );
+            };
+            assert_eq!(name.as_ref(), method.as_bytes());
+            assert!(matches!(borrowed.kind, MessageKind::UnknownRequest(_)));
+            assert_eq!(owned.transaction_id.as_ref(), b"aa");
+            assert_eq!(owned.version.as_ref().unwrap().as_ref(), b"rq04");
+            assert!(owned.read_only);
+        }
+        // An unknown method without arguments at all is still a well-formed query.
+        let message =
+            bprotocol::deserialize_message::<ByteBufOwned>(b"d1:q3:get1:t2:aa1:y1:qe").unwrap();
+        assert!(matches!(message.kind, MessageKind::UnknownRequest(_)));
+    }
+
+    #[test]
+    fn known_methods_with_bad_arguments_become_invalid_request() {
+        for packet in [
+            // Missing arguments.
+            &b"d1:q4:ping1:t2:aa1:y1:qe"[..],
+            // Short id.
+            b"d1:ad2:id19:abcdefghij012345678e1:q4:ping1:t2:aa1:y1:qe",
+            // Missing target.
+            b"d1:ad2:id20:abcdefghij0123456789e1:q9:find_node1:t2:aa1:y1:qe",
+            // Missing info_hash.
+            b"d1:ad2:id20:abcdefghij0123456789e1:q9:get_peers1:t2:aa1:y1:qe",
+            // Missing token and port.
+            b"d1:ad2:id20:abcdefghij01234567899:info_hash20:mnopqrstuvwxyz123456e1:q13:announce_peer1:t2:aa1:y1:qe",
+            // Wrong argument type.
+            b"d1:ai1e1:q4:ping1:t2:aa1:y1:qe",
+            // A query that also carries a response.
+            b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:rd2:id20:abcdefghij0123456789e1:t2:aa1:y1:qe",
+        ] {
+            let message = bprotocol::deserialize_message::<ByteBufOwned>(packet).unwrap();
+            assert!(
+                matches!(message.kind, MessageKind::InvalidRequest(_)),
+                "{:?}",
+                message.kind
+            );
+            assert_eq!(message.transaction_id.as_ref(), b"aa");
+            assert!(bprotocol::deserialize_message::<ByteBuf>(packet).is_ok());
+        }
+    }
+
+    #[test]
+    fn rejected_requests_are_not_serializable() {
+        let message =
+            bprotocol::deserialize_message::<ByteBufOwned>(b"d1:q3:get1:t2:aa1:y1:qe").unwrap();
+        let mut out = Vec::new();
+        let result = bprotocol::serialize_message(
+            &mut out,
+            message.transaction_id,
+            None,
+            None,
+            message.kind,
+        );
+        assert!(matches!(result, Err(crate::Error::NotSerializable)));
+        assert!(out.is_empty());
     }
 
     // Dumped with wireshark.
