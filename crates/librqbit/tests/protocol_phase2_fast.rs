@@ -157,17 +157,23 @@ impl RawPeer {
                 "unexpected initial availability: {first:?}"
             );
         }
+        // Peers start choked: until this peer shows interest there is no Unchoke, only
+        // the AllowedFast set (Fast-to-Fast).
+        let deadline = Instant::now() + OBSERVATION;
         loop {
-            let frame = peer.required_frame().await?;
+            let frame = match timeout_at(deadline, peer.read_frame()).await {
+                Err(_) => break,
+                Ok(frame) => frame?.with_context(|| {
+                    format!("peer disconnected; transcript: {:?}", peer.transcript)
+                })?,
+            };
             match frame_id(&frame) {
-                Some(1) => break,
                 Some(17) if local_fast && remote_fast => {
                     ensure!(frame.len() == 9, "malformed AllowedFast: {frame:?}");
                 }
-                _ => bail!("unexpected frame before Unchoke: {frame:?}"),
+                _ => bail!("unexpected frame before interest: {frame:?}"),
             }
         }
-        peer.observe(OBSERVATION).await?;
         return Ok(peer);
     }
 
@@ -418,7 +424,6 @@ async fn scripted_legacy_download(enable_fast: Option<bool>) -> Result<()> {
     let script = vec![
         PeerStep::Expect(handshake(fixture.info_hash, LOCAL_ID, reserved)),
         PeerStep::Send(handshake(fixture.info_hash, REMOTE_ID, [0; 8])),
-        PeerStep::Expect(wire_message(1, &[])),
         PeerStep::Send(wire_message(5, &[0x80])),
         PeerStep::Expect(wire_message(2, &[])),
         PeerStep::Send(wire_message(1, &[])),

@@ -11,6 +11,10 @@ pub struct StatsSnapshot {
     pub fetched_bytes: u64,
     pub uploaded_bytes: u64,
 
+    /// Peers we currently unchoke (hold an upload slot). Maintained by the choker, so it is
+    /// `0` when it is disabled (`upload_slots = 0`).
+    pub unchoked_peers: u32,
+
     pub downloaded_and_checked_pieces: u64,
     pub total_piece_download_ms: u64,
     pub peer_stats: AggregatePeerStats,

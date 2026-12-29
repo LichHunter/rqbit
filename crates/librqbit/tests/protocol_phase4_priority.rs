@@ -349,6 +349,8 @@ async fn tracker_priority_replacement_downloads_real_bytes_without_connecting_lo
             .write_all(&handshake(fixture.info_hash, [51; 20], [0; 8]))
             .await?;
         incumbent_stream.write_all(&wire_message(5, &[0])).await?;
+        // Peers start choked; the session unchokes the incumbent once it is interested.
+        incumbent_stream.write_all(&wire_message(2, &[])).await?;
         wait_unchoke(&mut incumbent_stream).await?;
         assert_slot_bound(&handle)?;
 

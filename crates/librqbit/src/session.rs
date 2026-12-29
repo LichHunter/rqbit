@@ -40,6 +40,7 @@ use crate::{
     torrent_state::{
         ManagedTorrentHandle, ManagedTorrentLocked, ManagedTorrentOptions, ManagedTorrentState,
         TorrentMetadata, TorrentStateLive, initializing::TorrentStateInitializing,
+        live::choker::ChokeConfig,
     },
     type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite, PeerStream},
 };
@@ -171,6 +172,7 @@ pub struct Session {
     pub ipv4_only: bool,
 
     pub peer_limit: Option<usize>,
+    pub choke: ChokeConfig,
     client_name_and_version: String,
 }
 
@@ -284,6 +286,8 @@ pub struct AddTorrentOptions {
     pub enable_holepunch: bool,
     #[serde(default)]
     pub super_seeding: bool,
+    /// Upload slot / choking configuration. If not set, the session's default is used.
+    pub choke: Option<ChokeConfig>,
     /// Start in paused state.
     #[serde(default)]
     pub paused: bool,
@@ -510,6 +514,9 @@ pub struct SessionOptions {
     /// Default peer limit per torrent.
     pub peer_limit: Option<usize>,
 
+    /// Default upload slot / choking configuration per torrent.
+    pub choke: ChokeConfig,
+
     #[cfg(feature = "disable-upload")]
     pub disable_upload: bool,
 
@@ -549,6 +556,7 @@ impl Default for SessionOptions {
             allowlist_url: None,
             trackers: HashSet::new(),
             peer_limit: None,
+            choke: ChokeConfig::default(),
             #[cfg(feature = "disable-upload")]
             disable_upload: false,
             disable_local_service_discovery: false,
@@ -932,6 +940,7 @@ impl Session {
                 trackers: opts.trackers,
                 disable_trackers: opts.disable_trackers,
                 peer_limit: opts.peer_limit,
+                choke: opts.choke,
                 client_name_and_version,
 
                 #[cfg(feature = "disable-upload")]
@@ -1691,6 +1700,7 @@ impl Session {
                     enable_fast: opts.enable_fast,
                     enable_holepunch: opts.enable_holepunch,
                     super_seeding: opts.super_seeding,
+                    choke: opts.choke.unwrap_or(self.choke),
                     force_tracker_interval: opts.force_tracker_interval,
                     peer_connect_timeout: peer_opts.connect_timeout,
                     peer_read_write_timeout: peer_opts.read_write_timeout,

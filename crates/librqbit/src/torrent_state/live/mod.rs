@@ -41,6 +41,8 @@
 // > so don't lock them both at the same time at all, or at the worst lock them in the
 // > same order (peers one first, then the global one).
 
+mod choke_control;
+pub mod choker;
 pub mod holepunch;
 pub mod peer;
 mod peer_admission;
@@ -55,7 +57,7 @@ use std::{
     num::NonZeroU32,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -188,6 +190,8 @@ pub struct TorrentStateLive {
     superseed: Mutex<Option<superseed::SuperseedState>>,
     holepunch: Mutex<holepunch::HolepunchState>,
     peers: PeerStates,
+    choker: Mutex<choke_control::ChokerState>,
+    unchoked_peers: AtomicU32,
     pub(crate) shared: Arc<ManagedTorrentShared>,
     metadata: Arc<TorrentMetadata>,
     _locked: RwLock<TorrentStateLocked>,
@@ -274,6 +278,8 @@ impl TorrentStateLive {
         let state = Arc::new(TorrentStateLive {
             superseed: Mutex::new(superseed),
             holepunch: Mutex::new(holepunch::HolepunchState::new()),
+            choker: Mutex::new(choke_control::ChokerState::new()),
+            unchoked_peers: AtomicU32::new(0),
             shared: paused.shared.clone(),
             metadata: paused.metadata.clone(),
             peers: PeerStates {
@@ -354,6 +360,14 @@ impl TorrentStateLive {
             format!("[{}]upload_scheduler", state.shared.id),
             state.clone().task_upload_scheduler(ratelimit_upload_rx),
         );
+
+        if state.shared.options.choke.enabled() {
+            state.spawn(
+                debug_span!(parent: state.shared.span.clone(), "choker"),
+                format!("[{}]choker", state.shared.id),
+                state.clone().task_choker(),
+            );
+        }
         Ok(state)
     }
 
@@ -871,6 +885,7 @@ impl TorrentStateLive {
             downloaded_and_checked_pieces: self.stats.downloaded_and_checked_pieces.load(Relaxed),
             fetched_bytes: self.stats.fetched_bytes.load(Relaxed),
             uploaded_bytes: self.stats.uploaded_bytes.load(Relaxed),
+            unchoked_peers: self.unchoked_peers.load(Relaxed),
             total_piece_download_ms: self.stats.total_piece_download_ms.load(Relaxed),
             peer_stats: self.peers.stats(),
         }
@@ -1913,7 +1928,7 @@ struct PeerHandler {
     // However as PeerConnectionHandler takes &self everywhere, we need shared mutability.
     // RefCell would do, but tokio is unhappy when we use it.
     flow_control: Mutex<PeerFlowControl>,
-    pending_uploads: Mutex<PendingUploads>,
+    pending_uploads: Arc<Mutex<PendingUploads>>,
     pex_sender: Arc<PexSenderControl>,
     pex_receiver: Mutex<PexReceiverState>,
 
@@ -1955,6 +1970,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     }
     fn fast_extension_enabled(&self) -> bool {
         return self.state.shared.options.enable_fast;
+    }
+    fn send_initial_unchoke(&self) -> bool {
+        // With the choker, peers start choked and are unchoked when they show interest.
+        return !self.state.shared.options.choke.enabled();
     }
     fn expecting_data(&self) -> bool {
         // Outstanding requests (including cancelled ones the peer still owes a reply for)
@@ -2057,6 +2076,8 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             Message::Have(h) => self.on_have(h).context("on_have")?,
             Message::NotInterested => {
                 self.state.peers.mark_peer_interested(self.addr, false);
+                // An uninterested peer gives up its slot at once; hand it to a waiting peer.
+                self.state.choker_fill();
             }
             Message::Cancel(request) => {
                 if fast {
@@ -2208,9 +2229,30 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             flow.last_upload_only = Some(upload_only);
         }
         self.state.set_peer_live(self.addr, handshake, ckind);
+        let advertised: Vec<u32> = if fast && !self.state.shared.options.super_seeding {
+            peer_binary_protocol::allowed_fast_set(
+                self.state.shared.info_hash,
+                self.addr.ip(),
+                self.state.lengths.total_pieces(),
+                10,
+            )
+        } else {
+            Vec::new()
+        };
+        let allowed_fast: HashSet<u32> = advertised.iter().copied().collect();
+        let unchoked_from_start = !self.state.shared.options.choke.enabled();
+        let pending_uploads = self.pending_uploads.clone();
         self.state
             .peers
-            .with_live_mut(self.addr, "fast state", |live| live.fast = fast);
+            .with_live_mut(self.addr, "fast state", |live| {
+                live.fast = fast;
+                live.choke.allowed_fast_sent = allowed_fast;
+                live.choke.pending_uploads = Some(pending_uploads);
+                if unchoked_from_start {
+                    // Legacy mode (`upload_slots = 0`): everybody is unchoked, always.
+                    live.choke.slot = Some(choker::UnchokeSlot::Regular);
+                }
+            });
         self.state
             .admission
             .connected(self.addr, self.admission_generation);
@@ -2224,16 +2266,9 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 self.tx.send(WriterRequest::Message(Message::Have(piece)))?;
             }
         }
-        if fast && !self.state.shared.options.super_seeding {
-            for piece in peer_binary_protocol::allowed_fast_set(
-                self.state.shared.info_hash,
-                self.addr.ip(),
-                self.state.lengths.total_pieces(),
-                10,
-            ) {
-                self.tx
-                    .send(WriterRequest::Message(Message::AllowedFast(piece)))?;
-            }
+        for piece in advertised {
+            self.tx
+                .send(WriterRequest::Message(Message::AllowedFast(piece)))?;
         }
         Ok(())
     }
@@ -2399,6 +2434,14 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
 impl PeerHandler {
     fn on_peer_died(self, error: Option<crate::Error>) -> crate::Result<()> {
+        let state = self.state.clone();
+        let result = self.on_peer_died_inner(error);
+        // The dead peer's slot (if any) is free now: hand it to a waiting peer.
+        state.choker_fill();
+        return result;
+    }
+
+    fn on_peer_died_inner(self, error: Option<crate::Error>) -> crate::Result<()> {
         let owns_connection = self
             .state
             .peers
@@ -2677,6 +2720,30 @@ impl PeerHandler {
         result
     }
 
+    /// Whether a request must not be served because we choke the peer. Requests for pieces in
+    /// the allowed-fast set we sent are served regardless (BEP 6).
+    fn request_refused_while_choked(&self, request: Request, fast: bool) -> bool {
+        return self
+            .state
+            .peers
+            .with_live(self.addr, |live| {
+                return live.choke.is_choked()
+                    && !(fast && live.choke.allowed_fast_sent.contains(&request.index));
+            })
+            .unwrap_or(true);
+    }
+
+    /// With Fast a request from a choked peer is rejected; otherwise it is ignored, as the peer
+    /// may simply have raced our choke message.
+    fn refuse_choked_request(&self, request: Request, fast: bool) -> anyhow::Result<()> {
+        debug!(?request, fast, "refusing request from a choked peer");
+        if fast {
+            self.tx
+                .send(WriterRequest::Message(Message::RejectRequest(request)))?;
+        }
+        return Ok(());
+    }
+
     fn on_download_request(&self, request: Request) -> anyhow::Result<()> {
         let fast = self.lock_flow_control("upload fast").fast;
         if self.state.torrent().options.disable_upload() {
@@ -2709,6 +2776,10 @@ impl PeerHandler {
                 anyhow::bail!("received {:?}: {}", request, error);
             }
         };
+
+        if self.request_refused_while_choked(request, fast) {
+            return self.refuse_choked_request(request, fast);
+        }
 
         if self.state.shared.options.super_seeding {
             let revealed = self
@@ -2750,7 +2821,17 @@ impl PeerHandler {
         }
 
         let token = UploadRequestToken::new(&self.cancel_token);
-        self.pending_uploads.lock().register(range, token.clone());
+        {
+            // Re-check under the pending-uploads lock: `choke_peer` clears the slot first and
+            // then sweeps this list under the same lock, so a request is either refused here
+            // or registered in time to be swept.
+            let mut pending = self.pending_uploads.lock();
+            if self.request_refused_while_choked(request, fast) {
+                drop(pending);
+                return self.refuse_choked_request(request, fast);
+            }
+            pending.register(range, token.clone());
+        }
         self.state
             .ratelimit_upload_tx
             .send((self.tx.clone(), range, token))?;
@@ -3163,6 +3244,11 @@ impl PeerHandler {
             flow.i_am_choked = true;
             flow.fast
         };
+        self.state
+            .peers
+            .with_live_mut(self.addr, "peer choking us", |live| {
+                live.choke.peer_choking_us = true;
+            });
         if !fast {
             self.state
                 .peers
@@ -3184,6 +3270,8 @@ impl PeerHandler {
     fn on_peer_interested(&self) {
         trace!("peer is interested");
         self.state.peers.mark_peer_interested(self.addr, true);
+        // Unchoke the peer right away if a slot is free.
+        self.state.choker_fill();
     }
 
     fn on_i_am_unchoked(&self) {
@@ -3193,6 +3281,11 @@ impl PeerHandler {
             flow.i_am_choked = false;
             flow.rejected_pieces.clear();
         }
+        self.state
+            .peers
+            .with_live_mut(self.addr, "peer unchoked us", |live| {
+                live.choke.peer_choking_us = false;
+            });
         self.notify_request_slots_changed();
     }
 

@@ -46,6 +46,7 @@ use crate::session::TorrentId;
 use crate::spawn_utils::BlockingSpawner;
 use crate::storage::BoxStorageFactory;
 use crate::stream_connect::StreamConnector;
+use crate::torrent_state::live::choker::ChokeConfig;
 use crate::torrent_state::stats::LiveStats;
 use crate::type_aliases::FileInfos;
 use crate::type_aliases::PeerStream;
@@ -113,6 +114,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub enable_fast: bool,
     pub enable_holepunch: bool,
     pub super_seeding: bool,
+    pub choke: ChokeConfig,
     pub force_tracker_interval: Option<Duration>,
     pub peer_connect_timeout: Option<Duration>,
     pub peer_read_write_timeout: Option<Duration>,

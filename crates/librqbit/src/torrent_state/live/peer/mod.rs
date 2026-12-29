@@ -7,17 +7,20 @@ pub mod stats;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, atomic::Ordering};
+use std::time::Instant;
 
 use librqbit_core::hash_id::Id20;
 use librqbit_core::lengths::{ChunkInfo, UploadRange, ValidPieceIndex};
 use peer_binary_protocol::{Message, Request};
 
+use parking_lot::Mutex;
 use tokio::sync::{
     Notify,
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
 use tracing::debug;
 
+use super::choker::UnchokeSlot;
 use crate::peer_connection::{UploadRequestToken, WriterRequest};
 use crate::stream_connect::ConnectionKind;
 use crate::type_aliases::BF;
@@ -294,6 +297,34 @@ pub(crate) struct LivePeerState {
     /// The peer announced BEP 21 `upload_only` (non-zero) in its extended
     /// handshake.
     pub upload_only: bool,
+
+    /// Our choking state towards this peer.
+    pub choke: Box<UploadChoke>,
+}
+
+/// Whether and why we are choking a peer (we choke by default), plus what the choker needs
+/// to apply a decision to this connection.
+#[derive(Debug)]
+pub(crate) struct UploadChoke {
+    /// The unchoke slot the peer holds; `None` means we are choking it.
+    pub slot: Option<UnchokeSlot>,
+    /// Sequence number of the last unchoke (`0`: never), used to rotate peers fairly.
+    pub last_unchoked_seq: u64,
+    pub connected_at: Instant,
+    /// The BEP 6 allowed-fast pieces we advertised to this peer. Requests for them are served
+    /// (and never rejected) even while we choke the peer.
+    pub allowed_fast_sent: HashSet<u32>,
+    /// The uploads the connection still owes the peer; shared with the connection handler so
+    /// that choking can drop or reject them.
+    pub pending_uploads: Option<Arc<Mutex<PendingUploads>>>,
+    /// The peer is choking us (mirror of the handler's flow state).
+    pub peer_choking_us: bool,
+}
+
+impl UploadChoke {
+    pub fn is_choked(&self) -> bool {
+        return self.slot.is_none();
+    }
 }
 
 impl LivePeerState {
@@ -316,6 +347,14 @@ impl LivePeerState {
             connection_kind,
             supports_holepunch: false,
             upload_only: false,
+            choke: Box::new(UploadChoke {
+                slot: None,
+                last_unchoked_seq: 0,
+                connected_at: Instant::now(),
+                allowed_fast_sent: HashSet::new(),
+                pending_uploads: None,
+                peer_choking_us: true,
+            }),
         }
     }
 
@@ -342,6 +381,11 @@ impl LivePeerState {
 
     pub fn request_slots_changed(&self) -> Arc<Notify> {
         self.request_slots_changed.clone()
+    }
+
+    /// Requests we sent that were neither answered nor cancelled.
+    pub fn outstanding_request_count(&self) -> usize {
+        return self.inflight_requests.len();
     }
 
     pub fn requested_inflight_count(&self) -> usize {
@@ -453,7 +497,7 @@ pub(crate) enum RemoveInflightRequestResult {
     Unexpected,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub(crate) struct PendingUploads {
     requests: HashMap<UploadRange, Vec<UploadRequestToken>>,
 }
@@ -478,6 +522,38 @@ impl PendingUploads {
         });
         return rejected;
     }
+    /// We are choking the peer: drop every pending upload except, with Fast, the allowed-fast
+    /// ones. Returns the requests that must be answered with `RejectRequest` (BEP 6); without
+    /// Fast they are dropped silently. A request that the writer already started to send
+    /// (`try_finish` lost) is neither dropped nor rejected.
+    pub fn choke(&mut self, fast: bool, allowed_fast: &HashSet<u32>) -> Vec<Request> {
+        let mut rejected = Vec::new();
+        self.requests.retain(|range, tokens| {
+            if fast && allowed_fast.contains(&range.piece_index.get()) {
+                return true;
+            }
+            for token in tokens.iter() {
+                if token.is_cancelled() {
+                    continue;
+                }
+                if fast {
+                    if token.try_finish() {
+                        token.cancel();
+                        rejected.push(Request {
+                            index: range.piece_index.get(),
+                            begin: range.offset,
+                            length: range.size,
+                        });
+                    }
+                } else {
+                    token.cancel();
+                }
+            }
+            return false;
+        });
+        return rejected;
+    }
+
     pub fn register(&mut self, range: UploadRange, token: UploadRequestToken) {
         self.requests.retain(|_, tokens| {
             tokens.retain(|token| !token.is_finished());
@@ -617,6 +693,59 @@ mod phase1_tests {
             assert!(!token.is_cancelled());
         }
         connection.cancel();
+        assert!(token.is_cancelled());
+    }
+
+    fn chunk_of_piece(piece: u32) -> ChunkInfo {
+        let lengths = librqbit_core::lengths::Lengths::new(65536, 16384).unwrap();
+        return lengths
+            .iter_chunk_infos(lengths.validate_piece_index(piece).unwrap())
+            .next()
+            .unwrap();
+    }
+
+    #[test]
+    fn fast_choke_rejects_pending_uploads_except_allowed_fast_ones() {
+        let connection = CancellationToken::new();
+        let mut pending = PendingUploads::default();
+        let (denied, allowed) = (chunk_of_piece(1), chunk_of_piece(2));
+        let denied_token = UploadRequestToken::new(&connection);
+        let allowed_token = UploadRequestToken::new(&connection);
+        pending.register(denied.into(), denied_token.clone());
+        pending.register(allowed.into(), allowed_token.clone());
+        let rejected = pending.choke(true, &HashSet::from([2]));
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].index, 1);
+        assert!(denied_token.is_cancelled());
+        assert!(!allowed_token.is_cancelled());
+        // Nothing is rejected twice, and the allowed-fast upload is still cancellable.
+        assert!(pending.choke(true, &HashSet::from([2])).is_empty());
+        pending.cancel(request(allowed));
+        assert!(allowed_token.is_cancelled());
+    }
+
+    #[test]
+    fn choke_does_not_reject_an_upload_the_writer_already_took() {
+        let connection = CancellationToken::new();
+        let mut pending = PendingUploads::default();
+        let chunk = chunk_of_piece(1);
+        let token = UploadRequestToken::new(&connection);
+        pending.register(chunk.into(), token.clone());
+        // The writer won the race: it is about to put the piece on the wire.
+        assert!(token.try_finish());
+        assert!(pending.choke(true, &HashSet::new()).is_empty());
+        assert!(!token.is_cancelled());
+    }
+
+    #[test]
+    fn legacy_choke_drops_pending_uploads_silently() {
+        let connection = CancellationToken::new();
+        let mut pending = PendingUploads::default();
+        let chunk = chunk_of_piece(0);
+        let token = UploadRequestToken::new(&connection);
+        pending.register(chunk.into(), token.clone());
+        // Allowed-fast sets are meaningless without Fast.
+        assert!(pending.choke(false, &HashSet::from([0])).is_empty());
         assert!(token.is_cancelled());
     }
 

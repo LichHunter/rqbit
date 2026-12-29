@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     stream_connect::ConnectionKind,
-    torrent_state::live::peer::{Peer, PeerState},
+    torrent_state::live::{
+        choker::UnchokeSlot,
+        peer::{Peer, PeerState},
+    },
 };
 
 #[derive(Serialize, Deserialize)]
@@ -28,6 +31,10 @@ pub struct PeerStats {
     pub counters: PeerCounters,
     pub state: &'static str,
     pub conn_kind: Option<ConnectionKind>,
+    /// We choke this peer (it may not download from us). `None` unless the peer is live.
+    pub choked_by_us: Option<bool>,
+    /// The peer holds an optimistic unchoke slot.
+    pub optimistic_unchoke: bool,
 }
 
 impl From<&super::atomic::PeerCountersAtomic> for PeerCounters {
@@ -63,6 +70,10 @@ impl From<&Peer> for PeerStats {
                 PeerState::Live(l) => Some(l.connection_kind),
                 _ => None,
             },
+            choked_by_us: peer.get_live().map(|l| l.choke.is_choked()),
+            optimistic_unchoke: peer
+                .get_live()
+                .is_some_and(|l| l.choke.slot == Some(UnchokeSlot::Optimistic)),
         }
     }
 }

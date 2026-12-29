@@ -164,7 +164,6 @@ async fn interest_tracks_availability_selection_streaming_and_completion() -> Re
         let session = LocalSession::new(root.path()).await?;
         let mut script = introduction(&fixture);
         script.extend([
-            PeerStep::Expect(wire_message(1, &[])),
             PeerStep::Send(wire_message(5, &[0x80])),
             PeerStep::Expect(wire_message(2, &[])),
             PeerStep::Barrier("selection_off".into()),
@@ -182,8 +181,11 @@ async fn interest_tracks_availability_selection_streaming_and_completion() -> Re
             PeerStep::Send(wire_message(4, &1u32.to_be_bytes())),
             PeerStep::Expect(wire_message(2, &[])),
             PeerStep::Expect(request(6, 1, 0, PIECE_LENGTH as u32)),
+            // Peers start choked: interest earns an unchoke and losing it gives the slot back.
             PeerStep::Send(wire_message(2, &[])),
+            PeerStep::Expect(wire_message(1, &[])),
             PeerStep::Send(wire_message(3, &[])),
+            PeerStep::Expect(wire_message(0, &[])),
             PeerStep::Send(piece(1, &fixture.content[PIECE_LENGTH..])),
             PeerStep::Expect(wire_message(3, &[])),
         ]);
@@ -232,8 +234,10 @@ async fn cancel_retracts_duplicate_pending_uploads_and_allows_identical_rereques
         let mut script = introduction(&fixture);
         script.extend([
             PeerStep::Expect(wire_message(5, &[0x80])),
-            PeerStep::Expect(wire_message(1, &[])),
             PeerStep::Send(wire_message(5, &[0x80])),
+            // Peers start choked: requests are only served after the peer showed interest.
+            PeerStep::Send(wire_message(2, &[])),
+            PeerStep::Expect(wire_message(1, &[])),
             PeerStep::Send(request(8, 0, 0, PIECE_LENGTH as u32)),
             PeerStep::Send(request(6, 0, 0, PIECE_LENGTH as u32)),
             PeerStep::Send(request(6, 0, 0, PIECE_LENGTH as u32)),
