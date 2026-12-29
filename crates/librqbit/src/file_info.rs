@@ -36,6 +36,16 @@ impl FileInfo {
         self.attrs.padding || self.attrs.symlink
     }
 
+    /// The components of `relative_filename`.
+    #[allow(clippy::needless_return)]
+    pub fn path_components(&self) -> Vec<String> {
+        return self
+            .relative_filename
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+    }
+
     pub fn piece_range_usize(&self) -> std::ops::Range<usize> {
         self.piece_range.start as usize..self.piece_range.end as usize
     }

@@ -449,7 +449,7 @@ impl TorrentStateLive {
     /// Whether this torrent negotiates and acts on `ut_holepunch`.
     pub(super) fn holepunch_enabled(&self) -> bool {
         return self.shared.options.enable_holepunch
-            && !self.metadata.info.info().private
+            && !self.metadata.private
             && self.shared.connector.holepunch_available();
     }
 

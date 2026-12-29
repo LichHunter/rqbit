@@ -465,10 +465,15 @@ mod regression_tests {
             .clone_to_owned(Some(&bytes));
         let info_bytes = parsed.info.raw_bytes.0.clone();
         let validated = parsed.info.data.validate().unwrap();
-        let metadata = TorrentMetadata::new(validated, bytes, info_bytes).unwrap();
+        let metadata = TorrentMetadata::new(Some(validated), None, bytes, info_bytes).unwrap();
 
         // The old computation, as `TorrentMetadata::new` did it before layouts.
-        let old = metadata.info.iter_file_details_ext().collect::<Vec<_>>();
+        let old = metadata
+            .v1
+            .as_ref()
+            .unwrap()
+            .iter_file_details_ext()
+            .collect::<Vec<_>>();
         assert_eq!(old.len(), metadata.file_infos.len(), "{name}");
         let mut padding = 0;
         for (old, new) in old.iter().zip(metadata.file_infos.iter()) {
@@ -488,7 +493,9 @@ mod regression_tests {
         let layout = TorrentLayout::contiguous(
             lengths.default_piece_length(),
             metadata
-                .info
+                .v1
+                .as_ref()
+                .unwrap()
                 .iter_file_details()
                 .map(|fd| LayoutFile::new(fd.len, fd.attrs())),
         )

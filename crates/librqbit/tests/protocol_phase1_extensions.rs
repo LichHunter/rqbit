@@ -195,11 +195,13 @@ async fn resolve_metadata(
         anyhow::bail!("metadata resolution did not return a list-only response");
     };
     ensure!(response.info_hash.0 == fixture.info_hash);
-    ensure!(response.info.info().length == Some(fixture.content.len() as u64));
-    ensure!(
-        response.info.info().name.as_ref().map(|name| name.as_ref())
-            == Some(fixture.name.as_bytes())
-    );
+    let info = response
+        .metadata
+        .v1
+        .as_ref()
+        .context("a v1 torrent has v1 metadata")?;
+    ensure!(info.info().length == Some(fixture.content.len() as u64));
+    ensure!(info.info().name.as_ref().map(|name| name.as_ref()) == Some(fixture.name.as_bytes()));
     ensure!(response.seen_peers == vec![peer.address()]);
     peer.release("complete").await?;
     return Ok(());

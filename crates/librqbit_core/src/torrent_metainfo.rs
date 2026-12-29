@@ -303,6 +303,19 @@ pub struct TorrentMetaV1<BufType> {
     pub info_hash: Id20,
 }
 
+/// The top-level fields of a `.torrent` file that don't depend on the info dict: where to
+/// announce, and DHT bootstrap nodes. Parses a v2-only file, which [`TorrentMetaV1`] can't.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(bound(deserialize = "BufType: serde::Deserialize<'de> + AsRef<[u8]>"))]
+pub struct TorrentTopLevel<BufType> {
+    #[serde(default = "none")]
+    pub announce: Option<BufType>,
+    #[serde(rename = "announce-list", default = "Vec::new")]
+    pub announce_list: Vec<Vec<BufType>>,
+    #[serde(default, deserialize_with = "deserialize_bootstrap_nodes")]
+    pub nodes: Vec<(BufType, u16)>,
+}
+
 impl<BufType> TorrentMetaV1<BufType> {
     pub fn iter_announce(&self) -> impl Iterator<Item = &BufType> {
         if self.announce_list.iter().flatten().next().is_some() {

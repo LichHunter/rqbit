@@ -297,9 +297,7 @@ pub async fn h_metadata(
     let (filename, bytes) = handle
         .with_metadata(|meta| {
             (
-                meta.info
-                    .name_or_else(|| format!("torrent_{idx}"))
-                    .into_owned(),
+                meta.name_or_else(|| format!("torrent_{idx}")),
                 meta.torrent_bytes.clone(),
             )
         })
@@ -368,7 +366,7 @@ pub struct HttpCreateTorrentOptions {
     file_sha1: bool,
     #[serde(default)]
     include_symlinks: bool,
-    /// `v1` (default) or `hybrid`. `v2` is not supported yet: rqbit can't seed v2-only torrents.
+    /// `v1` (default), `v2` or `hybrid`.
     #[serde(default)]
     version: TorrentVersion,
 }
@@ -382,14 +380,6 @@ pub async fn h_create_torrent(
         return Err((
             StatusCode::FORBIDDEN,
             "creating torrents not allowed. Enable through CLI options",
-        )
-            .into());
-    }
-
-    if opts.version == TorrentVersion::V2 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "creating v2-only torrents is not supported yet, rqbit can't seed them. Use version=hybrid",
         )
             .into());
     }

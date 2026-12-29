@@ -28,15 +28,13 @@ pub async fn h_resolve_magnet(
     .await
     .context("timeout")??;
 
-    let (info, content) = match added {
+    let (name, content) = match added {
         crate::AddTorrentResponse::AlreadyManaged(_, handle) => {
-            handle.with_metadata(|r| (r.info.clone(), r.torrent_bytes.clone()))?
+            handle.with_metadata(|r| (r.name.clone(), r.torrent_bytes.clone()))?
         }
-        crate::AddTorrentResponse::ListOnly(ListOnlyResponse {
-            info,
-            torrent_bytes,
-            ..
-        }) => (info, torrent_bytes),
+        crate::AddTorrentResponse::ListOnly(ListOnlyResponse { metadata, .. }) => {
+            (metadata.name.clone(), metadata.torrent_bytes.clone())
+        }
         crate::AddTorrentResponse::Added(_, _) => {
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -69,7 +67,7 @@ pub async fn h_resolve_magnet(
         HeaderValue::from_static("application/x-bittorrent"),
     );
 
-    if let Some(name) = info.name()
+    if let Some(name) = name
         && let Ok(h) = HeaderValue::from_str(&format!("attachment; filename=\"{name}.torrent\""))
     {
         headers.insert("Content-Disposition", h);

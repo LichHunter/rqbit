@@ -21,6 +21,7 @@ use crate::{
     create_torrent,
     create_torrent_file::CreateTorrentResult,
     dht_utils::{ReadMetainfoResult, read_metainfo_from_peer_receiver},
+    file_info::FileInfo,
     ip_ranges::IpRanges,
     limits::{Limits, LimitsConfig},
     listen::{Accept, ListenerOptions},
@@ -64,14 +65,14 @@ use itertools::Itertools;
 use librqbit_core::{
     crate_version,
     directories::get_configuration_directory,
-    info_hash::{InfoHashes, TorrentVersion},
+    info_hash::{InfoHashes, META_VERSION_V2},
     magnet::{Magnet, MagnetPeer},
     peer_id::generate_azereus_style,
     spawn_utils::spawn_with_cancel,
-    torrent_metainfo::{TorrentMetaV1Owned, ValidatedTorrentMetaV1Info},
+    torrent_metainfo::{TorrentMetaV1, TorrentMetaV1Info, TorrentTopLevel},
     torrent_metainfo_v2::{
-        MetaV2Error, ValidatedTorrentMetaV2Info, trim_trailing_whitespace, validate_hybrid_info,
-        validate_torrent_file as validate_v2_torrent_file,
+        MetaV2Error, ValidatedTorrentMetaV2Info, split_torrent_file, trim_trailing_whitespace,
+        validate_hybrid_info, validate_torrent_file as validate_v2_torrent_file,
     },
 };
 use librqbit_lsd::{LocalServiceDiscovery, LocalServiceDiscoveryOptions};
@@ -92,27 +93,57 @@ pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
 pub type TorrentId = usize;
 
-/// The error for torrents (and magnets) that have a v2 identity but no v1 one.
-const V2_ONLY_NOT_SUPPORTED: &str = "BitTorrent v2-only torrents are not supported yet";
+/// The error for magnets that have a v2 identity but no v1 one: their metadata can't be
+/// fetched yet.
+const V2_ONLY_MAGNET_NOT_SUPPORTED: &str = "BitTorrent v2-only magnet links are not supported yet";
 
-struct ParsedTorrentFile {
-    meta: TorrentMetaV1Owned,
-    info_hashes: InfoHashes,
-    torrent_bytes: Bytes,
-    /// The validated v2 half of a hybrid torrent.
+/// The error for a v2 `.torrent` without all of its `piece layers`: without them the pieces of
+/// a file longer than a piece can't be verified.
+const V2_MISSING_LAYERS: &str =
+    "BitTorrent v2 torrent is missing piece layers; fetching them from peers is not supported yet";
+
+pub(crate) struct ParsedTorrentFile {
+    /// The top-level fields that don't depend on the info dict.
+    top: TorrentTopLevel<ByteBufOwned>,
+    /// The (not yet validated) v1 info: v1 and hybrid torrents.
+    v1: Option<TorrentMetaV1Info<ByteBufOwned>>,
+    /// The validated v2 info: v2 and hybrid torrents.
     v2: Option<ValidatedTorrentMetaV2Info>,
+    info_hashes: InfoHashes,
+    info_bytes: Bytes,
+    torrent_bytes: Bytes,
+}
+
+impl ParsedTorrentFile {
+    fn private(&self) -> bool {
+        return self.v1.as_ref().is_some_and(|info| info.private)
+            || self.v2.as_ref().is_some_and(|v2| v2.private);
+    }
+
+    pub(crate) fn into_metadata(self) -> anyhow::Result<(TorrentMetadata, InfoHashes)> {
+        let v1 = self.v1.map(|info| info.validate()).transpose()?;
+        let metadata = TorrentMetadata::new(v1, self.v2, self.torrent_bytes, self.info_bytes)?;
+        return Ok((metadata, self.info_hashes));
+    }
 }
 
 /// The bytes that precede a `meta version` entry of an info dict. Only a file that has them
 /// can be a BEP 52 torrent, anything else skips the v2 checks entirely.
 const META_VERSION_MARKER: &[u8] = b"12:meta versioni";
 
+/// A `.torrent` whose v2 half is valid.
+struct V2Half {
+    v2: ValidatedTorrentMetaV2Info,
+    /// The torrent also has the v1 fields (and they agree with the v2 half).
+    hybrid: bool,
+}
+
 /// Validate the v2 half of a `.torrent` that declares `meta version` 2, before the v1 half is
 /// even read: a broken v2 part is reported as what it is.
 ///
 /// `Ok(None)` means the file doesn't declare `meta version` 2 (it has no `meta version`, or
 /// one the v1 path deals with), so it is not a v2 torrent as far as this check goes.
-fn validate_v2_half(bytes: &[u8]) -> anyhow::Result<Option<ValidatedTorrentMetaV2Info>> {
+fn validate_v2_half(bytes: &[u8]) -> anyhow::Result<Option<V2Half>> {
     if !bytes
         .windows(META_VERSION_MARKER.len())
         .any(|window| window == META_VERSION_MARKER)
@@ -120,16 +151,23 @@ fn validate_v2_half(bytes: &[u8]) -> anyhow::Result<Option<ValidatedTorrentMetaV
         return Ok(None);
     }
     match validate_v2_torrent_file(bytes) {
-        Ok(validated) if validated.hybrid => Ok(Some(validated.v2)),
-        Ok(_) => bail!(
-            "{V2_ONLY_NOT_SUPPORTED}: its v2 metadata is valid, but this client can't download it"
-        ),
+        Ok(validated) => {
+            // A v2-only torrent is verified through its piece layers, so it needs all of them.
+            // A hybrid without them still works over v1.
+            if !validated.hybrid && !validated.v2.piece_layers_complete() {
+                bail!(V2_MISSING_LAYERS);
+            }
+            Ok(Some(V2Half {
+                v2: validated.v2,
+                hybrid: validated.hybrid,
+            }))
+        }
         Err(MetaV2Error::MissingMetaVersion | MetaV2Error::UnsupportedMetaVersion(_)) => Ok(None),
         Err(e) => Err(anyhow::Error::new(e).context("invalid BitTorrent v2 metadata")),
     }
 }
 
-fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
+pub(crate) fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
     trace!(
         "all fields in torrent: {:#?}",
         bencode::dyn_from_bytes::<ByteBuf>(&bytes)
@@ -144,7 +182,42 @@ fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
         let trimmed_len = trim_trailing_whitespace(&bytes).len();
         bytes.truncate(trimmed_len);
     }
-    let v2 = validate_v2_half(&bytes)?;
+    let v2_half = validate_v2_half(&bytes)?;
+
+    // A v2-only torrent has no v1 info to parse, and none is made up for it.
+    if let Some(V2Half { v2, hybrid: false }) = v2_half {
+        let info_bytes = Bytes::copy_from_slice(split_torrent_file(&bytes)?.info_bytes);
+        let borrowed = bencode::from_bytes::<TorrentTopLevel<ByteBuf<'_>>>(&bytes)
+            .map_err(|e| e.into_kind())
+            .context("error reading the top-level fields of the torrent")?;
+        let top = TorrentTopLevel {
+            announce: borrowed.announce.map(|b| ByteBufOwned::from(b.as_ref())),
+            announce_list: borrowed
+                .announce_list
+                .into_iter()
+                .map(|tier| {
+                    tier.into_iter()
+                        .map(|b| ByteBufOwned::from(b.as_ref()))
+                        .collect()
+                })
+                .collect(),
+            nodes: borrowed
+                .nodes
+                .into_iter()
+                .map(|(host, port)| (ByteBufOwned::from(host.as_ref()), port))
+                .collect(),
+        };
+        let info_hashes = InfoHashes::from_info_bytes(&info_bytes, false, Some(META_VERSION_V2))?;
+        return Ok(ParsedTorrentFile {
+            top,
+            v1: None,
+            v2: Some(v2),
+            info_hashes,
+            info_bytes,
+            torrent_bytes: bytes,
+        });
+    }
+    let v2 = v2_half.map(|half| half.v2);
 
     // BEP 52: check `meta version` first, so a torrent from a newer revision of the spec is
     // reported as such and not as a generic parse error.
@@ -158,9 +231,6 @@ fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
                 "torrent has meta version {v}, which this client does not support (supported: {})",
                 librqbit_core::info_hash::META_VERSION_V2
             )));
-        }
-        Err(e) if librqbit_core::torrent_metainfo::is_v2_only_torrent(&bytes) => {
-            return Err(anyhow::Error::new(e).context(V2_ONLY_NOT_SUPPORTED));
         }
         Err(e) => return Err(e.into()),
     };
@@ -177,11 +247,24 @@ fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
         true,
         parsed.info.data.meta_version,
     )?;
+    let TorrentMetaV1 {
+        announce,
+        announce_list,
+        nodes,
+        info,
+        ..
+    } = parsed.clone_to_owned(Some(&bytes));
     Ok(ParsedTorrentFile {
-        meta: parsed.clone_to_owned(Some(&bytes)),
-        info_hashes,
-        torrent_bytes: bytes,
+        top: TorrentTopLevel {
+            announce,
+            announce_list,
+            nodes,
+        },
+        v1: Some(info.data),
         v2,
+        info_hashes,
+        info_bytes: info.raw_bytes.0,
+        torrent_bytes: bytes,
     })
 }
 
@@ -276,15 +359,14 @@ async fn torrent_from_url(
     torrent_from_bytes(b).context("error decoding torrent")
 }
 
-fn compute_only_files_regex<ByteBuf: AsRef<[u8]>>(
-    torrent: &ValidatedTorrentMetaV1Info<ByteBuf>,
+fn compute_only_files_regex(
+    file_infos: &[FileInfo],
     filename_re: &str,
 ) -> anyhow::Result<Vec<usize>> {
     let filename_re = regex::Regex::new(filename_re).context("filename regex is incorrect")?;
     let mut only_files = Vec::new();
-    for (idx, fd) in torrent.iter_file_details().enumerate() {
-        let full_path = fd.filename.to_pathbuf();
-        if filename_re.is_match(full_path.to_str().unwrap()) {
+    for (idx, fi) in file_infos.iter().enumerate() {
+        if filename_re.is_match(fi.relative_filename.to_str().unwrap()) {
             only_files.push(idx);
         }
     }
@@ -295,7 +377,7 @@ fn compute_only_files_regex<ByteBuf: AsRef<[u8]>>(
 }
 
 fn compute_only_files(
-    info: &ValidatedTorrentMetaV1Info<ByteBufOwned>,
+    file_infos: &[FileInfo],
     only_files: Option<Vec<usize>>,
     only_files_regex: Option<String>,
     list_only: bool,
@@ -305,7 +387,7 @@ fn compute_only_files(
             bail!("only_files and only_files_regex are mutually exclusive");
         }
         (Some(mut only_files), None) => {
-            let total_files = info.iter_file_lengths().count();
+            let total_files = file_infos.len();
             for id in only_files.iter().copied() {
                 if id >= total_files {
                     bail!("file id {} is out of range", id);
@@ -316,13 +398,13 @@ fn compute_only_files(
             Ok(Some(only_files))
         }
         (None, Some(filename_re)) => {
-            let only_files = compute_only_files_regex(info, &filename_re)?;
-            for (idx, fd) in info.iter_file_details().enumerate() {
+            let only_files = compute_only_files_regex(file_infos, &filename_re)?;
+            for (idx, fi) in file_infos.iter().enumerate() {
                 if !only_files.contains(&idx) {
                     continue;
                 }
                 if !list_only {
-                    info!(filename=?fd.filename, "will download");
+                    info!(filename=?fi.relative_filename, "will download");
                 }
             }
             Ok(Some(only_files))
@@ -424,13 +506,11 @@ pub struct ListOnlyResponse {
     /// The primary 20-byte info hash, see [`InfoHashes::primary`].
     pub info_hash: Id20,
     pub info_hashes: InfoHashes,
-    pub info: ValidatedTorrentMetaV1Info<ByteBufOwned>,
-    /// The validated v2 half, for a hybrid torrent.
-    pub v2: Option<Arc<ValidatedTorrentMetaV2Info>>,
+    /// The metadata of the torrent: its files, name, torrent bytes, and its v1 and v2 info.
+    pub metadata: Arc<TorrentMetadata>,
     pub only_files: Option<Vec<usize>>,
     pub output_folder: PathBuf,
     pub seen_peers: Vec<SocketAddr>,
-    pub torrent_bytes: Bytes,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1429,7 +1509,7 @@ impl Session {
                                 .await
                             }
                             None => Err(anyhow::anyhow!(
-                                "{V2_ONLY_NOT_SUPPORTED}: the magnet link has a btmh (v2) \
+                                "{V2_ONLY_MAGNET_NOT_SUPPORTED}: the magnet link has a btmh (v2) \
                                  info hash but no btih (v1) one"
                             )),
                         };
@@ -1480,12 +1560,9 @@ impl Session {
                         }
                     };
 
-                    if !opts.list_only
-                        && !torrent.meta.info.data.private
-                        && !self.get_dht_nodes().is_empty()
-                    {
+                    if !opts.list_only && !torrent.private() && !self.get_dht_nodes().is_empty() {
                         let nodes = torrent
-                            .meta
+                            .top
                             .nodes
                             .iter()
                             .map(|(host, port)| {
@@ -1523,9 +1600,9 @@ impl Session {
                             .and_then(|tracker| url::Url::parse(tracker).ok());
                     };
                     let mut tracker_tiers: Vec<Vec<url::Url>> =
-                        if torrent.meta.announce_list.iter().flatten().next().is_some() {
+                        if torrent.top.announce_list.iter().flatten().next().is_some() {
                             torrent
-                                .meta
+                                .top
                                 .announce_list
                                 .iter()
                                 .map(|tier| {
@@ -1539,7 +1616,7 @@ impl Session {
                                 .collect()
                         } else {
                             torrent
-                                .meta
+                                .top
                                 .announce
                                 .as_ref()
                                 .and_then(|tracker| parse_tracker(tracker.as_ref()))
@@ -1556,16 +1633,10 @@ impl Session {
                     }
                     let trackers = tracker_tiers.iter().flatten().cloned().unique().collect();
 
+                    let (metadata, info_hashes) = torrent.into_metadata()?;
                     InternalAddResult {
-                        info_hashes: torrent.info_hashes,
-                        metadata: Some(
-                            TorrentMetadata::new(
-                                torrent.meta.info.data.validate()?,
-                                torrent.torrent_bytes,
-                                torrent.meta.info.raw_bytes.0,
-                            )?
-                            .with_v2(torrent.v2),
-                        ),
+                        info_hashes,
+                        metadata: Some(metadata),
                         trackers,
                         tracker_tiers,
                         name: None,
@@ -1581,13 +1652,14 @@ impl Session {
 
     fn get_default_subfolder_for_torrent(
         &self,
-        info: &ValidatedTorrentMetaV1Info<ByteBufOwned>,
+        metadata: &TorrentMetadata,
         magnet_name: Option<&str>,
     ) -> anyhow::Result<Option<PathBuf>> {
-        let files = info
-            .iter_file_details()
-            .map(|fd| Ok((fd.filename.to_pathbuf(), fd.len)))
-            .collect::<anyhow::Result<Vec<(PathBuf, u64)>>>()?;
+        let files = metadata
+            .file_infos
+            .iter()
+            .map(|fi| (fi.relative_filename.clone(), fi.len))
+            .collect::<Vec<(PathBuf, u64)>>();
         if files.len() < 2 {
             return Ok(None);
         }
@@ -1599,10 +1671,10 @@ impl Session {
             Ok(())
         }
 
-        if let Some(name) = info.name()
+        if let Some(name) = metadata.name.as_deref()
             && !name.is_empty()
         {
-            let pb = PathBuf::from(name.as_ref());
+            let pb = PathBuf::from(name);
             check_valid(&pb)?;
             return Ok(Some(pb));
         };
@@ -1658,7 +1730,7 @@ impl Session {
                 .await;
         }
 
-        let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
+        let private = metadata.as_ref().is_some_and(|m| m.private);
         self.tracker_tiers.write().insert(
             info_hash,
             if opts.disable_trackers {
@@ -1706,7 +1778,7 @@ impl Session {
                     // Add back seen_peers into the peer stream, as we consumed some peers
                     // while resolving the magnet.
                     seen_peers = resolved_magnet.seen_peers.clone();
-                    let peer_rx = if resolved_magnet.metadata.info.info().private {
+                    let peer_rx = if resolved_magnet.metadata.private {
                         drop(resolved_magnet.peer_rx);
                         let previous = self.tracker_controls.write().remove(&info_hash);
                         if let Some(previous) = previous {
@@ -1730,10 +1802,15 @@ impl Session {
             }
         };
 
-        trace!("Torrent metadata: {:#?}", &metadata.info.info());
+        trace!(
+            name = ?metadata.name,
+            version = ?info_hashes.version(),
+            files = metadata.file_infos.len(),
+            "Torrent metadata"
+        );
 
         let only_files = compute_only_files(
-            &metadata.info,
+            &metadata.file_infos,
             opts.only_files,
             opts.only_files_regex,
             opts.list_only,
@@ -1741,7 +1818,7 @@ impl Session {
 
         let output_folder = match (opts.output_folder, opts.sub_folder) {
             (None, None) => self.output_folder.join(
-                self.get_default_subfolder_for_torrent(&metadata.info, name.as_deref())?
+                self.get_default_subfolder_for_torrent(&metadata, name.as_deref())?
                     .unwrap_or_default(),
             ),
             (Some(o), None) => PathBuf::from(o),
@@ -1755,12 +1832,10 @@ impl Session {
             return Ok(AddTorrentResponse::ListOnly(ListOnlyResponse {
                 info_hash,
                 info_hashes,
-                info: metadata.info,
-                v2: metadata.v2,
+                metadata: Arc::new(metadata),
                 only_files,
                 output_folder,
                 seen_peers,
-                torrent_bytes: metadata.torrent_bytes,
             }));
         }
 
@@ -1872,7 +1947,7 @@ impl Session {
             .start(peer_rx, opts.paused)
             .context("error starting torrent")?;
 
-        if let Some(name) = metadata.info.name() {
+        if let Some(name) = &metadata.name {
             info!(?name, "added torrent");
         }
 
@@ -1926,7 +2001,8 @@ impl Session {
             .metadata
             .load_full()
             .context("missing managed metadata")?;
-        let additional = compute_only_files(&metadata.info, only_files, only_files_regex, false)?;
+        let additional =
+            compute_only_files(&metadata.file_infos, only_files, only_files_regex, false)?;
         if let Some(selected) =
             union_file_selection(handle.only_files(), additional, metadata.file_infos.len())
         {
@@ -2033,7 +2109,7 @@ impl Session {
         t: &Arc<ManagedTorrent>,
         announce: bool,
     ) -> Option<PeerStream> {
-        let is_private = t.with_metadata(|m| m.info.info().private).unwrap_or(false);
+        let is_private = t.with_metadata(|m| m.private).unwrap_or(false);
         self.make_peer_rx(
             t.info_hash(),
             t.shared().trackers.iter().cloned().collect(),
@@ -2330,11 +2406,11 @@ impl Session {
                 Ok(ResolveMagnetResult {
                     info_hashes,
                     metadata: TorrentMetadata::new(
-                        info,
+                        Some(info),
+                        v2,
                         torrent_file_from_info_bytes(info_bytes.as_ref(), trackers)?,
                         info_bytes.0,
-                    )?
-                    .with_v2(v2),
+                    )?,
                     peer_rx: rx,
                     seen_peers: {
                         let seen = seen.into_iter().collect_vec();
@@ -2356,12 +2432,6 @@ impl Session {
         path: &Path,
         opts: CreateTorrentOptions<'_>,
     ) -> Result<(CreateTorrentResult, ManagedTorrentHandle), ApiError> {
-        if opts.version == TorrentVersion::V2 {
-            return Err(ApiError::from((
-                StatusCode::BAD_REQUEST,
-                "serving v2-only torrents is not supported yet, create a hybrid torrent instead",
-            )));
-        }
         if !path.exists() {
             return Err(ApiError::from((
                 StatusCode::BAD_REQUEST,

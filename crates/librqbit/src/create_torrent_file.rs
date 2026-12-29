@@ -61,8 +61,7 @@ pub struct CreateTorrentOptions<'a> {
     ///
     /// - `V2` (BEP 52): `meta version` 2, a `file tree` with a `pieces root` per file and the
     ///   `piece layers` of files longer than a piece. Files are in tree order (sorted path
-    ///   bytes). No padding files, `pad_files` and `file_sha1` have no effect. rqbit can't
-    ///   transfer v2-only torrents yet, so `Session::create_and_serve_torrent` refuses them.
+    ///   bytes). No padding files, `pad_files` and `file_sha1` have no effect.
     /// - `Hybrid`: both halves in one info dict, from one pass over the data. The v1 half has
     ///   BEP 47 padding files after every file with data that doesn't end on a piece boundary
     ///   and is followed by more data (like `pad_files`, which is implied), so that it has the
@@ -1941,8 +1940,11 @@ mod tests {
         assert!(!dir.path().join(".pad").exists());
     }
 
+    /// A v2-only torrent created by rqbit is complete over its data on disk: its gaps are
+    /// virtual (nothing is written), the empty file is there, and the identity is v2-only.
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_v2_only_is_not_served_yet() {
+    async fn test_v2_only_initial_check_is_complete() {
+        crate::tests::test_util::setup_test_logging();
         let dir = v2_tree();
         let session = Session::new_with_opts(
             dir.path().into(),
@@ -1954,7 +1956,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let err = session
+        let (t, handle) = session
             .create_and_serve_torrent(
                 dir.path(),
                 CreateTorrentOptions {
@@ -1964,8 +1966,19 @@ mod tests {
                 },
             )
             .await
-            .map(|_| ())
-            .unwrap_err();
-        assert!(err.to_string().contains("not supported yet"), "{err:#}");
+            .unwrap();
+        assert_eq!(handle.version(), TorrentVersion::V2);
+        assert_eq!(handle.info_hashes(), t.info_hashes());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            handle.wait_until_completed(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let stats = handle.stats();
+        assert!(stats.finished, "{stats:?}");
+        assert_eq!(stats.progress_bytes, stats.total_bytes);
+        assert!(!dir.path().join(".pad").exists());
     }
 }

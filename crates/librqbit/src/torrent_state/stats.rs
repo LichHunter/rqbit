@@ -76,6 +76,11 @@ pub struct TorrentStats {
     pub total_bytes: u64,
     pub finished: bool,
     pub live: Option<LiveStats>,
+    /// For v2 and hybrid torrents: whether pieces are checked against the v2 (SHA-256)
+    /// hashes. `false` for a hybrid whose piece layers are missing: its v2 half is
+    /// unverified, only the v1 hashes are checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v2_verified: Option<bool>,
 }
 
 impl std::fmt::Display for TorrentStats {

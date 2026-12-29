@@ -25,8 +25,8 @@ use librqbit_core::info_hash::{InfoHashes, TorrentVersion};
 use librqbit_core::lengths::Lengths;
 
 use librqbit_core::spawn_utils::spawn_with_cancel;
-use librqbit_core::torrent_metainfo::ValidatedTorrentMetaV1Info;
-use librqbit_core::torrent_metainfo_v2::ValidatedTorrentMetaV2Info;
+use librqbit_core::torrent_metainfo::{FileDetailsAttrs, ValidatedTorrentMetaV1Info};
+use librqbit_core::torrent_metainfo_v2::{V2File, ValidatedTorrentMetaV2Info};
 pub use live::*;
 use parking_lot::RwLock;
 
@@ -45,6 +45,7 @@ use crate::chunk_tracker::ChunkTracker;
 use crate::file_info::FileInfo;
 use crate::layout::{LayoutFile, TorrentLayout};
 use crate::limits::LimitsConfig;
+use crate::piece_verifier::PieceVerifier;
 use crate::session::TorrentId;
 use crate::spawn_utils::BlockingSpawner;
 use crate::storage::BoxStorageFactory;
@@ -154,62 +155,177 @@ impl ManagedTorrentOptions {
     }
 }
 
-// Torrent bencodee "info" + some precomputed fields based on it for frequent access.
+/// Torrent bencode "info" + some precomputed fields based on it for frequent access.
+///
+/// It is version-neutral: a v1 torrent has `v1`, a v2-only one has `v2` (and no v1 info is
+/// made up for it), a hybrid has both. At least one is set. Code that needs the files, the
+/// name, the piece space or the verification should go through the fields below, not through
+/// a version's own info.
 pub struct TorrentMetadata {
-    pub info: ValidatedTorrentMetaV1Info<ByteBufOwned>,
+    /// The validated v1 info: set for v1 and hybrid torrents.
+    pub v1: Option<ValidatedTorrentMetaV1Info<ByteBufOwned>>,
+    /// The validated v2 info: set for v2 and hybrid torrents.
+    pub v2: Option<Arc<ValidatedTorrentMetaV2Info>>,
+    /// The piece space.
+    pub lengths: Lengths,
+    /// The files in the piece space, with the gaps of a v2-only torrent as virtual padding
+    /// files.
+    pub file_infos: FileInfos,
+    /// The name of the torrent (the name of the folder for a multi-file torrent), if it has a
+    /// non-empty one.
+    pub name: Option<String>,
+    /// BEP 27.
+    pub private: bool,
     pub torrent_bytes: Bytes,
     pub info_bytes: Bytes,
-    pub file_infos: FileInfos,
-    /// The validated v2 half of a hybrid torrent. Declared and checked, not transferred: the
-    /// torrent still downloads over v1.
-    pub v2: Option<Arc<ValidatedTorrentMetaV2Info>>,
+    /// How pieces are checked, chosen once for the torrent.
+    pub verifier: PieceVerifier,
 }
 
 impl TorrentMetadata {
+    /// Make the metadata of a torrent from its validated halves: `v1` for a v1 torrent, `v2`
+    /// for a v2-only one, both for a hybrid (whose consistency has been checked already).
+    #[allow(clippy::needless_return)]
     pub(crate) fn new(
-        info: ValidatedTorrentMetaV1Info<ByteBufOwned>,
+        v1: Option<ValidatedTorrentMetaV1Info<ByteBufOwned>>,
+        v2: Option<ValidatedTorrentMetaV2Info>,
         torrent_bytes: Bytes,
         info_bytes: Bytes,
     ) -> anyhow::Result<Self> {
-        // v1 and hybrid torrents lay their files out back to back.
-        let details = info.iter_file_details().collect::<Vec<_>>();
-        let layout = TorrentLayout::contiguous(
-            info.lengths().default_piece_length(),
-            details.iter().map(|fd| LayoutFile::new(fd.len, fd.attrs())),
-        )?;
-        let file_infos = details
-            .iter()
-            .zip(layout.files())
-            .map(|(fd, slot)| FileInfo {
-                relative_filename: fd.filename.to_pathbuf(),
-                offset_in_torrent: slot.offset_in_torrent,
-                piece_range: slot.piece_range.clone(),
-                len: fd.len,
-                attrs: fd.attrs(),
-                symlink_target: fd.symlink_target(),
-                sha1_hint: fd.sha1_hint(),
-            })
-            .collect::<FileInfos>();
-
-        Ok(Self {
-            info,
+        let v2 = v2.map(Arc::new);
+        let (lengths, file_infos) = match (&v1, &v2) {
+            // v1 and hybrid torrents lay their files out back to back, a hybrid's padding files
+            // are explicit.
+            (Some(info), _) => (*info.lengths(), contiguous_file_infos(info)?),
+            (None, Some(v2)) => v2_file_infos(v2)?,
+            (None, None) => bail!("the torrent has neither v1 nor v2 metadata"),
+        };
+        let name = match (&v1, &v2) {
+            (Some(info), _) => info.name().map(|n| n.into_owned()),
+            (None, Some(v2)) => Some(v2.name.clone()).filter(|n| !n.is_empty()),
+            (None, None) => None,
+        };
+        let private = v1.as_ref().is_some_and(|info| info.info().private)
+            || v2.as_ref().is_some_and(|v2| v2.private);
+        let verifier = PieceVerifier::new(v1.as_ref(), v2.as_ref(), &file_infos)?;
+        return Ok(Self {
+            v1,
+            v2,
+            lengths,
+            file_infos,
+            name,
+            private,
             torrent_bytes,
             info_bytes,
-            file_infos,
-            v2: None,
-        })
+            verifier,
+        });
     }
 
-    /// Attach the validated v2 half of a hybrid torrent.
     #[allow(clippy::needless_return)]
-    pub(crate) fn with_v2(mut self, v2: Option<ValidatedTorrentMetaV2Info>) -> Self {
-        self.v2 = v2.map(Arc::new);
-        return self;
+    pub fn lengths(&self) -> &Lengths {
+        return &self.lengths;
     }
 
-    pub fn lengths(&self) -> &Lengths {
-        self.info.lengths()
+    /// `name`, or `default()` when the torrent has none.
+    #[allow(clippy::needless_return)]
+    pub fn name_or_else(&self, default: impl FnOnce() -> String) -> String {
+        return self.name.clone().unwrap_or_else(default);
     }
+}
+
+#[allow(clippy::needless_return)]
+fn contiguous_file_infos(
+    info: &ValidatedTorrentMetaV1Info<ByteBufOwned>,
+) -> anyhow::Result<FileInfos> {
+    let details = info.iter_file_details().collect::<Vec<_>>();
+    let layout = TorrentLayout::contiguous(
+        info.lengths().default_piece_length(),
+        details.iter().map(|fd| LayoutFile::new(fd.len, fd.attrs())),
+    )?;
+    return Ok(details
+        .iter()
+        .zip(layout.files())
+        .map(|(fd, slot)| FileInfo {
+            relative_filename: fd.filename.to_pathbuf(),
+            offset_in_torrent: slot.offset_in_torrent,
+            piece_range: slot.piece_range.clone(),
+            len: fd.len,
+            attrs: fd.attrs(),
+            symlink_target: fd.symlink_target(),
+            sha1_hint: fd.sha1_hint(),
+        })
+        .collect::<FileInfos>());
+}
+
+/// The files of a v2-only torrent in its piece space.
+///
+/// Every file with data starts on a piece boundary (a piece-aligned layout), and the gaps
+/// that leaves are made into virtual BEP 47 padding files. That makes the piece space the
+/// contiguous space that a hybrid torrent describes with explicit padding files, so everything
+/// that handles padding (never stored, never requested, served as zeros) handles the gaps.
+#[allow(clippy::needless_return)]
+fn v2_file_infos(v2: &ValidatedTorrentMetaV2Info) -> anyhow::Result<(Lengths, FileInfos)> {
+    let aligned = TorrentLayout::piece_aligned(
+        v2.piece_length,
+        v2.files.iter().map(|f| LayoutFile::new(f.length, f.attrs)),
+    )?;
+    let lengths = Lengths::new(aligned.total_length(), v2.piece_length)
+        .context("the v2 torrent has no data")?;
+
+    // The v2 files, with a padding file in front of each file that starts after a gap.
+    let mut entries: Vec<(LayoutFile, Option<&V2File>)> = Vec::new();
+    let mut gaps = aligned.gaps().iter().peekable();
+    for (file, slot) in v2.files.iter().zip(aligned.files()) {
+        if file.has_data() {
+            while let Some(gap) = gaps.next_if(|gap| gap.end <= slot.offset_in_torrent) {
+                entries.push((
+                    LayoutFile::new(
+                        gap.end - gap.start,
+                        FileDetailsAttrs {
+                            padding: true,
+                            ..Default::default()
+                        },
+                    ),
+                    None,
+                ));
+            }
+        }
+        entries.push((LayoutFile::new(file.length, file.attrs), Some(file)));
+    }
+    let contiguous =
+        TorrentLayout::contiguous(v2.piece_length, entries.iter().map(|(layout, _)| *layout))?;
+    anyhow::ensure!(
+        contiguous.total_length() == aligned.total_length(),
+        "bug: the piece space with explicit gaps is {} bytes, the aligned one {}",
+        contiguous.total_length(),
+        aligned.total_length()
+    );
+
+    let file_infos = entries
+        .iter()
+        .zip(contiguous.files())
+        .map(|((layout, file), slot)| match file {
+            Some(file) => FileInfo {
+                relative_filename: file.path.iter().collect(),
+                offset_in_torrent: slot.offset_in_torrent,
+                piece_range: slot.piece_range.clone(),
+                len: layout.len,
+                attrs: file.attrs,
+                symlink_target: file.symlink_path.as_ref().map(|t| t.iter().collect()),
+                sha1_hint: None,
+            },
+            None => FileInfo {
+                relative_filename: PathBuf::from(".pad").join(layout.len.to_string()),
+                offset_in_torrent: slot.offset_in_torrent,
+                piece_range: slot.piece_range.clone(),
+                len: layout.len,
+                attrs: layout.attrs,
+                symlink_target: None,
+                sha1_hint: None,
+            },
+        })
+        .collect::<FileInfos>();
+    return Ok((lengths, file_infos));
 }
 
 /// Common information about torrent shared among all possible states.
@@ -262,11 +378,7 @@ impl ManagedTorrent {
 
     pub fn name(&self) -> Option<String> {
         if let Some(m) = &*self.metadata.load() {
-            return m
-                .info
-                .name()
-                .map(|n| n.into_owned())
-                .or_else(|| self.shared.magnet_name.clone());
+            return m.name.clone().or_else(|| self.shared.magnet_name.clone());
         }
         self.shared.magnet_name.clone()
     }
@@ -547,7 +659,7 @@ impl ManagedTorrent {
                 .metadata
                 .load()
                 .as_ref()
-                .map(|r| r.info.lengths().total_length())
+                .map(|r| r.lengths.total_length())
                 .unwrap_or_default(),
             file_progress: Vec::new(),
             state: S::Error,
@@ -556,6 +668,11 @@ impl ManagedTorrent {
             uploaded_bytes: 0,
             finished: false,
             live: None,
+            v2_verified: self
+                .metadata
+                .load()
+                .as_ref()
+                .and_then(|m| m.v2.is_some().then(|| m.verifier.verifies_v2())),
         };
 
         self.with_state(|s| {
