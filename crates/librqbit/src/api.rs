@@ -8,6 +8,7 @@ use librqbit_core::{
     Id32,
     info_hash::{InfoHashes, TorrentVersion},
     torrent_metainfo::{FileDetailsAttrs, ValidatedTorrentMetaV1Info},
+    torrent_metainfo_v2::ValidatedTorrentMetaV2Info,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
@@ -247,6 +248,7 @@ impl Api {
                             .to_string_lossy()
                             .into_owned(),
                         total_pieces,
+                        v2_piece_layers_complete: None,
 
                         // These will be filled in /details and /stats endpoints
                         files: None,
@@ -277,6 +279,11 @@ impl Api {
             Some(handle.id()),
             &info_hashes,
             handle.metadata.load().as_ref().map(|r| &r.info),
+            handle
+                .metadata
+                .load()
+                .as_ref()
+                .and_then(|r| r.v2.as_deref()),
             handle.name().as_deref(),
             only_files.as_deref(),
             output_folder,
@@ -413,6 +420,11 @@ impl Api {
                     Some(id),
                     &handle.info_hashes(),
                     handle.metadata.load().as_ref().map(|r| &r.info),
+                    handle
+                        .metadata
+                        .load()
+                        .as_ref()
+                        .and_then(|r| r.v2.as_deref()),
                     handle.name().as_deref(),
                     handle.only_files().as_deref(),
                     handle
@@ -438,6 +450,7 @@ impl Api {
             AddTorrentResponse::ListOnly(ListOnlyResponse {
                 info_hashes,
                 info,
+                v2,
                 only_files,
                 seen_peers,
                 output_folder,
@@ -450,6 +463,7 @@ impl Api {
                     None,
                     &info_hashes,
                     Some(&info),
+                    v2.as_deref(),
                     None,
                     only_files.as_deref(),
                     output_folder.to_string_lossy().into_owned().to_string(),
@@ -461,6 +475,11 @@ impl Api {
                     Some(id),
                     &handle.info_hashes(),
                     handle.metadata.load().as_ref().map(|r| &r.info),
+                    handle
+                        .metadata
+                        .load()
+                        .as_ref()
+                        .and_then(|r| r.v2.as_deref()),
                     handle.name().as_deref(),
                     handle.only_files().as_deref(),
                     handle
@@ -548,6 +567,10 @@ pub struct TorrentDetailsResponseFile {
     pub length: u64,
     pub included: bool,
     pub attributes: FileDetailsAttrs,
+    /// The BEP 52 `pieces root` (hex) of the file, for the files of a validated v2 or hybrid
+    /// torrent that have data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pieces_root: Option<String>,
 }
 
 #[derive(Default, Serialize)]
@@ -572,6 +595,11 @@ pub struct TorrentDetailsResponse {
     #[serde(default)]
     pub total_pieces: u32,
 
+    /// For v2 and hybrid torrents: whether the torrent carries the piece layer of every file
+    /// that needs one (a `.torrent` may omit them, magnet metadata always does).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_piece_layers_complete: Option<bool>,
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<TorrentDetailsResponseFile>>,
     #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
@@ -590,10 +618,14 @@ fn make_torrent_details(
     id: Option<TorrentId>,
     info_hashes: &InfoHashes,
     info: Option<&ValidatedTorrentMetaV1Info<ByteBufOwned>>,
+    v2: Option<&ValidatedTorrentMetaV2Info>,
     name: Option<&str>,
     only_files: Option<&[usize]>,
     output_folder: String,
 ) -> Result<TorrentDetailsResponse> {
+    // The v2 files are the v1 files without the padding files, in the same order (a hybrid is
+    // validated for that before it gets here).
+    let mut v2_files = v2.into_iter().flat_map(|v2| v2.files.iter());
     let files = match info {
         Some(info) => info
             .iter_file_details()
@@ -602,12 +634,22 @@ fn make_torrent_details(
                 let name = d.filename.to_string();
                 let components = d.filename.to_vec();
                 let included = only_files.map(|o| o.contains(&idx)).unwrap_or(true);
+                let attributes = d.attrs();
+                let pieces_root = if attributes.padding {
+                    None
+                } else {
+                    v2_files
+                        .next()
+                        .and_then(|f| f.pieces_root)
+                        .map(|root| Id32::new(root).as_string())
+                };
                 TorrentDetailsResponseFile {
                     name,
                     components,
                     length: d.len,
                     included,
-                    attributes: d.attrs(),
+                    attributes,
+                    pieces_root,
                 }
             })
             .collect(),
@@ -625,6 +667,7 @@ fn make_torrent_details(
         files: Some(files),
         output_folder,
         total_pieces,
+        v2_piece_layers_complete: v2.map(|v2| v2.piece_layers_complete()),
         stats: None,
     })
 }

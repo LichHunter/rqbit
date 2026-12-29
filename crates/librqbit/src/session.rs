@@ -69,6 +69,10 @@ use librqbit_core::{
     peer_id::generate_azereus_style,
     spawn_utils::spawn_with_cancel,
     torrent_metainfo::{TorrentMetaV1Owned, ValidatedTorrentMetaV1Info},
+    torrent_metainfo_v2::{
+        MetaV2Error, ValidatedTorrentMetaV2Info, trim_trailing_whitespace, validate_hybrid_info,
+        validate_torrent_file as validate_v2_torrent_file,
+    },
 };
 use librqbit_lsd::{LocalServiceDiscovery, LocalServiceDiscoveryOptions};
 use librqbit_utp::BindDevice;
@@ -95,6 +99,34 @@ struct ParsedTorrentFile {
     meta: TorrentMetaV1Owned,
     info_hashes: InfoHashes,
     torrent_bytes: Bytes,
+    /// The validated v2 half of a hybrid torrent.
+    v2: Option<ValidatedTorrentMetaV2Info>,
+}
+
+/// The bytes that precede a `meta version` entry of an info dict. Only a file that has them
+/// can be a BEP 52 torrent, anything else skips the v2 checks entirely.
+const META_VERSION_MARKER: &[u8] = b"12:meta versioni";
+
+/// Validate the v2 half of a `.torrent` that declares `meta version` 2, before the v1 half is
+/// even read: a broken v2 part is reported as what it is.
+///
+/// `Ok(None)` means the file doesn't declare `meta version` 2 (it has no `meta version`, or
+/// one the v1 path deals with), so it is not a v2 torrent as far as this check goes.
+fn validate_v2_half(bytes: &[u8]) -> anyhow::Result<Option<ValidatedTorrentMetaV2Info>> {
+    if !bytes
+        .windows(META_VERSION_MARKER.len())
+        .any(|window| window == META_VERSION_MARKER)
+    {
+        return Ok(None);
+    }
+    match validate_v2_torrent_file(bytes) {
+        Ok(validated) if validated.hybrid => Ok(Some(validated.v2)),
+        Ok(_) => bail!(
+            "{V2_ONLY_NOT_SUPPORTED}: its v2 metadata is valid, but this client can't download it"
+        ),
+        Err(MetaV2Error::MissingMetaVersion | MetaV2Error::UnsupportedMetaVersion(_)) => Ok(None),
+        Err(e) => Err(anyhow::Error::new(e).context("invalid BitTorrent v2 metadata")),
+    }
 }
 
 fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
@@ -102,6 +134,18 @@ fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
         "all fields in torrent: {:#?}",
         bencode::dyn_from_bytes::<ByteBuf>(&bytes)
     );
+    // A BEP 52 file may have trailing whitespace after the final `e`, which tools add and
+    // other clients accept. Plain v1 files are read exactly as before.
+    let mut bytes = bytes;
+    if bytes
+        .windows(META_VERSION_MARKER.len())
+        .any(|window| window == META_VERSION_MARKER)
+    {
+        let trimmed_len = trim_trailing_whitespace(&bytes).len();
+        bytes.truncate(trimmed_len);
+    }
+    let v2 = validate_v2_half(&bytes)?;
+
     // BEP 52: check `meta version` first, so a torrent from a newer revision of the spec is
     // reported as such and not as a generic parse error.
     let unsupported_meta_version = librqbit_core::torrent_metainfo::info_meta_version(&bytes)
@@ -137,6 +181,7 @@ fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
         meta: parsed.clone_to_owned(Some(&bytes)),
         info_hashes,
         torrent_bytes: bytes,
+        v2,
     })
 }
 
@@ -380,6 +425,8 @@ pub struct ListOnlyResponse {
     pub info_hash: Id20,
     pub info_hashes: InfoHashes,
     pub info: ValidatedTorrentMetaV1Info<ByteBufOwned>,
+    /// The validated v2 half, for a hybrid torrent.
+    pub v2: Option<Arc<ValidatedTorrentMetaV2Info>>,
     pub only_files: Option<Vec<usize>>,
     pub output_folder: PathBuf,
     pub seen_peers: Vec<SocketAddr>,
@@ -1511,11 +1558,14 @@ impl Session {
 
                     InternalAddResult {
                         info_hashes: torrent.info_hashes,
-                        metadata: Some(TorrentMetadata::new(
-                            torrent.meta.info.data.validate()?,
-                            torrent.torrent_bytes,
-                            torrent.meta.info.raw_bytes.0,
-                        )?),
+                        metadata: Some(
+                            TorrentMetadata::new(
+                                torrent.meta.info.data.validate()?,
+                                torrent.torrent_bytes,
+                                torrent.meta.info.raw_bytes.0,
+                            )?
+                            .with_v2(torrent.v2),
+                        ),
                         trackers,
                         tracker_tiers,
                         name: None,
@@ -1706,6 +1756,7 @@ impl Session {
                 info_hash,
                 info_hashes,
                 info: metadata.info,
+                v2: metadata.v2,
                 only_files,
                 output_folder,
                 seen_peers,
@@ -2264,6 +2315,17 @@ impl Session {
                 let info_hashes = expected
                     .verify_fetched(&fetched)
                     .context("fetched metadata doesn't match the magnet link")?;
+                // A hybrid's v2 half has to hold up as well, and agree with the v1 half. The
+                // metadata has no piece layers, those are for the hash requests of later slices.
+                let v2 = if info.meta_version == Some(librqbit_core::info_hash::META_VERSION_V2) {
+                    Some(
+                        validate_hybrid_info(info_bytes.as_ref(), &info)
+                            .map_err(anyhow::Error::new)
+                            .context("fetched metadata is an invalid BitTorrent v2 hybrid")?,
+                    )
+                } else {
+                    None
+                };
                 let info = info.validate()?;
                 Ok(ResolveMagnetResult {
                     info_hashes,
@@ -2271,7 +2333,8 @@ impl Session {
                         info,
                         torrent_file_from_info_bytes(info_bytes.as_ref(), trackers)?,
                         info_bytes.0,
-                    )?,
+                    )?
+                    .with_v2(v2),
                     peer_rx: rx,
                     seen_peers: {
                         let seen = seen.into_iter().collect_vec();

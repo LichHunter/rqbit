@@ -3,6 +3,9 @@
 //! BEP 52 slice 1: versioned identity. A `.torrent` that declares `meta version` 2 next to the v1
 //! fields is a hybrid: one info dict, two hashes. There is no v2 download support, so a v2-only
 //! torrent (or a `btmh`-only magnet) is refused.
+//!
+//! The hybrids built here have a valid v2 half (slice 2 validates it): a `file tree` with the
+//! real `pieces root`, and the matching `piece layers`.
 
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -14,6 +17,8 @@ use librqbit::{
 use librqbit_core::{
     hash_id::{Id20, Id32},
     info_hash::{InfoHashes, TorrentVersion},
+    merkle,
+    torrent_metainfo_v2::MetaV2Error,
 };
 use librqbit_protocol_test_support::{
     content::deterministic_bytes,
@@ -103,18 +108,37 @@ struct IdentityTorrent {
 
 impl IdentityTorrent {
     fn new(name: &str, seed: u64, kind: Kind) -> Self {
+        return Self::build(name, seed, kind, name, false);
+    }
+
+    /// A hybrid whose v2 half is broken, while the v1 half is fine: the `file tree` names the
+    /// file `tree_name` (so it disagrees with v1) and, with `zero_root`, has a zero root.
+    fn broken_hybrid(name: &str, seed: u64, tree_name: &str, zero_root: bool) -> Self {
+        return Self::build(name, seed, Kind::Hybrid, tree_name, zero_root);
+    }
+
+    fn build(name: &str, seed: u64, kind: Kind, tree_name: &str, zero_root: bool) -> Self {
         let content = deterministic_bytes(seed, 3 * PIECE_LENGTH / 2);
+        // The v2 half: the file has 2 pieces, so it has a piece layer.
+        let leaves = merkle::leaves_from_data(&content);
+        let layer = merkle::piece_layer_from_leaves(&leaves, PIECE_LENGTH as u64)
+            .expect("valid piece length");
+        let root = merkle::root_from_file_leaves(&leaves, PIECE_LENGTH as u64)
+            .expect("valid piece length");
+        let tree_root = if zero_root { [0u8; 32] } else { root };
+
         let mut info = b"d".to_vec();
         if kind != Kind::V1 {
-            // `file tree` is declared, not validated, in this slice.
             info.extend_from_slice(
                 format!(
-                    "9:file treed{}:{name}d0:d6:lengthi{}eeee",
-                    name.len(),
+                    "9:file treed{}:{tree_name}d0:d6:lengthi{}e11:pieces root32:",
+                    tree_name.len(),
                     content.len()
                 )
                 .as_bytes(),
             );
+            info.extend_from_slice(&tree_root);
+            info.extend_from_slice(b"eee");
         }
         info.extend_from_slice(format!("6:lengthi{}e", content.len()).as_bytes());
         if kind != Kind::V1 {
@@ -134,6 +158,14 @@ impl IdentityTorrent {
 
         let mut torrent = b"d4:info".to_vec();
         torrent.extend_from_slice(&info);
+        if kind != Kind::V1 {
+            let layer: Vec<u8> = layer.iter().flatten().copied().collect();
+            torrent.extend_from_slice(b"12:piece layersd32:");
+            torrent.extend_from_slice(&root);
+            torrent.extend_from_slice(format!("{}:", layer.len()).as_bytes());
+            torrent.extend_from_slice(&layer);
+            torrent.push(b'e');
+        }
         torrent.push(b'e');
         return Self { info, torrent };
     }
@@ -647,5 +679,312 @@ async fn hybrid_identity_survives_a_session_restart() -> Result<()> {
         .get(TorrentIdOrHash::Hash(Id20::new(v1_only.info_hash)))
         .context("v1 torrent not restored")?;
     assert_eq!(plain.version(), TorrentVersion::V1);
+    return Ok(());
+}
+
+// ---------------------------------------------------------------------------------------
+// Slice 2: the v2 half of a torrent is validated.
+// ---------------------------------------------------------------------------------------
+
+macro_rules! corpus {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            "../../librqbit_core/src/resources/test/libtorrent_v2/",
+            $name
+        )) as &[u8]
+    };
+}
+
+fn list_only() -> Option<AddTorrentOptions> {
+    return Some(AddTorrentOptions {
+        list_only: true,
+        disable_trackers: true,
+        ..Default::default()
+    });
+}
+
+fn is_hex_root(root: &Option<String>) -> bool {
+    return root
+        .as_deref()
+        .is_some_and(|r| r.len() == 64 && r.bytes().all(|b| b.is_ascii_hexdigit()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn libtorrent_v2_torrent_is_added_as_a_hybrid_with_its_pieces_root() -> Result<()> {
+    let session = TestSession::new().await?;
+    let AddTorrentResponse::Added(id, handle) = session
+        .add(AddTorrent::from_bytes(corpus!("v2.torrent").to_vec()))
+        .await?
+    else {
+        anyhow::bail!("expected the torrent to be added");
+    };
+    assert_eq!(handle.version(), TorrentVersion::Hybrid);
+    let v2_hash = handle
+        .info_hashes()
+        .v2()
+        .context("a hybrid has a v2 hash")?;
+    assert_eq!(
+        v2_hash.as_string(),
+        "597b180c1a170a585dfc5e85d834d69013ceda174b8f357d5bb1a0ca509faf0a"
+    );
+
+    let details = session.api().api_torrent_details(TorrentIdOrHash::Id(id))?;
+    let files = details.files.context("files")?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].name, "test64K");
+    assert_eq!(files[0].length, 65536);
+    assert_eq!(
+        files[0].pieces_root.as_deref(),
+        Some("60aae9c7b428f87e0713e88229e18f0adf12cd7b22a0dd8a92bb2485eb7af242")
+    );
+    assert_eq!(details.v2_piece_layers_complete, Some(true));
+    let json = serde_json::to_value(session.api().api_torrent_details(TorrentIdOrHash::Id(id))?)?;
+    assert_eq!(
+        json["files"][0]["pieces_root"],
+        "60aae9c7b428f87e0713e88229e18f0adf12cd7b22a0dd8a92bb2485eb7af242"
+    );
+    assert_eq!(json["v2_piece_layers_complete"], true);
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn libtorrent_hybrid_with_padding_lists_roots_for_real_files_only() -> Result<()> {
+    let session = TestSession::new().await?;
+    let response = session
+        .api()
+        .api_add_torrent(
+            AddTorrent::from_bytes(corpus!("v2_hybrid.torrent").to_vec()),
+            list_only(),
+        )
+        .await?;
+    assert_eq!(response.details.version, TorrentVersion::Hybrid);
+    assert_eq!(response.details.v2_piece_layers_complete, Some(true));
+    let files = response.details.files.context("files")?;
+    // 9 files, each followed by its pad.
+    assert_eq!(files.len(), 18);
+    let (pads, real): (Vec<_>, Vec<_>) = files.iter().partition(|f| f.attributes.padding);
+    assert_eq!(pads.len(), 9);
+    assert!(pads.iter().all(|f| f.pieces_root.is_none()));
+    assert_eq!(real.len(), 9);
+    assert!(real.iter().all(|f| is_hex_root(&f.pieces_root)));
+    assert_eq!(
+        real[0].pieces_root.as_deref(),
+        Some("8e31d30f9e25c6336768e978261219c8a9ee8ba81f1bf8a07d8b84664428ccc6")
+    );
+    assert_eq!(
+        real[8].pieces_root.as_deref(),
+        Some("77e9b83c9428ccfaf2423de0e8e4f7ae5ad52fdbc65a29af3d5dc3abb2fc420a")
+    );
+    assert_eq!(session.torrent_count(), 0);
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn libtorrent_hybrids_with_empty_files_are_accepted() -> Result<()> {
+    let session = TestSession::new().await?;
+    for (name, bytes) in [
+        ("empty-files-1", corpus!("empty-files-1.torrent")),
+        ("empty-files-4", corpus!("empty-files-4.torrent")),
+        ("v2_empty_file", corpus!("v2_empty_file.torrent")),
+        (
+            "v2_hybrid-missing-tailpad",
+            corpus!("v2_hybrid-missing-tailpad.torrent"),
+        ),
+        ("v2_identical_files", corpus!("v2_identical_files.torrent")),
+        ("v2_multipiece_file", corpus!("v2_multipiece_file.torrent")),
+    ] {
+        let response = session
+            .api()
+            .api_add_torrent(AddTorrent::from_bytes(bytes.to_vec()), list_only())
+            .await
+            .with_context(|| name.to_owned())?;
+        assert_eq!(response.details.version, TorrentVersion::Hybrid, "{name}");
+        assert!(
+            response.details.v2_piece_layers_complete.is_some(),
+            "{name}"
+        );
+    }
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn libtorrent_v2_only_torrent_is_refused_as_not_supported() -> Result<()> {
+    let session = TestSession::new().await?;
+    for name in ["v2_only", "v2_no_piece_layers", "v2_multiple_files"] {
+        let bytes = match name {
+            "v2_only" => corpus!("v2_only.torrent"),
+            "v2_no_piece_layers" => corpus!("v2_no_piece_layers.torrent"),
+            _ => corpus!("v2_multiple_files.torrent"),
+        };
+        let error = match session.add(AddTorrent::from_bytes(bytes.to_vec())).await {
+            Ok(_) => anyhow::bail!("{name}: a v2-only torrent must be refused"),
+            Err(error) => error,
+        };
+        let text = error_text(&error);
+        assert!(text.contains(V2_ONLY_MESSAGE), "{name}: {text}");
+        // It is valid, so this isn't an error of its metadata.
+        assert!(
+            error.downcast_ref::<MetaV2Error>().is_none(),
+            "{name}: {text}"
+        );
+    }
+    assert_eq!(session.torrent_count(), 0);
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_v2_torrents_are_refused_with_their_own_error() -> Result<()> {
+    type Check = fn(&MetaV2Error) -> bool;
+    let session = TestSession::new().await?;
+    let cases: Vec<(&str, &[u8], Check)> = vec![
+        // v2 only.
+        ("v2_zero_root", corpus!("v2_zero_root.torrent"), |e| {
+            matches!(e, MetaV2Error::ZeroPiecesRoot { .. })
+        }),
+        (
+            "v2_invalid_piece_layer_size",
+            corpus!("v2_invalid_piece_layer_size.torrent"),
+            |e| matches!(e, MetaV2Error::InvalidPieceLayerSize { .. }),
+        ),
+        (
+            "v2_invalid_root_hash",
+            corpus!("v2_invalid_root_hash.torrent"),
+            |e| matches!(e, MetaV2Error::PieceLayerRootMismatch { .. }),
+        ),
+        (
+            "v2_no_power2_piece",
+            corpus!("v2_no_power2_piece.torrent"),
+            |e| matches!(e, MetaV2Error::InvalidPieceLength(_)),
+        ),
+        (
+            "v2_unordered_files",
+            corpus!("v2_unordered_files.torrent"),
+            |e| matches!(e, MetaV2Error::Bencode(_)),
+        ),
+        (
+            "v2_overlong_integer",
+            corpus!("v2_overlong_integer.torrent"),
+            |e| matches!(e, MetaV2Error::Bencode(_)),
+        ),
+        (
+            "v2_deep_recursion",
+            corpus!("v2_deep_recursion.torrent"),
+            |e| matches!(e, MetaV2Error::Bencode(_)),
+        ),
+        (
+            "v2_invalid_pad_file",
+            corpus!("v2_invalid_pad_file.torrent"),
+            |e| matches!(e, MetaV2Error::PadFileInTree { .. }),
+        ),
+        (
+            "v2_same_root_single_piece",
+            corpus!("v2_same_root_single_piece.torrent"),
+            |e| matches!(e, MetaV2Error::SameRootDifferentLength { .. }),
+        ),
+        // Hybrids.
+        (
+            "v2_mismatching_metadata",
+            corpus!("v2_mismatching_metadata.torrent"),
+            |e| matches!(e, MetaV2Error::HybridPathMismatch { .. }),
+        ),
+        (
+            "v2_bad_file_alignment",
+            corpus!("v2_bad_file_alignment.torrent"),
+            |e| matches!(e, MetaV2Error::HybridBadAlignment { .. }),
+        ),
+    ];
+    for (name, bytes, check) in cases {
+        let error = match session.add(AddTorrent::from_bytes(bytes.to_vec())).await {
+            Ok(_) => anyhow::bail!("{name}: must be refused"),
+            Err(error) => error,
+        };
+        let text = error_text(&error);
+        assert!(!text.contains(V2_ONLY_MESSAGE), "{name}: {text}");
+        let typed = error
+            .downcast_ref::<MetaV2Error>()
+            .with_context(|| format!("{name}: no typed error in: {text}"))?;
+        assert!(check(typed), "{name}: {typed:?}");
+        assert!(
+            text.contains("invalid BitTorrent v2 metadata"),
+            "{name}: {text}"
+        );
+    }
+    assert_eq!(session.torrent_count(), 0);
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hybrid_torrent_file_may_have_trailing_whitespace() -> Result<()> {
+    let session = TestSession::new().await?;
+    let torrent = IdentityTorrent::new("hybrid-newline.bin", 20, Kind::Hybrid);
+    let mut bytes = torrent.torrent.clone();
+    bytes.extend_from_slice(b"\n");
+    let AddTorrentResponse::Added(_, handle) = session.add(AddTorrent::from_bytes(bytes)).await?
+    else {
+        anyhow::bail!("expected the torrent to be added");
+    };
+    assert_eq!(
+        handle.info_hashes(),
+        InfoHashes::hybrid(torrent.v1(), torrent.v2())
+    );
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hybrid_magnet_metadata_is_validated_without_piece_layers() -> Result<()> {
+    let session = TestSession::new().await?;
+    let torrent = IdentityTorrent::new("hybrid-valid-magnet.bin", 21, Kind::Hybrid);
+    let magnet = format!("magnet:?xt=urn:btih:{}", torrent.v1_hex());
+    let AddTorrentResponse::ListOnly(response) =
+        resolve_magnet(&session, magnet, torrent.v1(), &torrent.info).await?
+    else {
+        anyhow::bail!("expected a list-only response");
+    };
+    let v2 = response.v2.context("the v2 half of the hybrid is kept")?;
+    assert_eq!(v2.files.len(), 1);
+    assert!(v2.files[0].pieces_root.is_some());
+    // The file has 2 pieces, and a magnet's metadata has no piece layers.
+    assert!(!v2.piece_layers_complete());
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hybrid_magnet_metadata_that_fails_v2_validation_is_rejected() -> Result<()> {
+    type Check = fn(&MetaV2Error) -> bool;
+    let session = TestSession::new().await?;
+    let cases: Vec<(&str, IdentityTorrent, Check)> = vec![
+        (
+            "the v2 half names another file",
+            IdentityTorrent::broken_hybrid("hybrid-magnet-name.bin", 22, "other.bin", false),
+            |e| matches!(e, MetaV2Error::HybridPathMismatch { .. }),
+        ),
+        (
+            "the v2 half has a zero root",
+            IdentityTorrent::broken_hybrid(
+                "hybrid-magnet-root.bin",
+                23,
+                "hybrid-magnet-root.bin",
+                true,
+            ),
+            |e| matches!(e, MetaV2Error::ZeroPiecesRoot { .. }),
+        ),
+    ];
+    for (what, torrent, check) in cases {
+        let magnet = format!("magnet:?xt=urn:btih:{}", torrent.v1_hex());
+        let error = match resolve_magnet(&session, magnet, torrent.v1(), &torrent.info).await {
+            Ok(_) => anyhow::bail!("{what}: the metadata must be rejected"),
+            Err(error) => error,
+        };
+        let text = error_text(&error);
+        assert!(
+            text.contains("invalid BitTorrent v2 hybrid"),
+            "{what}: {text}"
+        );
+        let typed = error
+            .downcast_ref::<MetaV2Error>()
+            .with_context(|| format!("{what}: no typed error in: {text}"))?;
+        assert!(check(typed), "{what}: {typed:?}");
+    }
+    assert_eq!(session.torrent_count(), 0);
     return Ok(());
 }

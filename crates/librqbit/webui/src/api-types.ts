@@ -10,6 +10,8 @@ export interface TorrentFile {
   length: number;
   included: boolean;
   attributes: TorrentFileAttributes;
+  // The BEP 52 `pieces root` (hex), for the files of a v2 or hybrid torrent that have data.
+  pieces_root?: string;
 }
 
 export interface TorrentFileAttributes {
@@ -28,6 +30,8 @@ export interface TorrentDetails {
   version?: "v1" | "v2" | "hybrid";
   files: Array<TorrentFile>;
   total_pieces?: number;
+  // v2 and hybrid torrents: whether every file that needs a piece layer has one.
+  v2_piece_layers_complete?: boolean;
   output_folder: string;
 }
 
