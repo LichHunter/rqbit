@@ -290,6 +290,10 @@ pub(crate) struct LivePeerState {
 
     /// The peer negotiated BEP 55 `ut_holepunch` in its extended handshake.
     pub supports_holepunch: bool,
+
+    /// The peer announced BEP 21 `upload_only` (non-zero) in its extended
+    /// handshake.
+    pub upload_only: bool,
 }
 
 impl LivePeerState {
@@ -311,6 +315,7 @@ impl LivePeerState {
             tx,
             connection_kind,
             supports_holepunch: false,
+            upload_only: false,
         }
     }
 

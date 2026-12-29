@@ -475,14 +475,17 @@ impl TorrentStateLive {
     }
 
     /// Remember which peers introduced holepunch-capable contacts through PEX.
+    /// Only the first `considered` added contacts count: the ones the PEX
+    /// receiver actually accepted.
     pub(super) fn record_holepunch_introductions(
         &self,
         introducer: PeerHandle,
         message: &UtPex<ByteBuf<'_>>,
+        considered: usize,
     ) {
         let now = Instant::now();
         let mut state = self.holepunch.lock();
-        for contact in message.added_peers() {
+        for contact in message.added_peers().take(considered) {
             if contact.flags & PEX_FLAG_HOLEPUNCH == 0 {
                 continue;
             }

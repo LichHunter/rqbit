@@ -102,8 +102,54 @@ impl<B: ByteBufT> UtPex<B> {
     }
 }
 
+/// Contacts per list a receiver fully processes in a non-initial message.
+/// BEP 11 asks senders to stay within 50; libtorrent can send more, so
+/// up to this many are tolerated.
+pub const PEX_PROCESS_LIMIT: usize = 100;
+/// Contacts per list beyond which a non-initial message is an egregious
+/// violation (BEP 11: "Clients may disconnect peers that egregiously violate
+/// these constraints"). Lists between the two limits are truncated.
+pub const PEX_VIOLATION_LIMIT: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PexError {
+    #[error("PEX flag count does not match address count")]
+    FlagCountMismatch,
+    #[error("duplicate added PEX contact")]
+    DuplicateAdded,
+    #[error("PEX contact both added and dropped")]
+    AddedAndDropped,
+    #[error("duplicate dropped PEX contact")]
+    DuplicateDropped,
+    #[error("PEX update has {count} added contacts (limit {limit})", limit = PEX_VIOLATION_LIMIT)]
+    TooManyAdded { count: usize },
+    #[error("PEX update has {count} dropped contacts (limit {limit})", limit = PEX_VIOLATION_LIMIT)]
+    TooManyDropped { count: usize },
+    /// None of `added`, `added6`, `dropped`, `dropped6` is present. Invalid
+    /// per BEP 11, but not egregious: receivers ignore it.
+    #[error("PEX message has none of added, added6, dropped, dropped6")]
+    NoFields,
+}
+
 impl<'a> UtPex<ByteBuf<'a>> {
-    pub fn validate(&self, initial: bool) -> Result<(), &'static str> {
+    /// Whether any of `added`, `added6`, `dropped`, `dropped6` is present
+    /// (possibly with an empty value).
+    pub fn has_fields(&self) -> bool {
+        return self.added.is_some()
+            || self.added6.is_some()
+            || self.dropped.is_some()
+            || self.dropped6.is_some();
+    }
+
+    /// Whether the message carries no contacts at all.
+    pub fn is_empty(&self) -> bool {
+        return self.added_peers().next().is_none() && self.dropped_peers().next().is_none();
+    }
+
+    pub fn validate(&self, initial: bool) -> Result<(), PexError> {
+        if !self.has_fields() {
+            return Err(PexError::NoFields);
+        }
         for (peers, flags) in [
             (
                 self.added.as_ref().map(|peers| peers.iter().count()),
@@ -117,29 +163,33 @@ impl<'a> UtPex<ByteBuf<'a>> {
             if let Some(flags) = flags
                 && flags.iter().count() != peers.unwrap_or_default()
             {
-                return Err("PEX flag count does not match address count");
+                return Err(PexError::FlagCountMismatch);
             }
         }
         let mut added = HashSet::new();
         for peer in self.added_peers() {
             if !added.insert(peer.addr) {
-                return Err("duplicate added PEX contact");
+                return Err(PexError::DuplicateAdded);
             }
         }
         let mut dropped = HashSet::new();
         for peer in self.dropped_peers() {
             if added.contains(&peer.addr) {
-                return Err("PEX contact both added and dropped");
+                return Err(PexError::AddedAndDropped);
             }
             if !dropped.insert(peer.addr) {
-                return Err("duplicate dropped PEX contact");
+                return Err(PexError::DuplicateDropped);
             }
         }
-        if added.is_empty() && dropped.is_empty() {
-            return Err("empty PEX update");
-        }
-        if !initial && (added.len() > 50 || dropped.len() > 50) {
-            return Err("PEX update exceeds 50 added or dropped contacts");
+        if !initial {
+            if added.len() > PEX_VIOLATION_LIMIT {
+                return Err(PexError::TooManyAdded { count: added.len() });
+            }
+            if dropped.len() > PEX_VIOLATION_LIMIT {
+                return Err(PexError::TooManyDropped {
+                    count: dropped.len(),
+                });
+            }
         }
         return Ok(());
     }
@@ -247,9 +297,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_empty_and_overlapping_updates() {
+    fn validates_absent_fields_overlap_and_duplicates() {
         let empty = UtPex::<ByteBufOwned>::default();
-        assert!(empty.as_borrowed().validate(true).is_err());
+        assert_eq!(empty.as_borrowed().validate(true), Err(PexError::NoFields));
         let address: SocketAddr = "127.0.0.1:1234".parse().unwrap();
         let overlap = UtPex::from_addrs([address].into_iter(), [address].into_iter());
         assert!(overlap.as_borrowed().validate(true).is_err());
@@ -288,24 +338,130 @@ mod tests {
         assert!(from_bytes::<UtPex<ByteBuf>>(b"d6:added617:abcdefghijklmnopqe").is_err());
     }
 
-    #[test]
-    fn enforces_combined_family_limits_after_initial_message() {
-        let addresses: Vec<SocketAddr> = (1..=51)
+    fn addresses(count: u16) -> Vec<SocketAddr> {
+        return (1..=count)
             .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
             .collect();
-        let initial = UtPex::from_addrs(addresses.iter().copied(), std::iter::empty());
-        assert_eq!(initial.as_borrowed().validate(true), Ok(()));
-        assert!(initial.as_borrowed().validate(false).is_err());
-        let update = UtPex::from_addrs(addresses[..50].iter().copied(), std::iter::empty());
-        assert_eq!(update.as_borrowed().validate(false), Ok(()));
-        let dropped = UtPex::from_addrs(std::iter::empty(), addresses.iter().copied());
-        assert!(dropped.as_borrowed().validate(false).is_err());
-        let ipv6: SocketAddr = "[::1]:6789".parse().unwrap();
-        let mixed = UtPex::from_addrs(
-            addresses[..50].iter().copied().chain([ipv6]),
+    }
+
+    #[test]
+    fn non_initial_added_and_dropped_limits() {
+        // (entries, valid when non-initial)
+        for (count, ok) in [
+            (50, true),
+            (51, true),
+            (100, true),
+            (101, true),
+            (500, true),
+            (501, false),
+        ] {
+            let list = addresses(count);
+            let added = UtPex::from_addrs(list.iter().copied(), std::iter::empty());
+            let dropped = UtPex::from_addrs(std::iter::empty(), list.iter().copied());
+            assert_eq!(added.as_borrowed().validate(false).is_ok(), ok, "{count}");
+            assert_eq!(dropped.as_borrowed().validate(false).is_ok(), ok, "{count}");
+            // The initial message is never size-limited.
+            assert_eq!(added.as_borrowed().validate(true), Ok(()), "{count}");
+            assert_eq!(dropped.as_borrowed().validate(true), Ok(()), "{count}");
+        }
+        let list = addresses(501);
+        assert_eq!(
+            UtPex::from_addrs(list.iter().copied(), std::iter::empty())
+                .as_borrowed()
+                .validate(false),
+            Err(PexError::TooManyAdded { count: 501 })
+        );
+        assert_eq!(
+            UtPex::from_addrs(std::iter::empty(), list.iter().copied())
+                .as_borrowed()
+                .validate(false),
+            Err(PexError::TooManyDropped { count: 501 })
+        );
+    }
+
+    #[test]
+    fn limits_count_both_address_families_combined() {
+        let ipv6 = |port: u16| SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+        let mixed = |v4: u16, v6: u16| {
+            addresses(v4)
+                .into_iter()
+                .chain((1..=v6).map(ipv6))
+                .collect::<Vec<_>>()
+        };
+        let ok = UtPex::from_addrs(mixed(250, 250).into_iter(), std::iter::empty());
+        assert_eq!(ok.as_borrowed().validate(false), Ok(()));
+        assert_eq!(ok.as_borrowed().added_peers().count(), 500);
+        let over = UtPex::from_addrs(mixed(250, 251).into_iter(), std::iter::empty());
+        assert_eq!(
+            over.as_borrowed().validate(false),
+            Err(PexError::TooManyAdded { count: 501 })
+        );
+        let over = UtPex::from_addrs(std::iter::empty(), mixed(251, 250).into_iter());
+        assert_eq!(
+            over.as_borrowed().validate(false),
+            Err(PexError::TooManyDropped { count: 501 })
+        );
+    }
+
+    #[test]
+    fn oversized_lists_survive_a_wire_roundtrip() {
+        let list = addresses(500);
+        let message = UtPex::from_addrs(list[..400].iter().copied(), list[400..].iter().copied());
+        let mut bytes = Vec::new();
+        bencode_serialize_to_writer(message.as_borrowed(), &mut bytes).unwrap();
+        let decoded = from_bytes::<UtPex<ByteBuf>>(&bytes).unwrap();
+        assert_eq!(decoded.validate(false), Ok(()));
+        assert_eq!(decoded.added_peers().count(), 400);
+        assert_eq!(decoded.dropped_peers().count(), 100);
+    }
+
+    #[test]
+    fn present_but_empty_fields_are_a_valid_noop_and_absent_fields_are_not() {
+        // Each of the four fields present with an empty value.
+        for encoded in [
+            b"d5:added0:e".as_slice(),
+            b"d6:added60:e",
+            b"d7:dropped0:e",
+            b"d8:dropped60:e",
+            b"d5:added0:6:added60:7:dropped0:8:dropped60:e",
+        ] {
+            let message = from_bytes::<UtPex<ByteBuf>>(encoded).unwrap();
+            assert!(message.has_fields(), "{encoded:?}");
+            assert!(message.is_empty(), "{encoded:?}");
+            assert_eq!(message.validate(true), Ok(()), "{encoded:?}");
+            assert_eq!(message.validate(false), Ok(()), "{encoded:?}");
+        }
+        // No contact field at all: invalid, but a distinct, ignorable error.
+        for encoded in [b"de".as_slice(), b"d7:added.f0:e", b"d1:xi1ee"] {
+            let message = from_bytes::<UtPex<ByteBuf>>(encoded).unwrap();
+            assert!(!message.has_fields(), "{encoded:?}");
+            assert_eq!(message.validate(true), Err(PexError::NoFields));
+            assert_eq!(message.validate(false), Err(PexError::NoFields));
+        }
+        let populated = UtPex::from_addrs(addresses(1).into_iter(), std::iter::empty());
+        assert!(populated.as_borrowed().has_fields());
+        assert!(!populated.as_borrowed().is_empty());
+    }
+
+    #[test]
+    fn structural_violations_stay_errors_regardless_of_size() {
+        let list = addresses(10);
+        let overlap = UtPex::from_addrs(list.iter().copied(), list[..1].iter().copied());
+        assert_eq!(
+            overlap.as_borrowed().validate(true),
+            Err(PexError::AddedAndDropped)
+        );
+        let duplicate = UtPex::from_addrs(
+            list.iter().copied().chain(list[..1].iter().copied()),
             std::iter::empty(),
         );
-        assert!(mixed.as_borrowed().validate(false).is_err());
+        assert_eq!(
+            duplicate.as_borrowed().validate(false),
+            Err(PexError::DuplicateAdded)
+        );
+        let short_flags = b"d5:added12:\x7f\0\0\x01\x04\xd2\x7f\0\0\x01\x16\x2e7:added.f1:\0e";
+        let message = from_bytes::<UtPex<ByteBuf>>(short_flags).unwrap();
+        assert_eq!(message.validate(false), Err(PexError::FlagCountMismatch));
     }
 
     fn decode_hex(s: &str) -> Vec<u8> {
