@@ -89,9 +89,12 @@ pub use error::{Error, Result};
 
 pub use api::Api;
 pub use api_error::{ApiError, WithStatus, WithStatusError};
-pub use create_torrent_file::{CreateTorrentOptions, CreateTorrentResult, create_torrent};
+pub use create_torrent_file::{
+    CreateTorrentError, CreateTorrentOptions, CreateTorrentResult, create_torrent,
+};
 pub use dht;
 pub use dht::{DhtCoordinator, DhtNodeConfig};
+pub use librqbit_core::info_hash::TorrentVersion;
 pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 pub use listen::{ListenerMode, ListenerOptions};
 pub use peer_connection::PeerConnectionOptions;

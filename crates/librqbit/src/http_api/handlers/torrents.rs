@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ApiState;
 use crate::{
-    AddTorrent, ApiError, CreateTorrentOptions, SUPPORTED_SCHEMES,
+    AddTorrent, ApiError, CreateTorrentOptions, SUPPORTED_SCHEMES, TorrentVersion,
     api::{ApiTorrentListOpts, Result, TorrentIdOrHash},
     api_error::WithStatusError,
     http_api::timeout::Timeout,
@@ -368,6 +368,9 @@ pub struct HttpCreateTorrentOptions {
     file_sha1: bool,
     #[serde(default)]
     include_symlinks: bool,
+    /// `v1` (default) or `hybrid`. `v2` is not supported yet: rqbit can't seed v2-only torrents.
+    #[serde(default)]
+    version: TorrentVersion,
 }
 
 pub async fn h_create_torrent(
@@ -379,6 +382,14 @@ pub async fn h_create_torrent(
         return Err((
             StatusCode::FORBIDDEN,
             "creating torrents not allowed. Enable through CLI options",
+        )
+            .into());
+    }
+
+    if opts.version == TorrentVersion::V2 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "creating v2-only torrents is not supported yet, rqbit can't seed them. Use version=hybrid",
         )
             .into());
     }
@@ -396,6 +407,7 @@ pub async fn h_create_torrent(
         file_attributes: opts.file_attributes,
         file_sha1: opts.file_sha1,
         include_symlinks: opts.include_symlinks,
+        version: opts.version,
     };
 
     let (torrent, handle) = state

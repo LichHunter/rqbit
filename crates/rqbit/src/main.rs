@@ -15,6 +15,7 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ConnectionOptions,
     CreateTorrentOptions, DhtSessionConfig, ListOnlyResponse, ListenerMode, ListenerOptions,
     PeerConnectionOptions, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
+    TorrentVersion,
     dht::DhtPersistenceConfig,
     http_api::{HttpApi, HttpApiOptions},
     librqbit_spawn,
@@ -419,6 +420,11 @@ struct ShareOpts {
     /// BEP 47: include symlinks that point to a file or directory inside the shared directory. Others are skipped.
     #[arg(long)]
     include_symlinks: bool,
+
+    /// BEP 52: create a hybrid torrent that has both a v1 and a v2 info hash (implies --pad-files).
+    /// There is no v2-only option, as rqbit can't seed v2-only torrents yet.
+    #[arg(long)]
+    hybrid: bool,
 
     /// Tracker URLs to share to (comma separated). Will append these to trackers from RQBIT_TRACKERS_FILENAME.
     #[arg(value_delimiter = ',', num_args = 0..32)]
@@ -981,6 +987,11 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
                         file_attributes: share_opts.file_attributes,
                         file_sha1: share_opts.file_sha1,
                         include_symlinks: share_opts.include_symlinks,
+                        version: if share_opts.hybrid {
+                            TorrentVersion::Hybrid
+                        } else {
+                            TorrentVersion::V1
+                        },
                         ..Default::default()
                     },
                 )

@@ -64,7 +64,7 @@ use itertools::Itertools;
 use librqbit_core::{
     crate_version,
     directories::get_configuration_directory,
-    info_hash::InfoHashes,
+    info_hash::{InfoHashes, TorrentVersion},
     magnet::{Magnet, MagnetPeer},
     peer_id::generate_azereus_style,
     spawn_utils::spawn_with_cancel,
@@ -2356,6 +2356,12 @@ impl Session {
         path: &Path,
         opts: CreateTorrentOptions<'_>,
     ) -> Result<(CreateTorrentResult, ManagedTorrentHandle), ApiError> {
+        if opts.version == TorrentVersion::V2 {
+            return Err(ApiError::from((
+                StatusCode::BAD_REQUEST,
+                "serving v2-only torrents is not supported yet, create a hybrid torrent instead",
+            )));
+        }
         if !path.exists() {
             return Err(ApiError::from((
                 StatusCode::BAD_REQUEST,
