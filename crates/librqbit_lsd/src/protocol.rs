@@ -1,5 +1,5 @@
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     str::{FromStr, from_utf8},
 };
 
@@ -38,28 +38,24 @@ pub(crate) fn parse_announce(buffer: &[u8]) -> anyhow::Result<AnnounceMessage<'_
         buffer.len() <= MAX_PACKET_BYTES,
         "LSD announce exceeds packet limit"
     );
+    const REQUEST_LINE: &[u8] = b"BT-SEARCH * HTTP/1.1";
+    // Real senders are not uniform about line endings: accept CRLF, bare LF and mixes.
+    // httparse tolerates bare LF; stray CRs inside lines are rejected by it as invalid.
     ensure!(
-        buffer.starts_with(b"BT-SEARCH * HTTP/1.1\r\n"),
+        buffer.starts_with(REQUEST_LINE)
+            && matches!(
+                &buffer[REQUEST_LINE.len()..],
+                [b'\n', ..] | [b'\r', b'\n', ..]
+            ),
         "invalid LSD request line"
     );
-    for (index, byte) in buffer.iter().enumerate() {
-        if *byte == b'\n' {
-            ensure!(index > 0 && buffer[index - 1] == b'\r', "LSD requires CRLF");
-        }
-        if *byte == b'\r' {
-            ensure!(buffer.get(index + 1) == Some(&b'\n'), "LSD requires CRLF");
-        }
-    }
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut request = httparse::Request::new(&mut headers);
-    let end = match request.parse(buffer).context("invalid LSD request")? {
-        httparse::Status::Complete(end) => end,
+    // Anything after the blank line terminating the header block is ignored.
+    match request.parse(buffer).context("invalid LSD request")? {
+        httparse::Status::Complete(_) => {}
         httparse::Status::Partial => anyhow::bail!("incomplete LSD announce"),
     };
-    ensure!(
-        buffer[end..].is_empty() || &buffer[end..] == b"\r\n",
-        "unexpected LSD body"
-    );
     let mut host = None;
     let mut port = None;
     let mut hashes = Vec::new();
@@ -80,14 +76,7 @@ pub(crate) fn parse_announce(buffer: &[u8]) -> anyhow::Result<AnnounceMessage<'_
         }
         if header.name.eq_ignore_ascii_case("host") {
             ensure!(host.is_none(), "duplicate LSD Host");
-            let parsed: SocketAddr = from_utf8(header.value)?
-                .parse()
-                .context("invalid LSD Host")?;
-            ensure!(
-                parsed == SocketAddr::V4(LSD_IPV4) || parsed == SocketAddr::V6(LSD_IPV6),
-                "incorrect LSD multicast Host"
-            );
-            host = Some(parsed);
+            host = Some(parse_host(from_utf8(header.value)?)?);
         } else if header.name.eq_ignore_ascii_case("port") {
             ensure!(port.is_none(), "duplicate LSD Port");
             ensure!(
@@ -111,6 +100,42 @@ pub(crate) fn parse_announce(buffer: &[u8]) -> anyhow::Result<AnnounceMessage<'_
         host: host.context("missing LSD Host")?,
         port: port.context("missing LSD Port")?,
     });
+}
+
+/// Parses a Host header value naming the LSD multicast group, with or without the port.
+/// The address is compared as a parsed IP (so equivalent IPv6 spellings match); a different
+/// group or an explicit port other than 6771 is rejected. Returns the canonical group address.
+fn parse_host(value: &str) -> anyhow::Result<SocketAddr> {
+    let value = value.trim();
+    let (ip, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (ip, rest) = rest.split_once(']').context("invalid LSD Host")?;
+        let port = match rest {
+            "" => None,
+            _ => Some(rest.strip_prefix(':').context("invalid LSD Host")?),
+        };
+        (ip, port)
+    } else if value.bytes().filter(|byte| *byte == b':').count() == 1 {
+        let (ip, port) = value.split_once(':').context("invalid LSD Host")?;
+        (ip, Some(port))
+    } else {
+        (value, None)
+    };
+    let ip: IpAddr = ip.parse().context("invalid LSD Host")?;
+    if let Some(port) = port {
+        ensure!(
+            !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()),
+            "invalid LSD Host port"
+        );
+        ensure!(
+            port.parse::<u16>().ok() == Some(LSD_IPV4.port()),
+            "incorrect LSD Host port"
+        );
+    }
+    return match ip {
+        IpAddr::V4(ip) if ip == *LSD_IPV4.ip() => Ok(LSD_IPV4.into()),
+        IpAddr::V6(ip) if ip == *LSD_IPV6.ip() => Ok(LSD_IPV6.into()),
+        _ => anyhow::bail!("incorrect LSD multicast Host"),
+    };
 }
 
 #[cfg(test)]
@@ -150,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_incomplete_requests_and_bodies() {
+    fn rejects_incomplete_requests_and_ignores_trailing_bytes() {
         let packet = message(b"");
         let header_end = packet.len() - 2;
         for length in 0..header_end {
@@ -160,15 +185,22 @@ mod tests {
             );
         }
         assert!(parse_announce(&packet[..header_end]).is_ok());
-        for suffix in [&b"body"[..], &b"\r\n"[..], &b"BT-SEARCH * HTTP/1.1\r\n"[..]] {
-            let mut invalid = packet.clone();
-            invalid.extend_from_slice(suffix);
-            assert!(parse_announce(&invalid).is_err());
+        for suffix in [
+            &b"body"[..],
+            &b"\r\n"[..],
+            &b"BT-SEARCH * HTTP/1.1\r\n"[..],
+            &b"\x00\xff\r\n\r\n"[..],
+        ] {
+            let mut valid = packet.clone();
+            valid.extend_from_slice(suffix);
+            let parsed = parse_announce(&valid).unwrap();
+            assert_eq!(parsed.hashes.len(), 1);
+            assert_eq!(parsed.port, 12345);
         }
     }
 
     #[test]
-    fn rejects_wrong_request_line_and_line_endings() {
+    fn rejects_wrong_request_line_and_stray_cr() {
         let packet = String::from_utf8(message(b"")).unwrap();
         for line in [
             "GET * HTTP/1.1",
@@ -182,7 +214,61 @@ mod tests {
                 "{line}"
             );
         }
-        assert!(parse_announce(packet.replace("\r\n", "\n").as_bytes()).is_err());
+        assert!(parse_announce(packet.replace("\r\n", "\r").as_bytes()).is_err());
+        assert!(parse_announce(packet.replace("12345", "12\r345").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn accepts_lf_only_and_mixed_line_endings() {
+        let packet = String::from_utf8(message(b"cookie: abc\r\n")).unwrap();
+        let lf = packet.replace("\r\n", "\n");
+        let parsed = parse_announce(lf.as_bytes()).unwrap();
+        assert_eq!(parsed.hashes.len(), 1);
+        assert_eq!(parsed.port, 12345);
+        assert_eq!(parsed.cookie, Some(&b"abc"[..]));
+        // Mixed: LF on the request line and Port, CRLF elsewhere, LF terminator.
+        let mixed = packet
+            .replacen("HTTP/1.1\r\n", "HTTP/1.1\n", 1)
+            .replacen("Port: 12345\r\n", "Port: 12345\n", 1)
+            .replace("\r\n\r\n\r\n", "\r\n\n");
+        let parsed = parse_announce(mixed.as_bytes()).unwrap();
+        assert_eq!(parsed.port, 12345);
+        assert_eq!(parsed.cookie, Some(&b"abc"[..]));
+        // LF-only with no trailing extra line.
+        let short = lf.trim_end_matches('\n').to_owned() + "\n\n";
+        assert!(parse_announce(short.as_bytes()).is_ok());
+        // Missing terminating blank line is still incomplete.
+        let open = lf.trim_end_matches('\n').to_owned() + "\n";
+        assert!(parse_announce(open.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn accepts_host_with_or_without_port_and_equivalent_ipv6_spellings() {
+        let packet = String::from_utf8(message(b"")).unwrap();
+        for host in [
+            "239.192.152.143",
+            "239.192.152.143:6771",
+            "239.192.152.143:06771",
+        ] {
+            let replaced = packet.replace("239.192.152.143:6771", host);
+            let parsed = parse_announce(replaced.as_bytes())
+                .unwrap_or_else(|error| panic!("{host}: {error:#}"));
+            assert_eq!(parsed.host, SocketAddr::V4(LSD_IPV4));
+        }
+        for host in [
+            "[ff15::efc0:988f]:6771",
+            "[ff15::efc0:988f]",
+            "ff15::efc0:988f",
+            "[FF15::EFC0:988F]:6771",
+            "[ff15:0:0:0:0:0:efc0:988f]:6771",
+            "[ff15:0000:0000:0000:0000:0000:efc0:988f]",
+            "[ff15::0:efc0:988f]:6771",
+        ] {
+            let replaced = packet.replace("239.192.152.143:6771", host);
+            let parsed = parse_announce(replaced.as_bytes())
+                .unwrap_or_else(|error| panic!("{host}: {error:#}"));
+            assert_eq!(parsed.host, SocketAddr::V6(LSD_IPV6));
+        }
     }
 
     #[test]
@@ -229,9 +315,18 @@ mod tests {
         for host in [
             "127.0.0.1:6771",
             "239.192.152.143:6772",
-            "239.192.152.143",
+            "239.192.152.143:",
+            "239.192.152.143:67x1",
+            "239.192.152.143:76771",
+            "239.192.152.144",
             "[ff02::1]:6771",
+            "[ff02::1]",
             "[ff15::efc0:988f]:1",
+            "[ff15::efc0:988f]:",
+            "[ff15::efc0:988f]6771",
+            "[ff15::efc0:988f:6771",
+            "ff15::efc0:988f:6771",
+            "",
         ] {
             assert!(
                 parse_announce(packet.replace("239.192.152.143:6771", host).as_bytes()).is_err(),
