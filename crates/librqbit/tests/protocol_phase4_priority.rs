@@ -322,7 +322,8 @@ async fn tracker_priority_replacement_downloads_real_bytes_without_connecting_lo
         let announce_count = tracker.announces().len();
         tracker
             .wait_for_announces(announce_count + 2, CONTROL_DEADLINE)
-            .await?;
+            .await
+            .context("waiting for announces after lower peer")?;
         ensure!(
             timeout(NEGATIVE_WINDOW, lower.accept()).await.is_err(),
             "inferior outgoing peer connected"
@@ -358,7 +359,7 @@ async fn tracker_priority_replacement_downloads_real_bytes_without_connecting_lo
             .await
             .context("winner task did not stop")???;
         session.shutdown().await?;
-        tracker.shutdown().await?;
+        tracker.shutdown().await.context("tracker shutdown")?;
         return Ok(());
     })
     .await

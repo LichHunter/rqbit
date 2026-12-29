@@ -493,7 +493,11 @@ async fn serve_http(
         let mut chunk = [0u8; 1024];
         let available = chunk.len().min(MAX_HEADER_BYTES - header.len());
         let received = stream.read(&mut chunk[..available]).await?;
-        ensure!(received != 0, "truncated HTTP request header");
+        ensure!(
+            received != 0,
+            "truncated HTTP request header after {} bytes",
+            header.len()
+        );
         header.extend_from_slice(&chunk[..received]);
         if let Some(position) = header.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
             ensure!(

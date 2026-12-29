@@ -895,17 +895,21 @@ impl TrackerComms {
         let deadline = control.request_stop();
         let completion_deadline =
             Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
-        // A lifecycle event already on the wire is given a short grace period to
-        // be acknowledged. Dropping it would leave it uncommitted and the
-        // shutdown path would then send it a second time (e.g. `completed`).
+        // A request already on the wire is given a short grace period to finish
+        // instead of being dropped. Dropping it aborts a TCP connection the
+        // tracker may already have accepted (it sees a connection close with no
+        // request), and an unacknowledged lifecycle event would be left
+        // uncommitted, so the shutdown path would send it a second time (e.g.
+        // `completed`).
         if let Some(flight) = in_flight.take()
-            && matches!(
-                flight.event,
-                AnnounceEvent::Started | AnnounceEvent::Paused | AnnounceEvent::Completed
-            )
             && let Ok(Ok(_)) = tokio::time::timeout_at(completion_deadline, flight.request).await
         {
-            state.commit_event(flight.index, flight.event, flight.completion_observed);
+            match flight.purpose {
+                RequestPurpose::Retire => state.commit_stopped(flight.index),
+                RequestPurpose::Cycle | RequestPurpose::Completion => {
+                    state.commit_event(flight.index, flight.event, flight.completion_observed);
+                }
+            }
         }
         let current = self.stats.get();
         state.partial_seed = self.stats.is_partial_seed();

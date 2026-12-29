@@ -1578,3 +1578,120 @@ fn shutdown_skips_completion_for_failed_start_even_if_download_finished() {
     state.observe_download(&live_stats(100, 100), true);
     assert!(state.take_shutdown_events().is_empty());
 }
+
+/// Reads one HTTP request header and returns the request line.
+async fn read_request_line(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let mut header = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !header.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+        let received = stream.read(&mut chunk).await.ok()?;
+        if received == 0 {
+            return None;
+        }
+        header.extend_from_slice(&chunk[..received]);
+    }
+    let text = String::from_utf8_lossy(&header);
+    return text.lines().next().map(str::to_owned);
+}
+
+async fn respond(stream: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncWriteExt;
+    let body = b"d8:intervali1e5:peers0:e";
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(body);
+    let _ = stream.write_all(&response).await;
+    let _ = stream.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_waits_for_in_flight_regular_announce_instead_of_aborting_it() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/announce",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+    let (outcome_tx, mut outcome_rx) = mpsc::unbounded_channel::<(String, bool)>();
+    let server = tokio::spawn(async move {
+        let mut held_tx = Some(held_tx);
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let Some(line) = read_request_line(&mut stream).await else {
+                outcome_tx.send(("aborted before request".to_owned(), true)).unwrap();
+                continue;
+            };
+            let event = if line.contains("event=started") {
+                "started"
+            } else if line.contains("event=stopped") {
+                "stopped"
+            } else if line.contains("event=") {
+                "other"
+            } else {
+                "none"
+            };
+            if event == "none"
+                && let Some(held) = held_tx.take()
+            {
+                // Hold the regular announce while the client is asked to stop.
+                held.send(()).unwrap();
+                let mut probe = [0u8; 1];
+                let aborted = tokio::select! {
+                    read = stream.read(&mut probe) => matches!(read, Ok(0) | Err(_)),
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => false,
+                };
+                if !aborted {
+                    respond(&mut stream).await;
+                }
+                outcome_tx.send((event.to_owned(), aborted)).unwrap();
+                continue;
+            }
+            respond(&mut stream).await;
+            outcome_tx.send((event.to_owned(), false)).unwrap();
+        }
+    });
+
+    let stop = CancellationToken::new();
+    let udp = UdpTrackerClient::new(stop.clone(), None).await.unwrap();
+    let client = TrackerClient::new(reqwest::Client::builder().no_proxy().build().unwrap(), udp);
+    let (_messages, control) = TrackerComms::start_managed_with_client(
+        Id20::new([1; 20]),
+        Id20::new([2; 20]),
+        TrackerSet::new(vec![vec![url]], TrackerPolicy::Public),
+        Box::new(FixedStats(live_stats(0, 100))),
+        Some(Duration::from_millis(10)),
+        6881,
+        client,
+    )
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), held_rx)
+        .await
+        .expect("regular announce never arrived")
+        .unwrap();
+    assert!(control.stop().await, "tracker task did not finish in time");
+
+    let mut seen = Vec::new();
+    while let Ok(Some(outcome)) =
+        tokio::time::timeout(Duration::from_millis(500), outcome_rx.recv()).await
+    {
+        seen.push(outcome);
+    }
+    server.abort();
+    stop.cancel();
+    assert!(
+        seen.iter().all(|(_, aborted)| !aborted),
+        "a tracker connection was aborted: {seen:?}"
+    );
+    assert_eq!(
+        seen.iter().map(|(event, _)| event.as_str()).collect::<Vec<_>>(),
+        ["started", "none", "stopped"],
+    );
+}
