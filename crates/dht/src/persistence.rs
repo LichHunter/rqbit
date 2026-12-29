@@ -268,4 +268,67 @@ mod tests {
         assert_eq!(addr.ip(), IpAddr::from(Ipv4Addr::UNSPECIFIED));
         assert_eq!(addr.port(), 6881);
     }
+
+    // A file written before stateless tokens and peer TTLs: it has `tokens` and stored peers.
+    const OLD_PEER_STORE: &str = r#"{
+        "self_id": "0101010101010101010101010101010101010101",
+        "max_remembered_tokens": 1000,
+        "max_remembered_peers": 1000,
+        "max_distance": "00000fffffffffffffffffffffffffffffffffff",
+        "tokens": [
+            {"token": [1, 2, 3, 4], "node_id": "0909090909090909090909090909090909090909", "addr": "192.0.2.1:6881"}
+        ],
+        "peers": {
+            "0202020202020202020202020202020202020202": [
+                {"addr": "192.0.2.1:6881", "time": "2023-11-14T22:13:20.123456789Z"},
+                {"addr": "[2001:db8::1]:6881", "time": "2023-11-14T22:13:20Z"}
+            ]
+        },
+        "peers_len": 2
+    }"#;
+
+    fn old_format_dht_file() -> String {
+        let table = serde_json::to_string(&RoutingTable::new(
+            librqbit_core::hash_id::Id20::new([7; 20]),
+            None,
+        ))
+        .unwrap();
+        return format!(
+            r#"{{"addr": "127.0.0.1:0", "table": {table}, "peer_store": {OLD_PEER_STORE}}}"#
+        );
+    }
+
+    #[test]
+    fn old_dht_file_with_tokens_and_peers_deserializes() {
+        let de: DhtSerialize<RoutingTable, PeerStore> =
+            serde_json::from_str(&old_format_dht_file()).unwrap();
+        assert_eq!(de.peer_store.unwrap().peers_len(), 2);
+    }
+
+    #[tokio::test]
+    async fn persistent_dht_loads_an_old_format_file_and_expires_its_peers() {
+        let path = std::env::temp_dir().join(format!("rqbit-dht-old-{}.json", std::process::id()));
+        std::fs::write(&path, old_format_dht_file()).unwrap();
+        let dht = PersistentDht::create(
+            DhtPersistenceConfig {
+                dump_interval: Some(Duration::from_secs(3600)),
+                config_filename: Some(path.clone()),
+            },
+            None,
+            true,
+            Some(Vec::new()),
+            None,
+            None,
+        )
+        .await;
+        std::fs::remove_file(&path).ok();
+        let dht = dht.unwrap();
+        // The persisted routing table identity is kept, the peers are loaded.
+        assert_eq!(dht.node_id(), librqbit_core::hash_id::Id20::new([7; 20]));
+        assert_eq!(dht.peer_store.peers_len(), 2);
+        // Their timestamps are long past the TTL, the maintenance removes them.
+        assert_eq!(dht.peer_store.maintain(), 2);
+        assert_eq!(dht.peer_store.peers_len(), 0);
+        dht.cancellation_token().cancel();
+    }
 }

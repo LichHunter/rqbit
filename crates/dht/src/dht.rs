@@ -15,7 +15,7 @@ use crate::{
         self, AnnouncePeer, CompactNodeInfo, CompactNodeInfoOwned, ErrorDescription,
         FindNodeRequest, GetPeersRequest, Message, MessageKind, Node, PingRequest, Response, Want,
     },
-    peer_store::PeerStore,
+    peer_store::{PeerStore, StorePeerError},
     routing_table::{NodeStatus, RoutingTable},
 };
 use backon::{ExponentialBuilder, Retryable};
@@ -39,6 +39,9 @@ use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender, channel, unb
 
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
+
+// How often announced peers are expired and the token secret is rotated.
+const PEER_STORE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 
 fn now() -> Instant {
     Instant::now()
@@ -895,6 +898,17 @@ impl DhtState {
         if self.read_only {
             return Ok(());
         }
+        // Queries we cannot serve still deserve an error reply (BEP 5). The sender is not
+        // admitted to the routing table: we know nothing about it but its address.
+        let rejection = match &msg.kind {
+            MessageKind::UnknownRequest(method) => Some((204, "Method Unknown", method)),
+            MessageKind::InvalidRequest(method) => Some((203, "Protocol Error", method)),
+            _ => None,
+        };
+        if let Some((code, description, method)) = rejection {
+            debug!(?method, code, "rejecting query from {addr}");
+            return self.send_error(msg.transaction_id, addr, code, description);
+        }
         let sender_id = match &msg.kind {
             MessageKind::PingRequest(request) => request.id,
             MessageKind::FindNodeRequest(request) => request.id,
@@ -947,35 +961,32 @@ impl DhtState {
                         .write()
                         .mark_last_query(&ann.id, now());
                 }
-                let added = self.peer_store.store_peer(ann, addr);
-                trace!("{addr}: added_peer={added}, announce={ann:?}");
-                let kind = if added {
-                    MessageKind::Response(bprotocol::Response {
-                        id: self.node_id(),
-                        ..Default::default()
-                    })
-                } else {
-                    MessageKind::Error(ErrorDescription {
-                        code: 203,
-                        description: ByteBufOwned::from(&b"invalid announce"[..]),
-                    })
+                let stored = self.peer_store.store_peer(ann, addr);
+                trace!("{addr}: stored_peer={stored:?}, announce={ann:?}");
+                return match stored {
+                    Ok(()) => {
+                        let message = Message {
+                            read_only: false,
+                            transaction_id: msg.transaction_id,
+                            version: None,
+                            ip: Some(addr),
+                            kind: MessageKind::Response(bprotocol::Response {
+                                id: self.node_id(),
+                                ..Default::default()
+                            }),
+                        };
+                        self.send_message(message, addr)
+                    }
+                    Err(StorePeerError::BadToken) => {
+                        self.send_error(msg.transaction_id, addr, 203, "Bad Token")
+                    }
+                    Err(StorePeerError::InvalidPort) => {
+                        self.send_error(msg.transaction_id, addr, 203, "Protocol Error")
+                    }
+                    Err(StorePeerError::Full) => {
+                        self.send_error(msg.transaction_id, addr, 202, "Server Error")
+                    }
                 };
-                let message = Message {
-                    read_only: false,
-                    transaction_id: msg.transaction_id,
-                    version: None,
-                    ip: Some(addr),
-                    kind,
-                };
-                self.worker_sender
-                    .send(WorkerSendRequest {
-                        our_tid: None,
-                        message,
-                        addr,
-                    })
-                    .ok()
-                    .ok_or(Error::DhtDead)?;
-                Ok(())
             }
             MessageKind::GetPeersRequest(req) => {
                 let want = req
@@ -997,9 +1008,10 @@ impl DhtState {
                         id: self.node_id(),
                         nodes,
                         nodes6,
-                        values: Some(compact_peer_info),
+                        // BEP 5: "values" only if we know peers, "nodes" is always sent.
+                        values: (!compact_peer_info.is_empty()).then_some(compact_peer_info),
                         token: Some(ByteBufOwned::from(
-                            &self.peer_store.gen_token_for(req.id, addr)[..],
+                            &self.peer_store.gen_token_for(addr.ip())[..],
                         )),
                     }),
                 };
@@ -1047,6 +1059,38 @@ impl DhtState {
             }
             _ => unreachable!(),
         }
+    }
+
+    fn send_message(&self, message: Message<ByteBufOwned>, addr: SocketAddr) -> crate::Result<()> {
+        return self
+            .worker_sender
+            .send(WorkerSendRequest {
+                our_tid: None,
+                message,
+                addr,
+            })
+            .ok()
+            .ok_or(Error::DhtDead);
+    }
+
+    fn send_error(
+        &self,
+        transaction_id: ByteBufOwned,
+        addr: SocketAddr,
+        code: i32,
+        description: &'static str,
+    ) -> crate::Result<()> {
+        let message = Message {
+            read_only: false,
+            transaction_id,
+            version: None,
+            ip: Some(addr),
+            kind: MessageKind::Error(ErrorDescription {
+                code,
+                description: ByteBufOwned::from(description.as_bytes()),
+            }),
+        };
+        return self.send_message(message, addr);
     }
 
     pub fn get_stats(&self) -> DhtStats {
@@ -1280,6 +1324,18 @@ impl DhtWorker {
         }
     }
 
+    /// Expires announced peers and rotates the announce token secret.
+    async fn peer_store_maintainer(&self) -> crate::Result<()> {
+        let mut interval = tokio::time::interval(PEER_STORE_MAINTENANCE_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let removed = self.dht.peer_store.maintain();
+            trace!(removed, "peer store maintenance");
+        }
+    }
+
     async fn framer(
         &self,
         socket: &UdpSocket,
@@ -1387,8 +1443,13 @@ impl DhtWorker {
             .bucket_refresher(false)
             .instrument(debug_span!("bucket_refresher_v6"));
 
+        let peer_store_maintainer = self
+            .peer_store_maintainer()
+            .instrument(debug_span!("peer_store_maintainer"));
+
         tokio::pin!(framer);
         tokio::pin!(bootstrap);
+        tokio::pin!(peer_store_maintainer);
         tokio::pin!(response_reader);
         tokio::pin!(pinger_v4);
         tokio::pin!(bucket_refresher_v4);
@@ -1418,6 +1479,9 @@ impl DhtWorker {
                 },
                 err = &mut response_reader => {
                     return Error::task_finished(&"response_reader", err);
+                },
+                err = &mut peer_store_maintainer => {
+                    return Error::task_finished(&"peer_store_maintainer", err);
                 }
             }
         }

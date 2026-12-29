@@ -61,6 +61,9 @@ pub enum Error {
     #[error("error in recv: {0:#}")]
     Recv(#[source] std::io::Error),
 
+    #[error("this message kind is receive-only and cannot be serialized")]
+    NotSerializable,
+
     #[error("bencode serialize error: {0:#}")]
     Serialize(#[source] Box<SerializeError>),
 }

@@ -541,17 +541,19 @@ async fn real_udp_replies_with_both_node_families_and_many_peers_stay_within_128
         let family = families()[usize::from(index % 2)];
         let source = SocketAddr::new(family, 33000 + index);
         let source_id = node_id::generate(family, [0x68; 20]);
-        let token = store.gen_token_for(source_id, source);
-        assert!(store.store_peer(
-            &AnnouncePeer {
-                id: source_id,
-                info_hash: id,
-                implied_port: 1,
-                port: source.port(),
-                token: ByteBufOwned::from(token.as_slice()),
-            },
-            source
-        ));
+        let token = store.gen_token_for(source.ip());
+        store
+            .store_peer(
+                &AnnouncePeer {
+                    id: source_id,
+                    info_hash: id,
+                    implied_port: 1,
+                    port: source.port(),
+                    token: ByteBufOwned::from(token.as_slice()),
+                },
+                source,
+            )
+            .unwrap();
     }
     assert_eq!(store.get_for_info_hash(id, Want::Both).len(), 20);
     let state = DhtBuilder::with_config(DhtConfig {
@@ -1145,5 +1147,252 @@ async fn non_compliant_nodes_do_not_count_towards_the_closest_eight() -> Result<
     let exempt = non_compliant.clone();
     assert!(exempt.iter().all(|id| node_id::is_valid(*id, family)));
     assert!(!far_node_is_announced_to(family, &exempt, far, info_hash).await?);
+    return Ok(());
+}
+
+// ---- BEP 5 error replies, `values` omission, token and peer-store behaviour over real UDP ----
+
+/// A KRPC query with raw method name and (already bencoded) arguments.
+fn raw_query(method: &str, arguments: &[u8], transaction: &[u8]) -> Vec<u8> {
+    let mut packet = b"d1:a".to_vec();
+    packet.extend_from_slice(arguments);
+    packet.extend_from_slice(format!("1:q{}:{method}", method.len()).as_bytes());
+    packet.extend_from_slice(format!("1:t{}:", transaction.len()).as_bytes());
+    packet.extend_from_slice(transaction);
+    packet.extend_from_slice(b"1:y1:qe");
+    return packet;
+}
+
+fn id_argument(id: Id20) -> Vec<u8> {
+    let mut arguments = b"d2:id20:".to_vec();
+    arguments.extend_from_slice(&id.0);
+    arguments.push(b'e');
+    return arguments;
+}
+
+async fn expect_error(socket: &UdpSocket, transaction: &[u8]) -> Result<(i32, Vec<u8>)> {
+    let (message, _) = receive_reply(socket).await?;
+    ensure!(
+        message.transaction_id.as_ref() == transaction,
+        "transaction mismatch: {message:?}"
+    );
+    match message.kind {
+        MessageKind::Error(error) => return Ok((error.code, error.description.as_ref().to_vec())),
+        other => anyhow::bail!("expected an error reply, received {other:?}"),
+    }
+}
+
+async fn assert_no_reply(socket: &UdpSocket) {
+    let mut bytes = [0; 2048];
+    assert!(
+        timeout(Duration::from_millis(250), socket.recv_from(&mut bytes))
+            .await
+            .is_err(),
+        "unexpected reply"
+    );
+}
+
+#[tokio::test]
+async fn unknown_methods_receive_error_204_with_the_same_transaction_id() -> Result<()> {
+    for family in families() {
+        let node = RunningNode::new(family, false).await?;
+        let client = UdpSocket::bind(SocketAddr::new(family, 0)).await?;
+        let target = node.state.listen_addr();
+        let id = node_id::generate(family, [0x51; 20]);
+        for method in ["get", "put", "sample_infohashes", "vote"] {
+            let transaction = format!("tx-{method}");
+            client
+                .send_to(
+                    &raw_query(method, &id_argument(id), transaction.as_bytes()),
+                    target,
+                )
+                .await?;
+            let (code, description) = expect_error(&client, transaction.as_bytes()).await?;
+            assert_eq!(code, 204, "{method}");
+            assert_eq!(description, b"Method Unknown");
+        }
+        // The sender is not admitted to the routing table, a ping is (control).
+        assert!(contacts(&node.state).is_empty());
+        ping(&client, &node.state, b"control", false).await?;
+        assert_eq!(contacts(&node.state).len(), 1);
+    }
+    return Ok(());
+}
+
+#[tokio::test]
+async fn known_methods_with_invalid_arguments_receive_error_203() -> Result<()> {
+    for family in families() {
+        let node = RunningNode::new(family, false).await?;
+        let client = UdpSocket::bind(SocketAddr::new(family, 0)).await?;
+        let target = node.state.listen_addr();
+        let id = node_id::generate(family, [0x51; 20]);
+        let mut short_id = b"d2:id19:".to_vec();
+        short_id.extend_from_slice(&id.0[..19]);
+        short_id.push(b'e');
+        let cases: [(&str, Vec<u8>); 5] = [
+            ("ping", short_id),
+            ("ping", b"de".to_vec()),
+            ("find_node", id_argument(id)),
+            ("get_peers", id_argument(id)),
+            ("announce_peer", id_argument(id)),
+        ];
+        for (index, (method, arguments)) in cases.iter().enumerate() {
+            let transaction = format!("bad-{index}");
+            client
+                .send_to(
+                    &raw_query(method, arguments, transaction.as_bytes()),
+                    target,
+                )
+                .await?;
+            let (code, description) = expect_error(&client, transaction.as_bytes()).await?;
+            assert_eq!(code, 203, "{method}");
+            assert_eq!(description, b"Protocol Error");
+        }
+        assert!(contacts(&node.state).is_empty());
+
+        // Without a usable transaction id (missing, or not a string) nothing is sent back.
+        for packet in [
+            &b"d1:ad2:id20:abcdefghij0123456789e1:q3:get1:y1:qe"[..],
+            b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:ti5e1:y1:qe",
+        ] {
+            client.send_to(packet, target).await?;
+            assert_no_reply(&client).await;
+        }
+    }
+    return Ok(());
+}
+
+#[tokio::test]
+async fn read_only_node_answers_neither_unknown_nor_invalid_queries() -> Result<()> {
+    for family in families() {
+        let node = RunningNode::new(family, true).await?;
+        let client = UdpSocket::bind(SocketAddr::new(family, 0)).await?;
+        let target = node.state.listen_addr();
+        let id = node_id::generate(family, [0x51; 20]);
+        for packet in [
+            raw_query("get", &id_argument(id), b"ro-unknown"),
+            raw_query("ping", b"de", b"ro-invalid"),
+            raw_query("ping", &id_argument(id), b"ro-valid"),
+        ] {
+            client.send_to(&packet, target).await?;
+            assert_no_reply(&client).await;
+        }
+        assert!(contacts(&node.state).is_empty());
+    }
+    return Ok(());
+}
+
+async fn raw_get_peers(
+    client: &UdpSocket,
+    target: SocketAddr,
+    id: Id20,
+    info_hash: Id20,
+    transaction: &[u8],
+) -> Result<Vec<u8>> {
+    send(
+        client,
+        target,
+        transaction,
+        MessageKind::GetPeersRequest(GetPeersRequest {
+            id,
+            info_hash,
+            want: None,
+        }),
+        false,
+    )
+    .await?;
+    // Skip queries the node sends on its own (it pings newly admitted contacts).
+    let mut bytes = [0; 2048];
+    loop {
+        let (length, _) = timeout(Duration::from_secs(1), client.recv_from(&mut bytes)).await??;
+        let message = bprotocol::deserialize_message::<ByteBufOwned>(&bytes[..length])?;
+        if matches!(
+            message.kind,
+            MessageKind::Response(_) | MessageKind::Error(_)
+        ) {
+            return Ok(bytes[..length].to_vec());
+        }
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    return haystack
+        .windows(needle.len())
+        .any(|window| window == needle);
+}
+
+#[tokio::test]
+async fn get_peers_omits_values_without_peers_and_tokens_are_bound_to_the_ip_only() -> Result<()> {
+    for family in families() {
+        let node = RunningNode::new(family, false).await?;
+        let client = UdpSocket::bind(SocketAddr::new(family, 0)).await?;
+        let other_port = UdpSocket::bind(SocketAddr::new(family, 0)).await?;
+        let target = node.state.listen_addr();
+        let id = node_id::generate(family, [0x51; 20]);
+        let info_hash = Id20::new([0x5a; 20]);
+
+        let bytes = raw_get_peers(&client, target, id, info_hash, b"gp-empty").await?;
+        assert!(!contains(&bytes, b"6:values"), "{bytes:?}");
+        assert!(contains(&bytes, b"5:token8:"), "{bytes:?}");
+        let message = bprotocol::deserialize_message::<ByteBufOwned>(&bytes)?;
+        let MessageKind::Response(response) = message.kind else {
+            anyhow::bail!("expected a get_peers response");
+        };
+        assert!(response.values.is_none());
+        let token = response.token.context("no token")?;
+        assert_eq!(token.as_ref().len(), 8);
+
+        // The token works from a different port on the same IP, with another node id.
+        send(
+            &other_port,
+            target,
+            b"gp-announce",
+            MessageKind::AnnouncePeer(AnnouncePeer {
+                id: node_id::generate(family, [0x52; 20]),
+                implied_port: 0,
+                info_hash,
+                port: 6881,
+                token: token.clone(),
+            }),
+            false,
+        )
+        .await?;
+        let (message, _) = receive_reply(&other_port).await?;
+        assert!(
+            matches!(message.kind, MessageKind::Response(_)),
+            "{message:?}"
+        );
+
+        let bytes = raw_get_peers(&client, target, id, info_hash, b"gp-full").await?;
+        assert!(contains(&bytes, b"6:valuesl"), "{bytes:?}");
+
+        // A token for another IP is rejected with 203.
+        let foreign = match family {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 2)),
+        };
+        let foreign = match UdpSocket::bind(SocketAddr::new(foreign, 0)).await {
+            Ok(socket) => socket,
+            // Loopback aliases are not available everywhere (IPv6 only has ::1).
+            Err(_) => continue,
+        };
+        send(
+            &foreign,
+            target,
+            b"gp-foreign",
+            MessageKind::AnnouncePeer(AnnouncePeer {
+                id,
+                implied_port: 0,
+                info_hash,
+                port: 6882,
+                token,
+            }),
+            false,
+        )
+        .await?;
+        let (code, description) = expect_error(&foreign, b"gp-foreign").await?;
+        assert_eq!(code, 203);
+        assert_eq!(description, b"Bad Token");
+    }
     return Ok(());
 }
