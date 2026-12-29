@@ -33,6 +33,16 @@ use super::{
     peer::{Peer, PeerState, PeerTx},
 };
 
+/// Error for a rendezvous refused by the relay rate limits. The target itself
+/// was not judged, so no verdict about it (`NoSuchPeer`) is made.
+const RATE_LIMITED_ERROR: HolepunchErrorCode = HolepunchErrorCode::NotConnected;
+/// Error when the initiator's own endpoint is unknown (it is no longer live,
+/// so there is nothing to hand to the target). `NotConnected` rather than
+/// `NoSuchPeer`: the target is not at fault, and the initiator should treat the
+/// relay as unusable for now. BEP 55 allows `NotConnected` wherever `NoSuchPeer`
+/// would fit.
+const UNKNOWN_INITIATOR_ERROR: HolepunchErrorCode = HolepunchErrorCode::NotConnected;
+
 /// BEP 11 PEX flag: the contact supports `ut_holepunch`, so the sender can be
 /// used as a rendezvous point for it.
 pub(super) const PEX_FLAG_HOLEPUNCH: u8 = 0x08;
@@ -59,6 +69,12 @@ pub(super) const MAX_RELAYED: u32 = 64;
 /// Rendezvous messages relayed per window for one initiator.
 pub(super) const MAX_RELAYED_PER_INITIATOR: u32 = 8;
 const MAX_RELAY_INITIATORS: usize = 256;
+/// `NotConnected` replies to rendezvous refused by the relay limits, per
+/// initiator and window. BEP 55 only says the relay SHOULD reply, so beyond
+/// this a flooding initiator is ignored silently instead of being answered.
+pub(super) const MAX_REFUSAL_REPLIES_PER_INITIATOR: u32 = 1;
+/// Refusal replies per window over all initiators.
+pub(super) const MAX_REFUSAL_REPLIES: u32 = 32;
 
 /// Observable holepunch counters for one torrent.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -104,6 +120,25 @@ impl RateWindow {
     }
 }
 
+/// Relay bookkeeping for one initiator within one rate window.
+#[derive(Clone, Copy)]
+struct InitiatorWindow {
+    started: Instant,
+    relayed: u32,
+    refusal_replies: u32,
+}
+
+/// What the relay does with a rendezvous after applying the rate limits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum RelayAdmission {
+    /// Process the rendezvous.
+    Relay,
+    /// Rate limited: answer with a single bounded `NotConnected` error.
+    RefuseWithError,
+    /// Rate limited and the reply budget is spent: ignore silently.
+    Ignore,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DialState {
     Queued,
@@ -117,7 +152,8 @@ pub(super) struct HolepunchState {
     dials: HashMap<SocketAddr, (DialState, Instant)>,
     unsolicited: Option<RateWindow>,
     relayed: Option<RateWindow>,
-    relayed_by_initiator: HashMap<SocketAddr, RateWindow>,
+    relayed_by_initiator: HashMap<SocketAddr, InitiatorWindow>,
+    refusal_replies: Option<RateWindow>,
     pub(super) stats: HolepunchStats,
 }
 
@@ -162,6 +198,7 @@ impl HolepunchState {
             unsolicited: None,
             relayed: None,
             relayed_by_initiator: HashMap::new(),
+            refusal_replies: None,
             stats: HolepunchStats::default(),
         };
     }
@@ -259,27 +296,47 @@ impl HolepunchState {
         return allow_window(&mut self.unsolicited, now, MAX_UNSOLICITED_CONNECTS);
     }
 
-    pub(super) fn allow_relay(&mut self, initiator: SocketAddr, now: Instant) -> bool {
+    /// Apply the relay rate limits to a rendezvous from `initiator`.
+    ///
+    /// A refused rendezvous is answered with `NotConnected` only within a small
+    /// reply budget (per initiator and overall per window), so a flooding peer
+    /// cannot make this node send unbounded error traffic. When the table of
+    /// tracked initiators is full the rendezvous is ignored without a reply.
+    pub(super) fn admit_relay(&mut self, initiator: SocketAddr, now: Instant) -> RelayAdmission {
         if !self.relayed_by_initiator.contains_key(&initiator)
             && self.relayed_by_initiator.len() >= MAX_RELAY_INITIATORS
         {
             self.relayed_by_initiator
                 .retain(|_, window| now.saturating_duration_since(window.started) < RATE_WINDOW);
             if self.relayed_by_initiator.len() >= MAX_RELAY_INITIATORS {
-                return false;
+                return RelayAdmission::Ignore;
             }
         }
-        let per_initiator = self
-            .relayed_by_initiator
-            .entry(initiator)
-            .or_insert(RateWindow {
-                started: now,
-                count: 0,
-            });
-        if !per_initiator.allow(now, MAX_RELAYED_PER_INITIATOR) {
-            return false;
+        let fresh = InitiatorWindow {
+            started: now,
+            relayed: 0,
+            refusal_replies: 0,
+        };
+        let window = self.relayed_by_initiator.entry(initiator).or_insert(fresh);
+        if now.saturating_duration_since(window.started) >= RATE_WINDOW {
+            *window = fresh;
         }
-        return allow_window(&mut self.relayed, now, MAX_RELAYED);
+        let limited = if window.relayed >= MAX_RELAYED_PER_INITIATOR {
+            true
+        } else {
+            window.relayed += 1;
+            !allow_window(&mut self.relayed, now, MAX_RELAYED)
+        };
+        if !limited {
+            return RelayAdmission::Relay;
+        }
+        if window.refusal_replies < MAX_REFUSAL_REPLIES_PER_INITIATOR
+            && allow_window(&mut self.refusal_replies, now, MAX_REFUSAL_REPLIES)
+        {
+            window.refusal_replies += 1;
+            return RelayAdmission::RefuseWithError;
+        }
+        return RelayAdmission::Ignore;
     }
 
     /// Mark `target` to be dialed over uTP only. Returns false when too many
@@ -520,18 +577,26 @@ impl TorrentStateLive {
     }
 
     /// Relay: `initiator` asked us to introduce it to `target`.
+    ///
+    /// Every error echoes `target` exactly as received: the codec keeps the
+    /// address family and bytes, so a v4-mapped IPv6 target comes back as IPv6.
     fn holepunch_relay(&self, initiator: PeerHandle, initiator_tx: &PeerTx, target: SocketAddr) {
         let now = Instant::now();
-        if !self.holepunch.lock().allow_relay(initiator, now) {
-            self.count_ignored();
-            return;
-        }
         let reply_error = |code: HolepunchErrorCode| {
             debug!(?initiator, ?target, ?code, "holepunch: rendezvous refused");
             if send(initiator_tx, UtHolepunch::Error { addr: target, code }) {
                 self.holepunch.lock().stats.errors_sent += 1;
             }
         };
+        let admission = self.holepunch.lock().admit_relay(initiator, now);
+        match admission {
+            RelayAdmission::Relay => {}
+            RelayAdmission::RefuseWithError => return reply_error(RATE_LIMITED_ERROR),
+            RelayAdmission::Ignore => {
+                self.count_ignored();
+                return;
+            }
+        }
         if !valid_endpoint(target) {
             return reply_error(HolepunchErrorCode::NoSuchPeer);
         }
@@ -539,7 +604,7 @@ impl TorrentStateLive {
             return reply_error(HolepunchErrorCode::NoSelf);
         }
         let Some(initiator_endpoint) = self.holepunch_endpoint_of(initiator) else {
-            return;
+            return reply_error(UNKNOWN_INITIATOR_ERROR);
         };
         if target == initiator || target == initiator_endpoint {
             return reply_error(HolepunchErrorCode::NoSuchPeer);
@@ -781,17 +846,102 @@ mod tests {
         let now = Instant::now();
         let mut state = HolepunchState::new();
         for _ in 0..MAX_RELAYED_PER_INITIATOR {
-            assert!(state.allow_relay(addr(1), now));
+            assert_eq!(state.admit_relay(addr(1), now), RelayAdmission::Relay);
         }
-        assert!(!state.allow_relay(addr(1), now));
+        assert_ne!(state.admit_relay(addr(1), now), RelayAdmission::Relay);
         let mut allowed = MAX_RELAYED_PER_INITIATOR;
         for initiator in 2..200 {
-            if state.allow_relay(addr(initiator), now) {
+            if state.admit_relay(addr(initiator), now) == RelayAdmission::Relay {
                 allowed += 1;
             }
         }
         assert_eq!(allowed, MAX_RELAYED);
-        assert!(state.allow_relay(addr(1), now + RATE_WINDOW));
+        assert_eq!(
+            state.admit_relay(addr(1), now + RATE_WINDOW),
+            RelayAdmission::Relay
+        );
+    }
+
+    #[test]
+    fn refused_rendezvous_get_a_bounded_number_of_replies_per_initiator() {
+        let now = Instant::now();
+        let mut state = HolepunchState::new();
+        for _ in 0..MAX_RELAYED_PER_INITIATOR {
+            assert_eq!(state.admit_relay(addr(1), now), RelayAdmission::Relay);
+        }
+        for _ in 0..MAX_REFUSAL_REPLIES_PER_INITIATOR {
+            assert_eq!(
+                state.admit_relay(addr(1), now),
+                RelayAdmission::RefuseWithError
+            );
+        }
+        for _ in 0..100 {
+            assert_eq!(state.admit_relay(addr(1), now), RelayAdmission::Ignore);
+        }
+        // Another initiator has its own budget.
+        for _ in 0..MAX_RELAYED_PER_INITIATOR {
+            assert_eq!(state.admit_relay(addr(2), now), RelayAdmission::Relay);
+        }
+        assert_eq!(
+            state.admit_relay(addr(2), now),
+            RelayAdmission::RefuseWithError
+        );
+        // The budget renews with the window.
+        let later = now + RATE_WINDOW;
+        for _ in 0..MAX_RELAYED_PER_INITIATOR {
+            assert_eq!(state.admit_relay(addr(1), later), RelayAdmission::Relay);
+        }
+        assert_eq!(
+            state.admit_relay(addr(1), later),
+            RelayAdmission::RefuseWithError
+        );
+        assert_eq!(state.admit_relay(addr(1), later), RelayAdmission::Ignore);
+    }
+
+    #[test]
+    fn refusal_replies_are_bounded_over_all_initiators() {
+        let now = Instant::now();
+        let mut state = HolepunchState::new();
+        let mut replies = 0;
+        // Many initiators flood; the global limit and then each initiator's own
+        // limit refuse them, but only a bounded number are answered.
+        for initiator in 1..=200u16 {
+            for _ in 0..=MAX_RELAYED_PER_INITIATOR {
+                if state.admit_relay(addr(initiator), now) == RelayAdmission::RefuseWithError {
+                    replies += 1;
+                }
+            }
+        }
+        assert_eq!(replies, MAX_REFUSAL_REPLIES);
+        assert_eq!(
+            state.admit_relay(addr(1), now + RATE_WINDOW),
+            RelayAdmission::Relay
+        );
+    }
+
+    #[test]
+    fn full_initiator_table_ignores_new_initiators_without_reply() {
+        let now = Instant::now();
+        let mut state = HolepunchState::new();
+        for initiator in 0..u16::try_from(MAX_RELAY_INITIATORS).unwrap() {
+            let handle = SocketAddr::from(([198, 51, 100, 1], 1000 + initiator));
+            state.admit_relay(handle, now);
+        }
+        assert_eq!(
+            state.admit_relay(addr(1), now),
+            RelayAdmission::Ignore,
+            "no room to track the initiator"
+        );
+        assert_eq!(
+            state.admit_relay(addr(1), now + RATE_WINDOW),
+            RelayAdmission::Relay
+        );
+    }
+
+    #[test]
+    fn refusals_use_not_connected() {
+        assert_eq!(RATE_LIMITED_ERROR, HolepunchErrorCode::NotConnected);
+        assert_eq!(UNKNOWN_INITIATOR_ERROR, HolepunchErrorCode::NotConnected);
     }
 
     #[test]
