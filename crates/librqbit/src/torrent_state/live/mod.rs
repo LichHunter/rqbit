@@ -1910,18 +1910,37 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 metadata_piece_id,
             ))) => {
                 if self.state.metadata.info.info().private {
-                    warn!(
+                    // BEP 9/27: private torrents do not share metadata. Answer with a reject so
+                    // the peer does not wait for a reply that will never come.
+                    debug!(
                         id = self.state.shared.id,
                         info_hash = ?self.state.shared.info_hash,
-                        "received noncompliant ut_metadata message from {}, ignoring",
+                        "received ut_metadata request for private torrent from {}, rejecting",
                         self.addr
                     );
+                    self.tx
+                        .send(WriterRequest::UtMetadata(UtMetadata::Reject(
+                            metadata_piece_id,
+                        )))
+                        .context("error sending UtMetadata reject: channel closed")?;
                 } else {
                     self.send_metadata_piece(metadata_piece_id)
                         .with_context(|| {
                             format!("error sending metadata piece {metadata_piece_id}")
                         })?;
                 }
+            }
+            // BEP 9: an unrecognized ut_metadata message type MUST be ignored.
+            Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Unknown {
+                msg_type,
+                piece,
+            })) => {
+                debug!(
+                    id = self.state.shared.id,
+                    info_hash = ?self.state.shared.info_hash,
+                    "ignoring ut_metadata message of unknown type {msg_type} (piece {piece}) from {}",
+                    self.addr
+                );
             }
             Message::Extended(ExtendedMessage::UtPex(pex)) => {
                 if self.state.metadata.info.info().private {

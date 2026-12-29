@@ -14,6 +14,7 @@ use librqbit::{
 use librqbit_protocol_test_support::{
     fixtures::TorrentFixture,
     peer::{Direction, PeerStep, ScriptedPeer, handshake, wire_message},
+    tracker::HttpTracker,
 };
 use tempfile::TempDir;
 use tokio::{
@@ -33,6 +34,10 @@ struct MetadataSession {
 
 impl MetadataSession {
     async fn new() -> Result<Self> {
+        return Self::new_with_trackers(true).await;
+    }
+
+    async fn new_with_trackers(disable_trackers: bool) -> Result<Self> {
         let root = TempDir::new()?;
         let session = timeout(
             DEADLINE,
@@ -41,7 +46,7 @@ impl MetadataSession {
                 SessionOptions {
                     dht: None,
                     persistence: None,
-                    disable_trackers: true,
+                    disable_trackers,
                     disable_local_service_discovery: true,
                     ipv4_only: true,
                     listen: None,
@@ -400,5 +405,112 @@ async fn out_of_range_metadata_request_gets_reject_and_connection_survives() -> 
     ensure!(payload.ends_with(info));
 
     session.shutdown().await?;
+    return Ok(());
+}
+
+/// Starts a session that connects to `listener` as a raw scripted peer, completes the BEP 3 /
+/// BEP 10 handshakes and advertises `ut_metadata` as `peer_ut_metadata`. The peer is handed out
+/// through `initial_peers`, or through `tracker` (which the torrent must announce to) when the
+/// torrent is private and therefore only talks to tracker-supplied peers.
+async fn connect_raw_peer(
+    fixture: &TorrentFixture,
+    listener: TcpListener,
+    use_tracker: bool,
+    peer_ut_metadata: u8,
+) -> Result<(MetadataSession, TcpStream)> {
+    let address = listener.local_addr()?;
+    let session = MetadataSession::new_with_trackers(!use_tracker).await?;
+    session
+        .session
+        .add_torrent(
+            AddTorrent::from_bytes(fixture.metainfo.clone()),
+            Some(AddTorrentOptions {
+                initial_peers: (!use_tracker).then(|| vec![address]),
+                disable_trackers: !use_tracker,
+                ..Default::default()
+            }),
+        )
+        .await?;
+
+    let (mut stream, _) = timeout(DEADLINE, listener.accept())
+        .await
+        .context("session did not connect to scripted peer")??;
+    let mut theirs = [0u8; 68];
+    timeout(DEADLINE, stream.read_exact(&mut theirs)).await??;
+    stream
+        .write_all(&handshake(
+            fixture.info_hash,
+            [0x42; 20],
+            [0, 0, 0, 0, 0, 0x10, 0, 0],
+        ))
+        .await?;
+    stream
+        .write_all(&mapping_update(&[("ut_metadata", peer_ut_metadata)], None))
+        .await?;
+    return Ok((session, stream));
+}
+
+/// BEP 9: "an unrecognized message ID MUST be ignored". An unknown ut_metadata msg_type must
+/// neither drop the connection nor be answered; later valid requests keep working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_metadata_msg_type_is_ignored_and_connection_survives() -> Result<()> {
+    let fixture = TorrentFixture::single_file("serve.bin", 46, 1024, 1024)?;
+    let info = info_bytes(&fixture)?;
+    ensure!(info.len() < METADATA_PIECE_SIZE);
+    let peer_ut_metadata = 41u8;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let (session, mut stream) =
+        connect_raw_peer(&fixture, listener, false, peer_ut_metadata).await?;
+
+    for msg_type in [3, 99] {
+        stream
+            .write_all(&extended_message(
+                3,
+                format!("d8:msg_typei{msg_type}e5:piecei0ee").as_bytes(),
+            ))
+            .await?;
+    }
+    stream.write_all(&metadata_request(3, 0)).await?;
+
+    // The first ut_metadata reply is the data for the valid request: nothing was sent back for
+    // the unknown types, and the connection is alive.
+    let payload = read_extended_payload(&mut stream, peer_ut_metadata).await?;
+    ensure!(
+        payload.starts_with(b"d8:msg_typei1e5:piecei0e"),
+        "expected data for piece 0, got {:?}",
+        String::from_utf8_lossy(&payload[..payload.len().min(40)])
+    );
+    ensure!(payload.ends_with(info));
+
+    session.shutdown().await?;
+    return Ok(());
+}
+
+/// BEP 9 / BEP 27: a ut_metadata request for a private torrent is answered with a reject for the
+/// same piece instead of being silently dropped, and the connection survives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_torrent_metadata_request_gets_reject() -> Result<()> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let tracker = HttpTracker::bind(vec![listener.local_addr()?])?;
+    let fixture = TorrentFixture::single_file("serve.bin", 47, 1024, 1024)?
+        .with_private(true)
+        .with_announce(&tracker.url());
+    tracker.expect_info_hash(fixture.info_hash)?;
+    let peer_ut_metadata = 41u8;
+    let (session, mut stream) =
+        connect_raw_peer(&fixture, listener, true, peer_ut_metadata).await?;
+
+    for piece in [0usize, 3] {
+        stream.write_all(&metadata_request(3, piece)).await?;
+        let payload = read_extended_payload(&mut stream, peer_ut_metadata).await?;
+        ensure!(
+            payload == format!("d8:msg_typei2e5:piecei{piece}ee").into_bytes(),
+            "expected reject for piece {piece}, got {:?}",
+            String::from_utf8_lossy(&payload[..payload.len().min(40)])
+        );
+    }
+
+    session.shutdown().await?;
+    tracker.shutdown().await?;
     return Ok(());
 }

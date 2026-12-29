@@ -251,7 +251,8 @@ impl PeerConnectionHandler for Handler {
     ) -> anyhow::Result<()> {
         let mut state = self.locked.write();
         state.extension_ids = extended_handshake.m;
-        if let Some(metadata_size) = extended_handshake.metadata_size {
+        // A zero size can never describe a valid info dictionary; treat it as absent.
+        if let Some(metadata_size) = extended_handshake.metadata_size.filter(|size| *size > 0) {
             if state
                 .metadata
                 .as_ref()

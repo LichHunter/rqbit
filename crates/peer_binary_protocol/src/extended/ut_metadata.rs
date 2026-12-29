@@ -93,6 +93,12 @@ pub enum UtMetadata<ByteBuf> {
     Request(u32),
     Data(UtMetadataData<ByteBuf>),
     Reject(u32),
+    /// A message with a `msg_type` this implementation does not know. BEP 9 says it MUST be
+    /// ignored, so it is decoded (not an error) but never serialized.
+    Unknown {
+        msg_type: u32,
+        piece: u32,
+    },
 }
 
 impl UtMetadata<ByteBufOwned> {
@@ -106,6 +112,10 @@ impl UtMetadata<ByteBufOwned> {
                 total_size: d.total_size,
             }),
             UtMetadata::Reject(r) => UtMetadata::Reject(*r),
+            UtMetadata::Unknown { msg_type, piece } => UtMetadata::Unknown {
+                msg_type: *msg_type,
+                piece: *piece,
+            },
         }
     }
 }
@@ -146,6 +156,7 @@ impl<'a> UtMetadata<ByteBuf<'a>> {
                 };
                 bencode_serialize_to_writer(message, writer)?;
             }
+            UtMetadata::Unknown { .. } => return Err(SerializeError::UtMetadataUnknown),
         }
         Ok(())
     }
@@ -211,7 +222,12 @@ impl<'a> UtMetadata<ByteBuf<'a>> {
                 }
                 Ok(UtMetadata::Reject(message.piece))
             }
-            other => Err(MessageDeserializeError::UtMetadataTypeUnknown(other)),
+            // BEP 9: "an unrecognized message ID MUST be ignored". Whatever follows the
+            // dictionary is opaque to us, so it is not validated.
+            msg_type => Ok(UtMetadata::Unknown {
+                msg_type,
+                piece: message.piece,
+            }),
         }
     }
 }
@@ -221,7 +237,72 @@ mod tests {
     use buffers::ByteBuf;
     use librqbit_core::constants::CHUNK_SIZE;
 
-    use crate::{MessageDeserializeError, extended::ut_metadata::UtMetadataData};
+    use crate::{
+        DoubleBufHelper, MessageDeserializeError, SerializeError,
+        extended::ut_metadata::{UtMetadata, UtMetadataData},
+    };
+
+    fn decode(bytes: &[u8]) -> Result<UtMetadata<ByteBuf<'_>>, MessageDeserializeError> {
+        return UtMetadata::deserialize(DoubleBufHelper::new(bytes, &[]));
+    }
+
+    #[test]
+    fn test_known_message_types_decode() {
+        assert_eq!(
+            decode(b"d8:msg_typei0e5:piecei7ee").unwrap(),
+            UtMetadata::Request(7)
+        );
+        assert_eq!(
+            decode(b"d8:msg_typei2e5:piecei7ee").unwrap(),
+            UtMetadata::Reject(7)
+        );
+        let data = decode(b"d8:msg_typei1e5:piecei0e10:total_sizei3eefoo").unwrap();
+        assert!(matches!(data, UtMetadata::Data(d) if d.piece() == 0 && d.len() == 3));
+    }
+
+    #[test]
+    fn test_unknown_message_type_is_decoded_not_an_error() {
+        assert_eq!(
+            decode(b"d8:msg_typei3e5:piecei7ee").unwrap(),
+            UtMetadata::Unknown {
+                msg_type: 3,
+                piece: 7
+            }
+        );
+        // Opaque trailing bytes and extra keys of an unknown type are ignored too.
+        assert_eq!(
+            decode(b"d8:msg_typei99e5:piecei0e10:total_sizei5eeabcde").unwrap(),
+            UtMetadata::Unknown {
+                msg_type: 99,
+                piece: 0
+            }
+        );
+    }
+
+    #[test]
+    fn test_malformed_bencode_is_still_an_error() {
+        assert!(matches!(
+            decode(b"d8:msg_typei3ee"),
+            Err(MessageDeserializeError::Bencode(_))
+        ));
+        assert!(matches!(
+            decode(b"d8:msg_typei1e5:piecei0ee"),
+            Err(MessageDeserializeError::UtMetadataMissingTotalSize)
+        ));
+    }
+
+    #[test]
+    fn test_unknown_is_never_serialized() {
+        let mut buf = [0u8; 64];
+        let mut cursor = std::io::Cursor::new(&mut buf[..]);
+        let err = UtMetadata::<ByteBuf<'_>>::Unknown {
+            msg_type: 3,
+            piece: 0,
+        }
+        .serialize(&mut cursor)
+        .unwrap_err();
+        assert!(matches!(err, SerializeError::UtMetadataUnknown), "{err:?}");
+    }
 
     #[test]
     fn test_ut_metadata_validate() {

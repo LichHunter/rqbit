@@ -31,15 +31,31 @@ pub const MY_EXTENDED_UT_HOLEPUNCH: u8 = 5;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub struct PeerExtendedMessageIds {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "handshake::lenient_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ut_metadata: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "handshake::lenient_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ut_pex: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "handshake::lenient_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub lt_donthave: Option<u8>,
     /// BEP 55. Not part of [`Self::my`]: holepunching is opt-in, and only
     /// advertised by torrents that can act on it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "handshake::lenient_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ut_holepunch: Option<u8>,
 }
 
