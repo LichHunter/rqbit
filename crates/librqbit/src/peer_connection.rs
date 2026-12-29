@@ -771,7 +771,12 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) struct PeerConnection<H> {
     handler: H,
     addr: SocketAddr,
+    /// The id we handshake with when dialing out, and the one an outgoing handshake must be
+    /// answered with.
     info_hash: Id20,
+    /// The other ids an incoming handshake may use (BEP 52: the truncated v2 hash of a hybrid).
+    /// It is answered with the id the peer used.
+    alias_info_hashes: Vec<Id20>,
     peer_id: Id20,
     options: PeerConnectionOptions,
     spawner: BlockingSpawner,
@@ -826,12 +831,19 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             handler,
             addr,
             info_hash,
+            alias_info_hashes: Vec::new(),
             peer_id,
             spawner,
             options: options.unwrap_or_default(),
             connector,
             utp_only: false,
         }
+    }
+
+    /// Also accept incoming handshakes that use one of `ids` (answering with the same one).
+    pub fn with_alias_info_hashes(mut self, ids: impl IntoIterator<Item = Id20>) -> Self {
+        self.alias_info_hashes = ids.into_iter().filter(|id| *id != self.info_hash).collect();
+        return self;
     }
 
     /// Dial over uTP only (BEP 55 holepunch).
@@ -855,7 +867,10 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .read_write_timeout
             .unwrap_or(DEFAULT_READ_WRITE_TIMEOUT);
 
-        if incoming.handshake.info_hash != self.info_hash {
+        // BEP 52: the receiver answers with the same id the initiator used, if it is in its
+        // list.
+        let info_hash = incoming.handshake.info_hash;
+        if info_hash != self.info_hash && !self.alias_info_hashes.contains(&info_hash) {
             return Err(Error::WrongInfoHash);
         }
 
@@ -870,7 +885,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
 
         let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
         let dht_port = self.handler.dht_port().filter(|port| *port != 0);
-        let handshake = Handshake::new(self.info_hash, self.peer_id)
+        let handshake = Handshake::new(info_hash, self.peer_id)
             .with_fast(self.handler.fast_extension_enabled())
             .with_dht(dht_port.is_some());
         let hlen = handshake.serialize_unchecked_len(&mut *write_buf);

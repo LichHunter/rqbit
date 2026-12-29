@@ -61,6 +61,15 @@ pub fn info_meta_version(buf: &[u8]) -> Option<u32> {
     return probe_info(buf).and_then(|(meta_version, _)| meta_version);
 }
 
+/// What the identity of an info dict depends on.
+#[derive(Deserialize)]
+struct ProbeInfo<'a> {
+    #[serde(default = "none", rename = "meta version")]
+    meta_version: Option<u32>,
+    #[serde(default = "none", borrow)]
+    pieces: Option<ByteBuf<'a>>,
+}
+
 /// `(meta version, has pieces)` of the info dict in `buf`, or `None` if it can't be read.
 #[allow(clippy::needless_return)]
 fn probe_info(buf: &[u8]) -> Option<(Option<u32>, bool)> {
@@ -69,15 +78,16 @@ fn probe_info(buf: &[u8]) -> Option<(Option<u32>, bool)> {
         #[serde(borrow)]
         info: ProbeInfo<'a>,
     }
-    #[derive(Deserialize)]
-    struct ProbeInfo<'a> {
-        #[serde(default = "none", rename = "meta version")]
-        meta_version: Option<u32>,
-        #[serde(default = "none", borrow)]
-        pieces: Option<ByteBuf<'a>>,
-    }
     let probe = bencode::from_bytes::<Probe<'_>>(buf).ok()?;
     return Some((probe.info.meta_version, probe.info.pieces.is_some()));
+}
+
+/// `(meta version, has pieces)` of the bare bencoded info dict `info_bytes` (magnet metadata),
+/// or `None` if it can't be read. `meta version` is the declared one, not a validated one.
+#[allow(clippy::needless_return)]
+pub fn probe_info_dict(info_bytes: &[u8]) -> Option<(Option<u32>, bool)> {
+    let probe = bencode::from_bytes::<ProbeInfo<'_>>(info_bytes).ok()?;
+    return Some((probe.meta_version, probe.pieces.is_some()));
 }
 
 #[allow(clippy::needless_return)]

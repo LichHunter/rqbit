@@ -1,13 +1,13 @@
 use std::{net::SocketAddr, sync::Arc};
 
-use bencode::from_bytes;
+use anyhow::Context;
 use buffers::{ByteBuf, ByteBufOwned};
 use bytes::Bytes;
 use librqbit_core::{
     constants::CHUNK_SIZE,
     hash_id::Id20,
+    info_hash::InfoHashes,
     lengths::{UploadRange, last_element_size},
-    torrent_metainfo::TorrentMetaV1Info,
 };
 use parking_lot::{Mutex, RwLock};
 use peer_binary_protocol::{
@@ -18,9 +18,8 @@ use peer_binary_protocol::{
         ut_metadata::{UtMetadata, UtMetadataData},
     },
 };
-use sha1w::{ISha1, Sha1};
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::trace;
+use tracing::{trace, warn};
 
 use crate::{
     peer_connection::{
@@ -30,22 +29,26 @@ use crate::{
     stream_connect::{ConnectionKind, StreamConnector},
 };
 
+/// Fetch the info dict of the torrent `expected` (a magnet's identity) from one peer (BEP 9).
+///
+/// The peer is dialed with `expected.primary()`. The assembled bytes must verify against every
+/// hash the magnet has, see [`InfoHashes::verify_info_bytes`]; on a mismatch this peer's
+/// metadata is an error (and the caller tries other peers).
 pub(crate) async fn read_metainfo_from_peer(
     addr: SocketAddr,
     peer_id: Id20,
-    info_hash: Id20,
+    expected: InfoHashes,
     peer_connection_options: Option<PeerConnectionOptions>,
     spawner: BlockingSpawner,
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
-) -> anyhow::Result<TorrentAndInfoBytes> {
-    let (result_tx, result_rx) = tokio::sync::oneshot::channel::<
-        Result<(TorrentMetaV1Info<ByteBufOwned>, ByteBufOwned), bencode::DeserializeError>,
-    >();
+) -> anyhow::Result<FetchedInfo> {
+    let info_hash = expected.primary();
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel::<FetchedInfo>();
     let (writer_tx, writer_rx) = tokio::sync::mpsc::unbounded_channel::<WriterRequest>();
     let handler = Handler {
         addr,
-        info_hash,
+        expected,
         writer_tx,
         result_tx: Mutex::new(Some(result_tx)),
         locked: RwLock::new(HandlerState::default()),
@@ -66,7 +69,7 @@ pub(crate) async fn read_metainfo_from_peer(
     let connection_runner = async move { connection.manage_peer_outgoing(writer_rx, brx).await };
 
     tokio::select! {
-        result = result_reader => Ok(result??),
+        result = result_reader => Ok(result?),
         whatever = connection_runner => match whatever {
             Ok(_) => anyhow::bail!("connection runner completed first"),
             Err(e) => Err(e.into())
@@ -108,11 +111,13 @@ impl HandlerLocked {
             CHUNK_SIZE as usize
         }
     }
+    /// Record a piece. When it was the last one, the assembled bytes are verified against
+    /// `expected` and the identity they have is returned.
     fn record_piece(
         &mut self,
         d: &UtMetadataData<ByteBuf>,
-        info_hash: &Id20,
-    ) -> anyhow::Result<bool> {
+        expected: &InfoHashes,
+    ) -> anyhow::Result<Option<InfoHashes>> {
         let piece = d.piece();
         if piece as usize >= self.total_pieces {
             anyhow::bail!("wrong index");
@@ -134,20 +139,29 @@ impl HandlerLocked {
         self.received_pieces[piece as usize] = true;
 
         if self.received_pieces.iter().all(|p| *p) {
-            // check metadata
-            let mut hash = Sha1::new();
-            hash.update(&self.buffer);
-            if hash.finish() != info_hash.0 {
-                anyhow::bail!("info checksum invalid");
+            // The bytes are what the magnet link commits to, or they are worthless.
+            let info_hashes = expected
+                .verify_info_bytes(&self.buffer)
+                .context("info checksum invalid")?;
+            if expected.btmh_ignored_by(&info_hashes) {
+                warn!(
+                    "magnet link has a btmh, but the metadata doesn't declare `meta version` 2, ignoring the btmh"
+                );
             }
-            Ok(true)
+            Ok(Some(info_hashes))
         } else {
-            Ok(false)
+            Ok(None)
         }
     }
 }
 
-pub type TorrentAndInfoBytes = (TorrentMetaV1Info<ByteBufOwned>, ByteBufOwned);
+/// Metadata fetched from a peer and verified against the magnet link.
+pub(crate) struct FetchedInfo {
+    /// The exact bytes of the info dict.
+    pub info_bytes: ByteBufOwned,
+    /// The identity the info dict has (it may know more than the magnet did).
+    pub info_hashes: InfoHashes,
+}
 
 #[derive(Default)]
 struct HandlerState {
@@ -158,13 +172,9 @@ struct HandlerState {
 
 struct Handler {
     addr: SocketAddr,
-    info_hash: Id20,
+    expected: InfoHashes,
     writer_tx: UnboundedSender<WriterRequest>,
-    result_tx: Mutex<
-        Option<
-            tokio::sync::oneshot::Sender<Result<TorrentAndInfoBytes, bencode::DeserializeError>>,
-        >,
-    >,
+    result_tx: Mutex<Option<tokio::sync::oneshot::Sender<FetchedInfo>>>,
     locked: RwLock<HandlerState>,
     client_name_and_version: String,
 }
@@ -212,35 +222,24 @@ impl PeerConnectionHandler for Handler {
                 let metadata = state.metadata.as_mut().ok_or_else(|| {
                     anyhow::anyhow!("received metadata before metadata negotiation")
                 })?;
-                if metadata.record_piece(&utdata, &self.info_hash)? {
-                    state
+                match metadata.record_piece(&utdata, &self.expected)? {
+                    Some(info_hashes) => state
                         .metadata
                         .take()
-                        .map(|metadata| Bytes::from(metadata.buffer))
-                } else {
-                    None
+                        .map(|metadata| (Bytes::from(metadata.buffer), info_hashes)),
+                    None => None,
                 }
             };
-            if let Some(buf) = completed_metadata {
-                let info = from_bytes::<TorrentMetaV1Info<ByteBuf>>(&buf)
-                    .map(|i| {
-                        use clone_to_owned::CloneToOwned;
-                        i.clone_to_owned(Some(&buf))
-                    })
-                    .map_err(|e| {
-                        trace!("error deserializing TorrentMetaV1Info: {e:#}");
-                        e.into_kind()
-                    })
-                    .map(|i| (i, ByteBufOwned(buf)));
-
+            if let Some((buf, info_hashes)) = completed_metadata {
                 self.result_tx
                     .lock()
                     .take()
                     .ok_or_else(|| anyhow::anyhow!("oneshot is consumed"))?
-                    .send(info)
-                    .map_err(|_| {
-                        anyhow::anyhow!("torrent info deserialized, but consumer closed")
-                    })?;
+                    .send(FetchedInfo {
+                        info_bytes: ByteBufOwned(buf),
+                        info_hashes,
+                    })
+                    .map_err(|_| anyhow::anyhow!("metadata fetched, but consumer closed"))?;
             }
         }
         Ok(())

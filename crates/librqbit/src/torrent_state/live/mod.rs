@@ -589,7 +589,8 @@ impl TorrentStateLive {
             Some(options),
             self.shared.spawner.clone(),
             self.shared.connector.clone(),
-        );
+        )
+        .with_alias_info_hashes(self.shared.info_hashes.protocol_ids());
         let requester = handler.task_peer_chunk_requester();
 
         let res = tokio::select! {
