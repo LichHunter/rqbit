@@ -58,6 +58,7 @@ pub mod http_api_client;
 #[cfg(any(feature = "http-api", feature = "http-api-client"))]
 pub mod http_api_types;
 mod ip_ranges;
+pub mod layout;
 pub mod limits;
 mod listen;
 mod local_address;

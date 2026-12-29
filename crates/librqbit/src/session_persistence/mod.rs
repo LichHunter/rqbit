@@ -8,8 +8,9 @@ use anyhow::Context;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use librqbit_core::Id20;
+use librqbit_core::info_hash::InfoHashes;
 use librqbit_core::magnet::Magnet;
+use librqbit_core::{Id20, Id32};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
@@ -24,6 +25,16 @@ pub struct SerializedTorrent {
         deserialize_with = "deserialize_info_hash"
     )]
     info_hash: Id20,
+    /// The full BEP 52 (v2) info hash of v2 and hybrid torrents. Absent for v1 torrents, and in
+    /// files written before v2 identities existed, so those load and (for v1) are written back
+    /// byte for byte the same.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_info_hash_v2",
+        deserialize_with = "deserialize_opt_info_hash_v2"
+    )]
+    info_hash_v2: Option<Id32>,
     #[serde(skip)]
     torrent_bytes: Bytes,
     trackers: HashSet<String>,
@@ -36,15 +47,30 @@ impl SerializedTorrent {
     pub fn info_hash(&self) -> &Id20 {
         &self.info_hash
     }
+
+    /// The full identity: `info_hash` is the primary 20-byte hash, `info_hash_v2` adds the v2
+    /// hash of v2 and hybrid torrents.
+    #[allow(clippy::needless_return)]
+    pub fn info_hashes(&self) -> InfoHashes {
+        return match self.info_hash_v2 {
+            None => InfoHashes::from_v1(self.info_hash),
+            // A v2-only torrent has no v1 hash: its primary hash is the truncated v2 hash.
+            Some(v2) if v2.truncate_for_dht() == self.info_hash => InfoHashes::from_v2(v2),
+            Some(v2) => InfoHashes::hybrid(self.info_hash, v2),
+        };
+    }
+
     pub fn into_add_torrent(self) -> anyhow::Result<(AddTorrent<'static>, AddTorrentOptions)> {
         let add_torrent = if !self.torrent_bytes.is_empty() {
             AddTorrent::TorrentFileBytes(self.torrent_bytes)
         } else {
-            let magnet = Magnet::from_id20(
-                self.info_hash,
+            let info_hashes = self.info_hashes();
+            let magnet = Magnet::new(
+                info_hashes.v1(),
+                info_hashes.v2(),
                 self.trackers.into_iter().collect(),
                 self.only_files.clone(),
-            )
+            )?
             .to_string();
             AddTorrent::from_url(magnet)
         };
@@ -95,4 +121,167 @@ where
     D: Deserializer<'de>,
 {
     Id20::deserialize(deserializer)
+}
+
+fn serialize_opt_info_hash_v2<S>(id: &Option<Id32>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    id.map(|id| id.as_string()).serialize(serializer)
+}
+
+fn deserialize_opt_info_hash_v2<'de, D>(deserializer: D) -> Result<Option<Id32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<Id32>::deserialize(deserializer)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::needless_return)]
+
+    use super::*;
+
+    const V1_HEX: &str = "a621779b5e3d486e127c3efbca9b6f8d135f52e5";
+    const V2_HEX: &str = "caf1e1c30e81cb361b9ee167c4aa64228a7fa4fa9f6105232b28ad099f3a302e";
+
+    // The session.json entry, exactly as it was written before `info_hash_v2` existed.
+    const OLD_FORMAT_ENTRY: &str = concat!(
+        r#"{"info_hash":"a621779b5e3d486e127c3efbca9b6f8d135f52e5","#,
+        r#""trackers":["http://tracker.example/announce"],"#,
+        r#""output_folder":"/downloads/x","only_files":[0,2],"is_paused":false}"#
+    );
+
+    fn id20() -> Id20 {
+        return V1_HEX.parse().unwrap();
+    }
+
+    fn id32() -> Id32 {
+        return V2_HEX.parse().unwrap();
+    }
+
+    fn v1_torrent() -> SerializedTorrent {
+        return SerializedTorrent {
+            info_hash: id20(),
+            info_hash_v2: None,
+            torrent_bytes: Bytes::new(),
+            trackers: HashSet::from(["http://tracker.example/announce".to_owned()]),
+            output_folder: PathBuf::from("/downloads/x"),
+            only_files: Some(vec![0, 2]),
+            is_paused: false,
+        };
+    }
+
+    fn hybrid_torrent() -> SerializedTorrent {
+        return SerializedTorrent {
+            info_hash_v2: Some(id32()),
+            ..v1_torrent()
+        };
+    }
+
+    fn magnet_url(torrent: SerializedTorrent) -> String {
+        let (add, _) = torrent.into_add_torrent().unwrap();
+        return match add {
+            AddTorrent::Url(url) => url.into_owned(),
+            AddTorrent::TorrentFileBytes(_) => panic!("expected a magnet"),
+        };
+    }
+
+    #[test]
+    fn old_format_entry_loads() {
+        let st: SerializedTorrent = serde_json::from_str(OLD_FORMAT_ENTRY).unwrap();
+        assert_eq!(st.info_hash.as_string(), V1_HEX);
+        assert_eq!(st.info_hash_v2, None);
+        assert_eq!(st.info_hashes(), InfoHashes::from_v1(st.info_hash));
+        assert_eq!(st.only_files, Some(vec![0, 2]));
+        assert!(!st.is_paused);
+    }
+
+    #[test]
+    fn v1_torrent_serializes_byte_identically_to_the_old_format() {
+        let json = serde_json::to_string(&v1_torrent()).unwrap();
+        assert_eq!(json, OLD_FORMAT_ENTRY);
+        assert!(!json.contains("info_hash_v2"));
+    }
+
+    #[test]
+    fn old_format_roundtrips_byte_identically() {
+        let st: SerializedTorrent = serde_json::from_str(OLD_FORMAT_ENTRY).unwrap();
+        assert_eq!(serde_json::to_string(&st).unwrap(), OLD_FORMAT_ENTRY);
+    }
+
+    #[test]
+    fn hybrid_roundtrips_with_info_hash_v2() {
+        let json = serde_json::to_string(&hybrid_torrent()).unwrap();
+        assert!(
+            json.contains(&format!(r#""info_hash_v2":"{V2_HEX}""#)),
+            "{json}"
+        );
+
+        let st: SerializedTorrent = serde_json::from_str(&json).unwrap();
+        assert_eq!(st.info_hash.as_string(), V1_HEX);
+        assert_eq!(st.info_hash_v2.unwrap().as_string(), V2_HEX);
+        assert_eq!(st.info_hashes(), InfoHashes::hybrid(id20(), id32()));
+        assert_eq!(serde_json::to_string(&st).unwrap(), json);
+    }
+
+    #[test]
+    fn older_rqbit_ignores_info_hash_v2() {
+        // What rqbit before `info_hash_v2` reads: the same struct without that field.
+        #[derive(Deserialize)]
+        struct OldSerializedTorrent {
+            info_hash: String,
+            only_files: Option<Vec<usize>>,
+        }
+        let json = serde_json::to_string(&hybrid_torrent()).unwrap();
+        let old: OldSerializedTorrent = serde_json::from_str(&json).unwrap();
+        assert_eq!(old.info_hash, V1_HEX);
+        assert_eq!(old.only_files, Some(vec![0, 2]));
+    }
+
+    #[test]
+    fn v2_only_entry_has_the_truncated_primary_hash() {
+        let v2 = id32();
+        let st = SerializedTorrent {
+            info_hash: v2.truncate_for_dht(),
+            info_hash_v2: Some(v2),
+            ..v1_torrent()
+        };
+        assert_eq!(st.info_hashes(), InfoHashes::from_v2(v2));
+        let url = magnet_url(st);
+        assert!(!url.contains("btih"), "{url}");
+        assert!(url.contains(&format!("xt=urn:btmh:1220{V2_HEX}")), "{url}");
+    }
+
+    #[test]
+    fn magnet_restore_of_a_v1_torrent_has_no_btmh() {
+        let url = magnet_url(v1_torrent());
+        assert!(url.contains(&format!("xt=urn:btih:{V1_HEX}")), "{url}");
+        assert!(!url.contains("btmh"), "{url}");
+        assert!(url.contains("so=0,2"), "{url}");
+    }
+
+    #[test]
+    fn magnet_restore_of_a_hybrid_includes_btmh() {
+        let url = magnet_url(hybrid_torrent());
+        assert!(url.contains(&format!("xt=urn:btih:{V1_HEX}")), "{url}");
+        assert!(url.contains(&format!("xt=urn:btmh:1220{V2_HEX}")), "{url}");
+        assert!(url.contains("so=0,2"), "{url}");
+
+        // It parses back to the same identity.
+        let magnet = Magnet::parse(&url).unwrap();
+        assert_eq!(
+            InfoHashes::from_magnet(&magnet).unwrap(),
+            hybrid_torrent().info_hashes()
+        );
+    }
+
+    #[test]
+    fn torrent_bytes_win_over_the_magnet() {
+        let mut st = hybrid_torrent();
+        st.torrent_bytes = Bytes::from_static(b"d4:infodee");
+        let (add, _) = st.into_add_torrent().unwrap();
+        assert!(matches!(add, AddTorrent::TorrentFileBytes(_)));
+    }
 }

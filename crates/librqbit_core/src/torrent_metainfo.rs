@@ -38,6 +38,32 @@ pub fn torrent_from_bytes<'de>(
     Ok(t)
 }
 
+/// Whether `buf` is a BEP 52 torrent without the v1 fields: its info dict declares
+/// `meta version` 2 and has no `pieces`. Such a torrent can't be parsed as a
+/// [`TorrentMetaV1`], this tells a v2-only torrent apart from a corrupt one.
+#[allow(clippy::needless_return)]
+pub fn is_v2_only_torrent(buf: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Probe<'a> {
+        #[serde(borrow)]
+        info: ProbeInfo<'a>,
+    }
+    #[derive(Deserialize)]
+    struct ProbeInfo<'a> {
+        #[serde(default = "none", rename = "meta version")]
+        meta_version: Option<u32>,
+        #[serde(default = "none", borrow)]
+        pieces: Option<ByteBuf<'a>>,
+    }
+    return match bencode::from_bytes::<Probe<'_>>(buf) {
+        Ok(probe) => {
+            probe.info.meta_version == Some(crate::info_hash::META_VERSION_V2)
+                && probe.info.pieces.is_none()
+        }
+        Err(_) => false,
+    };
+}
+
 #[allow(clippy::needless_return)]
 fn validate_path_component(bit: &[u8]) -> crate::Result<()> {
     if bit == b".." {
@@ -303,6 +329,17 @@ pub struct TorrentMetaV1Info<BufType> {
 
     #[serde(skip_serializing_if = "is_false", default)]
     pub private: bool,
+
+    /// BEP 52 `meta version`. Parsed so the identity of a hybrid torrent can be told apart, and
+    /// serialized back only when present, so the bytes (and hashes) of v1 info dicts don't change.
+    ///
+    /// Declared, not validated: `file tree` and `piece layers` are not looked at (yet).
+    #[serde(
+        default = "none",
+        rename = "meta version",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub meta_version: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -800,6 +837,7 @@ where
             sha1: self.sha1.clone_to_owned(within_buffer),
             symlink_path: self.symlink_path.clone_to_owned(within_buffer),
             private: self.private,
+            meta_version: self.meta_version,
         }
     }
 }
@@ -1374,5 +1412,133 @@ mod tests {
         let mut reserialized = Vec::new();
         bencode::bencode_serialize_to_writer(&parsed.info.data, &mut reserialized).unwrap();
         assert_ne!(reserialized, info);
+    }
+
+    #[cfg(any(feature = "sha1-ring", feature = "sha1-crypto-hash"))]
+    mod bep52_identity {
+        #![allow(clippy::needless_return)]
+
+        use sha1w::{ISha1, ISha256};
+
+        use super::*;
+        use crate::{
+            hash_id::Id32,
+            info_hash::{InfoHashes, TorrentVersion},
+        };
+
+        const V1_INFO: &[u8] =
+            b"d6:lengthi5e4:name1:a12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaae";
+        // The same dict plus `meta version`, keys sorted: "length" < "meta version" < "name".
+        const HYBRID_INFO: &[u8] = b"d6:lengthi5e12:meta versioni2e4:name1:a12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaae";
+        // `file tree` is a dict the v1 parser doesn't know, it must be ignored.
+        const HYBRID_INFO_WITH_TREE: &[u8] = b"d9:file treed1:ad0:d6:lengthi5eeee6:lengthi5e12:meta versioni2e4:name1:a12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaae";
+        const V2_ONLY_INFO: &[u8] =
+            b"d9:file treed1:ad0:d6:lengthi5eeee12:meta versioni2e4:name1:a12:piece lengthi16384ee";
+
+        fn torrent_with_info(info: &[u8]) -> Vec<u8> {
+            let mut torrent = b"d4:info".to_vec();
+            torrent.extend_from_slice(info);
+            torrent.push(b'e');
+            return torrent;
+        }
+
+        fn sha1(bytes: &[u8]) -> Id20 {
+            let mut digest = sha1w::Sha1::new();
+            digest.update(bytes);
+            return Id20::new(digest.finish());
+        }
+
+        fn sha256(bytes: &[u8]) -> Id32 {
+            let mut digest = sha1w::Sha256::new();
+            digest.update(bytes);
+            return Id32::new(digest.finish());
+        }
+
+        fn hashes_of(torrent: &TorrentMetaV1Borrowed<'_>) -> InfoHashes {
+            return InfoHashes::from_info_bytes(
+                torrent.info.raw_bytes.as_ref(),
+                true,
+                torrent.info.data.meta_version,
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn v1_torrent_has_no_meta_version_and_keeps_its_hash() {
+            let parsed = torrent_from_bytes(TORRENT_BYTES).unwrap();
+            assert_eq!(parsed.info.data.meta_version, None);
+            assert_eq!(
+                parsed.info_hash.as_string(),
+                "64a980abe6e448226bb930ba061592e44c3781a1"
+            );
+
+            let hashes = hashes_of(&parsed);
+            assert_eq!(hashes, InfoHashes::from_v1(parsed.info_hash));
+            assert_eq!(hashes.version(), TorrentVersion::V1);
+
+            // `meta version` isn't serialised when absent: the info dict round-trips to the
+            // exact original bytes, so the v1 hash can't change.
+            let mut reserialized = Vec::new();
+            bencode::bencode_serialize_to_writer(&parsed.info.data, &mut reserialized).unwrap();
+            assert_eq!(reserialized, parsed.info.raw_bytes.as_ref());
+        }
+
+        #[test]
+        fn hand_built_v1_info_is_v1_only() {
+            let torrent = torrent_with_info(V1_INFO);
+            let parsed = torrent_from_bytes(&torrent).unwrap();
+            assert_eq!(parsed.info.data.meta_version, None);
+            assert_eq!(parsed.info_hash, sha1(V1_INFO));
+            assert_eq!(hashes_of(&parsed), InfoHashes::from_v1(sha1(V1_INFO)));
+        }
+
+        #[test]
+        fn hand_built_hybrid_info_has_both_hashes_of_the_exact_bytes() {
+            for info in [HYBRID_INFO, HYBRID_INFO_WITH_TREE] {
+                let torrent = torrent_with_info(info);
+                let parsed = torrent_from_bytes(&torrent).unwrap();
+                assert_eq!(parsed.info.data.meta_version, Some(2));
+                assert_eq!(parsed.info.raw_bytes.as_ref(), info);
+                // The v1 hash is unchanged by the declaration: still SHA-1 of the bytes.
+                assert_eq!(parsed.info_hash, sha1(info));
+
+                let hashes = hashes_of(&parsed);
+                assert_eq!(hashes.version(), TorrentVersion::Hybrid);
+                assert_eq!(hashes, InfoHashes::hybrid(sha1(info), sha256(info)));
+                assert_eq!(hashes.primary(), parsed.info_hash);
+            }
+        }
+
+        #[test]
+        fn meta_version_is_serialized_only_when_present() {
+            let mut info = from_bytes::<TorrentMetaV1Info<ByteBuf>>(V1_INFO).unwrap();
+            let mut buf = Vec::new();
+            bencode::bencode_serialize_to_writer(&info, &mut buf).unwrap();
+            assert_eq!(buf, V1_INFO);
+
+            info.meta_version = Some(2);
+            buf.clear();
+            bencode::bencode_serialize_to_writer(&info, &mut buf).unwrap();
+            assert_eq!(buf, HYBRID_INFO);
+        }
+
+        #[test]
+        fn clone_to_owned_keeps_meta_version() {
+            let info = from_bytes::<TorrentMetaV1Info<ByteBuf>>(HYBRID_INFO).unwrap();
+            let owned = info.clone_to_owned(None);
+            assert_eq!(owned.meta_version, Some(2));
+        }
+
+        #[test]
+        fn v2_only_torrent_is_detected_and_does_not_parse_as_v1() {
+            let torrent = torrent_with_info(V2_ONLY_INFO);
+            assert!(torrent_from_bytes(&torrent).is_err());
+            assert!(is_v2_only_torrent(&torrent));
+
+            assert!(!is_v2_only_torrent(&torrent_with_info(V1_INFO)));
+            assert!(!is_v2_only_torrent(&torrent_with_info(HYBRID_INFO)));
+            assert!(!is_v2_only_torrent(TORRENT_BYTES));
+            assert!(!is_v2_only_torrent(b"not bencode"));
+        }
     }
 }

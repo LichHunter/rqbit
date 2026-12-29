@@ -21,6 +21,7 @@ use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use librqbit_core::hash_id::Id20;
+use librqbit_core::info_hash::{InfoHashes, TorrentVersion};
 use librqbit_core::lengths::Lengths;
 
 use librqbit_core::spawn_utils::spawn_with_cancel;
@@ -41,6 +42,7 @@ use crate::PeerConnectionOptions;
 use crate::Session;
 use crate::chunk_tracker::ChunkTracker;
 use crate::file_info::FileInfo;
+use crate::layout::{LayoutFile, TorrentLayout};
 use crate::limits::LimitsConfig;
 use crate::session::TorrentId;
 use crate::spawn_utils::BlockingSpawner;
@@ -165,20 +167,25 @@ impl TorrentMetadata {
         torrent_bytes: Bytes,
         info_bytes: Bytes,
     ) -> anyhow::Result<Self> {
-        let file_infos = info
-            .iter_file_details_ext()
-            .map(|fd| {
-                Ok::<_, anyhow::Error>(FileInfo {
-                    relative_filename: fd.details.filename.to_pathbuf(),
-                    offset_in_torrent: fd.offset,
-                    piece_range: fd.pieces,
-                    len: fd.details.len,
-                    attrs: fd.details.attrs(),
-                    symlink_target: fd.details.symlink_target(),
-                    sha1_hint: fd.details.sha1_hint(),
-                })
+        // v1 and hybrid torrents lay their files out back to back.
+        let details = info.iter_file_details().collect::<Vec<_>>();
+        let layout = TorrentLayout::contiguous(
+            info.lengths().default_piece_length(),
+            details.iter().map(|fd| LayoutFile::new(fd.len, fd.attrs())),
+        )?;
+        let file_infos = details
+            .iter()
+            .zip(layout.files())
+            .map(|(fd, slot)| FileInfo {
+                relative_filename: fd.filename.to_pathbuf(),
+                offset_in_torrent: slot.offset_in_torrent,
+                piece_range: slot.piece_range.clone(),
+                len: fd.len,
+                attrs: fd.attrs(),
+                symlink_target: fd.symlink_target(),
+                sha1_hint: fd.sha1_hint(),
             })
-            .collect::<anyhow::Result<Vec<FileInfo>>>()?;
+            .collect::<FileInfos>();
 
         Ok(Self {
             info,
@@ -200,7 +207,12 @@ impl TorrentMetadata {
 // of stuff, but it shouldn't access the state.
 pub struct ManagedTorrentShared {
     pub id: TorrentId,
+    /// The 20-byte session key of the torrent, always `info_hashes.primary()`: the v1 hash if
+    /// there is one, otherwise the truncated v2 hash. Used for the handshake, trackers, DHT
+    /// and persistence file names.
     pub info_hash: Id20,
+    /// The full (versioned) identity of the torrent.
+    pub info_hashes: InfoHashes,
     pub(crate) spawner: BlockingSpawner,
     pub trackers: HashSet<url::Url>,
     pub peer_id: Id20,
@@ -260,8 +272,19 @@ impl ManagedTorrent {
         Ok(f(r))
     }
 
+    /// The 20-byte session key of the torrent, see [`InfoHashes::primary`].
     pub fn info_hash(&self) -> Id20 {
         self.shared.info_hash
+    }
+
+    /// The full (v1 and/or v2) identity of the torrent.
+    pub fn info_hashes(&self) -> InfoHashes {
+        self.shared.info_hashes
+    }
+
+    /// Which BitTorrent versions the torrent's identity covers.
+    pub fn version(&self) -> TorrentVersion {
+        self.shared.info_hashes.version()
     }
 
     pub fn only_files(&self) -> Option<Vec<usize>> {

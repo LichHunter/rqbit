@@ -127,6 +127,19 @@ impl Magnet {
                 select_only: None,
             });
         }
+        // A bare 64 character hex string is a v2 info hash (a magnet with only a `btmh`).
+        if url.len() == 64
+            && let Ok(id32) = Id32::from_str(url)
+        {
+            return Ok(Magnet {
+                id20: None,
+                id32: Some(id32),
+                name: None,
+                trackers: vec![],
+                peers: vec![],
+                select_only: None,
+            });
+        }
         let url = url::Url::parse(url).context("magnet link must be a valid URL")?;
         if url.scheme() != "magnet" {
             anyhow::bail!("expected scheme magnet");

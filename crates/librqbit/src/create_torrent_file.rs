@@ -422,6 +422,7 @@ async fn create_torrent_raw<'a>(
             sha1: single_file_sha1,
             symlink_path: None,
             private: false,
+            meta_version: None,
         },
         output_folder,
     })

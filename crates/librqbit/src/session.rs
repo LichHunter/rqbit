@@ -64,6 +64,7 @@ use itertools::Itertools;
 use librqbit_core::{
     crate_version,
     directories::get_configuration_directory,
+    info_hash::InfoHashes,
     magnet::{Magnet, MagnetPeer},
     peer_id::generate_azereus_style,
     spawn_utils::spawn_with_cancel,
@@ -87,8 +88,12 @@ pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
 pub type TorrentId = usize;
 
+/// The error for torrents (and magnets) that have a v2 identity but no v1 one.
+const V2_ONLY_NOT_SUPPORTED: &str = "BitTorrent v2-only torrents are not supported yet";
+
 struct ParsedTorrentFile {
     meta: TorrentMetaV1Owned,
+    info_hashes: InfoHashes,
     torrent_bytes: Bytes,
 }
 
@@ -97,9 +102,22 @@ fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
         "all fields in torrent: {:#?}",
         bencode::dyn_from_bytes::<ByteBuf>(&bytes)
     );
-    let parsed = librqbit_core::torrent_metainfo::torrent_from_bytes(&bytes)?;
+    let parsed = match librqbit_core::torrent_metainfo::torrent_from_bytes(&bytes) {
+        Ok(parsed) => parsed,
+        Err(e) if librqbit_core::torrent_metainfo::is_v2_only_torrent(&bytes) => {
+            return Err(anyhow::Error::new(e).context(V2_ONLY_NOT_SUPPORTED));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // The v1 fields are mandatory to get here, `meta version` makes it a hybrid.
+    let info_hashes = InfoHashes::from_info_bytes(
+        parsed.info.raw_bytes.as_ref(),
+        true,
+        parsed.info.data.meta_version,
+    )?;
     Ok(ParsedTorrentFile {
         meta: parsed.clone_to_owned(Some(&bytes)),
+        info_hashes,
         torrent_bytes: bytes,
     })
 }
@@ -340,7 +358,9 @@ pub struct AddTorrentOptions {
 }
 
 pub struct ListOnlyResponse {
+    /// The primary 20-byte info hash, see [`InfoHashes::primary`].
     pub info_hash: Id20,
+    pub info_hashes: InfoHashes,
     pub info: ValidatedTorrentMetaV1Info<ByteBufOwned>,
     pub only_files: Option<Vec<usize>>,
     pub output_folder: PathBuf,
@@ -597,7 +617,7 @@ pub(crate) struct CheckedIncomingConnection {
 }
 
 struct InternalAddResult {
-    info_hash: Id20,
+    info_hashes: InfoHashes,
     metadata: Option<TorrentMetadata>,
     trackers: Vec<url::Url>,
     tracker_tiers: Vec<Vec<url::Url>>,
@@ -1309,17 +1329,45 @@ impl Session {
         async move {
             let mut opts = opts.unwrap_or_default();
             let add_res = match add {
-                AddTorrent::Url(magnet) if magnet.starts_with("magnet:") || magnet.len() == 40 => {
+                AddTorrent::Url(magnet)
+                    if magnet.starts_with("magnet:")
+                        || magnet.len() == 40
+                        || magnet.len() == 64 =>
+                {
                     let magnet = Magnet::parse(&magnet)
                         .context("provided path is not a valid magnet URL")?;
-                    let info_hash = magnet
-                        .as_id20()
-                        .context("magnet link didn't contain a BTv1 infohash")?;
+                    let info_hashes = InfoHashes::from_magnet(&magnet)
+                        .context("magnet link didn't contain an infohash")?;
                     if let Some(so) = magnet.get_select_only() {
                         // Only overwrite opts.only_files if user didn't specify
                         if opts.only_files.is_none() {
                             opts.only_files = Some(so);
                         }
+                    }
+
+                    if info_hashes.v1().is_none() {
+                        // A magnet with only a `btmh`. We can't fetch v2-only metadata yet, but
+                        // if the torrent is already in the session (a hybrid, known by its v2
+                        // hash) there is nothing to fetch.
+                        let managed = if opts.list_only {
+                            None
+                        } else {
+                            self.find_by_info_hashes(&info_hashes)
+                        };
+                        return match managed {
+                            Some(handle) => {
+                                self.already_managed_response(
+                                    handle,
+                                    opts.only_files,
+                                    opts.only_files_regex,
+                                )
+                                .await
+                            }
+                            None => Err(anyhow::anyhow!(
+                                "{V2_ONLY_NOT_SUPPORTED}: the magnet link has a btmh (v2) \
+                                 info hash but no btih (v1) one"
+                            )),
+                        };
                     }
 
                     // BEP 9 `x.pe`: direct peers for fetching metadata. They are treated exactly
@@ -1342,7 +1390,7 @@ impl Session {
                         .filter_map(|tracker| url::Url::parse(&tracker).ok())
                         .collect();
                     InternalAddResult {
-                        info_hash,
+                        info_hashes,
                         tracker_tiers: vec![trackers.clone()],
                         trackers,
                         metadata: None,
@@ -1444,7 +1492,7 @@ impl Session {
                     let trackers = tracker_tiers.iter().flatten().cloned().unique().collect();
 
                     InternalAddResult {
-                        info_hash: torrent.meta.info_hash,
+                        info_hashes: torrent.info_hashes,
                         metadata: Some(TorrentMetadata::new(
                             torrent.meta.info.data.validate()?,
                             torrent.torrent_bytes,
@@ -1512,12 +1560,15 @@ impl Session {
         mut opts: AddTorrentOptions,
     ) -> anyhow::Result<AddTorrentResponse> {
         let InternalAddResult {
-            info_hash,
+            mut info_hashes,
             metadata,
             trackers,
             tracker_tiers,
             name,
         } = add_res;
+        // The session key of the torrent. It doesn't change when a magnet resolves: the metadata
+        // must have the same v1 hash, and a v2-only magnet is refused before getting here.
+        let info_hash = info_hashes.primary();
 
         let add_lock = {
             let mut locks = self.torrent_add_locks.write();
@@ -1532,25 +1583,11 @@ impl Session {
         };
         let _add_guard = add_lock.lock().await;
         if !opts.list_only
-            && let Some(handle) = self.get(TorrentIdOrHash::Hash(info_hash))
+            && let Some(handle) = self.find_by_info_hashes(&info_hashes)
         {
-            let metadata = handle
-                .metadata
-                .load_full()
-                .context("missing managed metadata")?;
-            let additional = compute_only_files(
-                &metadata.info,
-                opts.only_files,
-                opts.only_files_regex,
-                false,
-            )?;
-            if let Some(selected) =
-                union_file_selection(handle.only_files(), additional, metadata.file_infos.len())
-            {
-                handle.wait_until_initialized().await?;
-                self.update_only_files(&handle, &selected).await?;
-            }
-            return Ok(AddTorrentResponse::AlreadyManaged(handle.id(), handle));
+            return self
+                .already_managed_response(handle, opts.only_files, opts.only_files_regex)
+                .await;
         }
 
         let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
@@ -1594,8 +1631,9 @@ impl Session {
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                     )?;
                     let resolved_magnet = self
-                        .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
+                        .resolve_magnet(&info_hashes, peer_rx, &trackers, opts.peer_opts)
                         .await?;
+                    info_hashes = resolved_magnet.info_hashes;
 
                     // Add back seen_peers into the peer stream, as we consumed some peers
                     // while resolving the magnet.
@@ -1648,6 +1686,7 @@ impl Session {
         if opts.list_only {
             return Ok(AddTorrentResponse::ListOnly(ListOnlyResponse {
                 info_hash,
+                info_hashes,
                 info: metadata.info,
                 only_files,
                 output_folder,
@@ -1676,7 +1715,7 @@ impl Session {
         let (managed_torrent, metadata) = {
             let mut g = self.db.write();
             if let Some((id, handle)) = g.torrents.iter().find_map(|(eid, t)| {
-                if t.info_hash() == info_hash || *eid == id {
+                if t.info_hashes().overlaps(&info_hashes) || *eid == id {
                     Some((*eid, t.clone()))
                 } else {
                     None
@@ -1692,6 +1731,7 @@ impl Session {
                 id,
                 span,
                 info_hash,
+                info_hashes,
                 trackers: trackers.into_iter().collect(),
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
@@ -1770,17 +1810,61 @@ impl Session {
         Ok(AddTorrentResponse::Added(id, managed_torrent))
     }
 
+    /// Look a torrent up by its id or by an info hash.
+    ///
+    /// A 20-byte [`TorrentIdOrHash::Hash`] matches any of the torrent's protocol ids (its v1 hash
+    /// or its truncated v2 hash), a [`TorrentIdOrHash::HashV2`] matches the full v2 hash.
     pub fn get(&self, id: TorrentIdOrHash) -> Option<ManagedTorrentHandle> {
         match id {
             TorrentIdOrHash::Id(id) => self.db.read().torrents.get(&id).cloned(),
-            TorrentIdOrHash::Hash(id) => self.db.read().torrents.iter().find_map(|(_, v)| {
-                if v.info_hash() == id {
-                    Some(v.clone())
-                } else {
-                    None
-                }
-            }),
+            TorrentIdOrHash::Hash(id) => self
+                .db
+                .read()
+                .torrents
+                .values()
+                .find(|t| t.info_hashes().matches(id))
+                .cloned(),
+            TorrentIdOrHash::HashV2(id) => self
+                .db
+                .read()
+                .torrents
+                .values()
+                .find(|t| t.info_hashes().matches_v2(id))
+                .cloned(),
         }
+    }
+
+    /// Find the managed torrent that shares any protocol id with `info_hashes`.
+    fn find_by_info_hashes(&self, info_hashes: &InfoHashes) -> Option<ManagedTorrentHandle> {
+        return self
+            .db
+            .read()
+            .torrents
+            .values()
+            .find(|t| t.info_hashes().overlaps(info_hashes))
+            .cloned();
+    }
+
+    /// The response for adding a torrent that is already in the session: only the file
+    /// selection is merged.
+    async fn already_managed_response(
+        self: &Arc<Self>,
+        handle: ManagedTorrentHandle,
+        only_files: Option<Vec<usize>>,
+        only_files_regex: Option<String>,
+    ) -> anyhow::Result<AddTorrentResponse> {
+        let metadata = handle
+            .metadata
+            .load_full()
+            .context("missing managed metadata")?;
+        let additional = compute_only_files(&metadata.info, only_files, only_files_regex, false)?;
+        if let Some(selected) =
+            union_file_selection(handle.only_files(), additional, metadata.file_infos.len())
+        {
+            handle.wait_until_initialized().await?;
+            self.update_only_files(&handle, &selected).await?;
+        }
+        return Ok(AddTorrentResponse::AlreadyManaged(handle.id(), handle));
     }
 
     pub async fn delete(&self, id: TorrentIdOrHash, delete_files: bool) -> anyhow::Result<()> {
@@ -1792,18 +1876,9 @@ impl Session {
         }
         let id = match id {
             TorrentIdOrHash::Id(id) => id,
-            TorrentIdOrHash::Hash(h) => self
-                .db
-                .read()
-                .torrents
-                .values()
-                .find_map(|v| {
-                    if v.info_hash() == h {
-                        Some(v.id())
-                    } else {
-                        None
-                    }
-                })
+            hash => self
+                .get(hash)
+                .map(|handle| handle.id())
                 .context("no such torrent in db")?,
         };
         let removed = self
@@ -2131,11 +2206,16 @@ impl Session {
 
     async fn resolve_magnet(
         self: &Arc<Self>,
-        info_hash: Id20,
+        expected: &InfoHashes,
         peer_rx: PeerStream,
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
     ) -> anyhow::Result<ResolveMagnetResult> {
+        // Metadata is fetched (and checked) by the v1 hash. A magnet with only a `btmh` never
+        // gets here.
+        let info_hash = expected
+            .v1()
+            .context("can't fetch metadata for a magnet without a btih")?;
         match read_metainfo_from_peer_receiver(
             self.peer_id,
             info_hash,
@@ -2154,8 +2234,21 @@ impl Session {
                 seen,
             } => {
                 trace!(?info, "received result from DHT");
+                // The metadata matched the btih. If the magnet had a btmh too, the metadata must
+                // agree with it when it declares `meta version` 2.
+                let fetched =
+                    InfoHashes::from_info_bytes(info_bytes.as_ref(), true, info.meta_version)?;
+                if expected.btmh_ignored_by(&fetched) {
+                    warn!(
+                        "magnet link has a btmh, but the metadata doesn't declare `meta version` 2, ignoring the btmh"
+                    );
+                }
+                let info_hashes = expected
+                    .verify_fetched(&fetched)
+                    .context("fetched metadata doesn't match the magnet link")?;
                 let info = info.validate()?;
                 Ok(ResolveMagnetResult {
+                    info_hashes,
                     metadata: TorrentMetadata::new(
                         info,
                         torrent_file_from_info_bytes(info_bytes.as_ref(), trackers)?,
@@ -2220,6 +2313,7 @@ impl Session {
 }
 
 pub(crate) struct ResolveMagnetResult {
+    pub info_hashes: InfoHashes,
     pub metadata: TorrentMetadata,
     pub peer_rx: PeerStream,
     pub seen_peers: Vec<SocketAddr>,
