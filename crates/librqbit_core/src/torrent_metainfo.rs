@@ -644,12 +644,13 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
             return Err(Error::BadTorrentNoFiles);
         }
 
-        // Padding files whose `path` was omitted get a synthetic `.pad/<length>` name, which
-        // legitimately repeats, so they don't take part in the uniqueness check.
+        // Padding files are named `.pad/<length>` (BEP 47), which legitimately repeats, whether
+        // the name is synthetic (the `path` was omitted) or explicit. They are never written to
+        // disk, so they don't take part in the uniqueness check.
         let mut unique_filenames = HashSet::<PathBuf>::new();
         let mut checked_files = 0;
         for fd in validated.iter_file_details() {
-            if fd.filename.is_synthetic() {
+            if fd.filename.is_synthetic() || fd.attrs().padding {
                 continue;
             }
             checked_files += 1;
@@ -1302,6 +1303,16 @@ mod tests {
             );
         }
         assert_eq!(info.lengths().total_length(), 20);
+    }
+
+    #[test]
+    fn test_bep47_explicit_padding_names_may_repeat() {
+        let pad = "d4:attr1:p6:lengthi5e4:pathl4:.pad1:5ee";
+        let info = bep47_validate(&[NORMAL_FILE, pad, pad]).unwrap();
+        assert_eq!(info.iter_file_details().count(), 3);
+        // Regular files still may not.
+        let err = bep47_validate(&[NORMAL_FILE, NORMAL_FILE]).unwrap_err();
+        assert!(err.to_lowercase().contains("duplicate"), "{err}");
     }
 
     #[test]
