@@ -2415,3 +2415,255 @@ async fn oracle_dht_only_rejects_unsafe_bootstraps_and_mixed_discovery() -> Resu
     );
     return Ok(());
 }
+
+// BEP 55 holepunch interoperability with the pinned libtorrent oracle.
+//
+// Each scenario uses a raw initiator whose endpoint is a bound UDP socket. A
+// relay introduces the initiator to the target; success is the target's uTP
+// SYN (type 4, version 1: 0x41) arriving at that socket from the target's
+// uTP listener. Neither torrent holds data, so no connection is dropped for
+// completion during the scenario.
+
+const HOLEPUNCH_RAW_ID: u8 = 7;
+const UTP_SYN_V1: u8 = 0x41;
+
+struct HolepunchRawPeer {
+    writer: tokio::net::tcp::OwnedWriteHalf,
+    incoming: tokio::sync::mpsc::Receiver<Result<Vec<u8>>>,
+    reader: JoinHandle<()>,
+    remote_holepunch_id: Option<u8>,
+    local: SocketAddr,
+}
+
+impl HolepunchRawPeer {
+    async fn connect(target: SocketAddr, info_hash: [u8; 20], advertised_port: u16) -> Result<Self> {
+        let mut stream = timeout(DEADLINE, TcpStream::connect(target))
+            .await
+            .context("holepunch raw peer connect timed out")??;
+        let local = stream.local_addr()?;
+        let mut reserved = [0; 8];
+        reserved[5] = 0x10;
+        stream
+            .write_all(&handshake(info_hash, [0x5a; 20], reserved))
+            .await?;
+        let mut greeting = [0; 68];
+        timeout(DEADLINE, stream.read_exact(&mut greeting))
+            .await
+            .context("holepunch raw peer handshake timed out")??;
+        ensure!(greeting[28..48] == info_hash, "wrong info hash");
+        ensure!(greeting[25] & 0x10 != 0, "extension protocol not advertised");
+        let mut payload = vec![0];
+        payload.extend_from_slice(
+            format!("d1:md12:ut_holepunchi{HOLEPUNCH_RAW_ID}ee1:pi{advertised_port}ee").as_bytes(),
+        );
+        stream.write_all(&wire_message(20, &payload)).await?;
+        let (mut reader, writer) = stream.into_split();
+        let (sender, incoming) = tokio::sync::mpsc::channel(256);
+        let reader = tokio::spawn(async move {
+            loop {
+                let frame = read_wire_frame(&mut reader).await;
+                let stop = !matches!(frame, Ok(Some(_)));
+                let frame = frame.and_then(|frame| frame.context("peer closed connection"));
+                if sender.send(frame).await.is_err() || stop {
+                    return;
+                }
+            }
+        });
+        let mut peer = Self {
+            writer,
+            incoming,
+            reader,
+            remote_holepunch_id: None,
+            local,
+        };
+        while peer.remote_holepunch_id.is_none() {
+            let frame = peer.next_frame().await?;
+            if frame.starts_with(&[20, 0]) {
+                let update: ExtendedHandshake<ByteBuf<'_>> = bencode::from_bytes(&frame[2..])
+                    .map_err(|error| anyhow::anyhow!("invalid extended handshake: {error}"))?;
+                peer.remote_holepunch_id = update.m.ut_holepunch.filter(|id| *id != 0);
+                ensure!(
+                    peer.remote_holepunch_id.is_some(),
+                    "relay did not advertise ut_holepunch"
+                );
+            }
+        }
+        return Ok(peer);
+    }
+
+    async fn next_frame(&mut self) -> Result<Vec<u8>> {
+        return timeout(DEADLINE, self.incoming.recv())
+            .await
+            .context("holepunch raw peer receive timed out")?
+            .context("holepunch raw peer reader stopped")?;
+    }
+
+    async fn rendezvous(&mut self, target: SocketAddr) -> Result<()> {
+        let SocketAddr::V4(target) = target else {
+            anyhow::bail!("IPv4 target expected");
+        };
+        let id = self.remote_holepunch_id.context("no relay ut_holepunch ID")?;
+        let mut message = vec![id, 0, 0];
+        message.extend_from_slice(&target.ip().octets());
+        message.extend_from_slice(&target.port().to_be_bytes());
+        message.extend_from_slice(&[0; 4]);
+        self.writer.write_all(&wire_message(20, &message)).await?;
+        return Ok(());
+    }
+
+    async fn next_holepunch(&mut self) -> Result<Vec<u8>> {
+        loop {
+            let frame = self.next_frame().await?;
+            if frame.starts_with(&[20, HOLEPUNCH_RAW_ID]) {
+                return Ok(frame[2..].to_vec());
+            }
+        }
+    }
+
+    /// Ask for a rendezvous until the relay answers with a connect for
+    /// `target`, tolerating errors while the relay finishes negotiating with it.
+    async fn rendezvous_until_connect(&mut self, target: SocketAddr) -> Result<Vec<u8>> {
+        for _ in 0..5 {
+            self.rendezvous(target).await?;
+            let reply = self.next_holepunch().await?;
+            if reply.first() == Some(&1) {
+                return Ok(reply);
+            }
+            ensure!(reply.first() == Some(&2), "unexpected holepunch reply {reply:02x?}");
+            sleep(Duration::from_millis(300)).await;
+        }
+        anyhow::bail!("relay kept refusing the rendezvous for {target}");
+    }
+}
+
+impl Drop for HolepunchRawPeer {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+fn holepunch_connect_endpoint(payload: &[u8]) -> Result<SocketAddr> {
+    ensure!(payload.len() >= 8 && payload[0] == 1 && payload[1] == 0, "not an IPv4 connect: {payload:02x?}");
+    let ip = std::net::Ipv4Addr::new(payload[2], payload[3], payload[4], payload[5]);
+    return Ok(SocketAddr::from((ip, u16::from_be_bytes([payload[6], payload[7]]))));
+}
+
+async fn expect_utp_syn(socket: &UdpSocket, from: SocketAddr) -> Result<()> {
+    let mut buffer = [0u8; 1500];
+    let (length, source) = timeout(DEADLINE, socket.recv_from(&mut buffer))
+        .await
+        .context("no uTP SYN reached the initiator endpoint")??;
+    ensure!(length >= 20, "short uTP datagram: {length} bytes");
+    ensure!(buffer[0] == UTP_SYN_V1, "not a uTP SYN: {:#04x}", buffer[0]);
+    ensure!(source == from, "uTP SYN from {source}, expected {from}");
+    return Ok(());
+}
+
+async fn wait_for_live_peer(handle: &Arc<librqbit::ManagedTorrent>) -> Result<()> {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let live = handle.live().context("torrent is not live")?;
+        if !live.per_peer_stats_snapshot(Default::default()).peers.is_empty() {
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "the oracle never connected");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rqbit_relays_rendezvous_and_libtorrent_target_dials_over_utp() -> Result<()> {
+    let fixture = TorrentFixture::single_file("holepunch-relay.bin", 55, 64 * 1024, 16 * 1024)?;
+    let root = TempDir::new()?;
+    let torrent_file = root.path().join("holepunch-relay.torrent");
+    tokio::fs::write(&torrent_file, &fixture.metainfo).await?;
+    let relay = LocalSession::new(&root.path().join("relay"), ListenerMode::TcpAndUtp, false).await?;
+    let handle = relay
+        .add_torrent(
+            AddTorrent::from_bytes(fixture.metainfo.clone()),
+            Some(AddTorrentOptions {
+                enable_holepunch: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("missing relay handle")?;
+    let relay_address = relay.listen_addr().context("relay has no listener")?;
+    let oracle = Oracle::start(
+        &torrent_file,
+        &root.path().join("target"),
+        "download",
+        "utp",
+        Some(relay_address),
+    )
+    .await?;
+    wait_for_live_peer(&handle).await?;
+
+    let initiator_socket = UdpSocket::bind(("127.0.0.1", 0)).await?;
+    let initiator_endpoint = initiator_socket.local_addr()?;
+    let mut initiator =
+        HolepunchRawPeer::connect(relay_address, fixture.info_hash, initiator_endpoint.port()).await?;
+    let reply = initiator.rendezvous_until_connect(oracle.address).await?;
+    ensure!(
+        reply.len() == 12 && holepunch_connect_endpoint(&reply)? == oracle.address,
+        "rqbit must send the spec form naming the libtorrent target: {reply:02x?}"
+    );
+    // libtorrent parsed rqbit's connect (with err_code) and dialed over uTP.
+    expect_utp_syn(&initiator_socket, oracle.address).await?;
+    let stats = handle.live().context("relay is not live")?.holepunch_stats();
+    ensure!(stats.rendezvous_relayed >= 1, "{stats:?}");
+    oracle.shutdown().await?;
+    drop(initiator);
+    relay.shutdown().await?;
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn libtorrent_relays_rendezvous_and_rqbit_target_dials_over_utp() -> Result<()> {
+    let fixture = TorrentFixture::single_file("holepunch-target.bin", 56, 64 * 1024, 16 * 1024)?;
+    let root = TempDir::new()?;
+    let torrent_file = root.path().join("holepunch-target.torrent");
+    tokio::fs::write(&torrent_file, &fixture.metainfo).await?;
+    let target = LocalSession::new(&root.path().join("target"), ListenerMode::TcpAndUtp, false).await?;
+    let handle = target
+        .add_torrent(
+            AddTorrent::from_bytes(fixture.metainfo.clone()),
+            Some(AddTorrentOptions {
+                enable_holepunch: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("missing target handle")?;
+    let target_address = target.listen_addr().context("target has no listener")?;
+    // libtorrent dials the target, so its view of the target is the listen address.
+    let oracle = Oracle::start(
+        &torrent_file,
+        &root.path().join("relay"),
+        "download",
+        "tcp",
+        Some(target_address),
+    )
+    .await?;
+    wait_for_live_peer(&handle).await?;
+
+    // libtorrent introduces the initiator by its observed TCP source address.
+    let mut initiator = HolepunchRawPeer::connect(oracle.address, fixture.info_hash, 1).await?;
+    let initiator_socket = UdpSocket::bind(initiator.local).await?;
+    let reply = initiator.rendezvous_until_connect(target_address).await?;
+    ensure!(
+        holepunch_connect_endpoint(&reply)? == target_address,
+        "libtorrent must name the rqbit target: {reply:02x?}"
+    );
+    eprintln!("libtorrent connect payload: {} bytes", reply.len());
+    // rqbit parsed libtorrent's connect and dialed the initiator over uTP.
+    expect_utp_syn(&initiator_socket, target_address).await?;
+    let stats = handle.live().context("target is not live")?.holepunch_stats();
+    ensure!(stats.connects_accepted == 1 && stats.dials_started == 1, "{stats:?}");
+    oracle.shutdown().await?;
+    drop(initiator);
+    target.shutdown().await?;
+    return Ok(());
+}

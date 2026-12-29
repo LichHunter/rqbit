@@ -110,6 +110,7 @@ pub(crate) struct ManagedTorrentLocked {
 #[derive(Default)]
 pub(crate) struct ManagedTorrentOptions {
     pub enable_fast: bool,
+    pub enable_holepunch: bool,
     pub super_seeding: bool,
     pub force_tracker_interval: Option<Duration>,
     pub peer_connect_timeout: Option<Duration>,

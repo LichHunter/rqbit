@@ -167,6 +167,50 @@ impl<Candidate> Admission<Candidate> {
         ));
     }
 
+    /// Replace the entry for `address` with `candidate` if it has not
+    /// connected yet (BEP 55 simultaneous open). A pending entry is swapped and
+    /// returned; an active, unconnected entry is cancelled and `candidate`
+    /// waits for its lease to be released. This may exceed the pending limit
+    /// by the number of concurrent holepunch dials, which is itself bounded.
+    /// Returns `candidate` back if `address` has no replaceable entry.
+    pub(super) fn preempt_unconnected(
+        &self,
+        address: SocketAddr,
+        priority: Option<u32>,
+        candidate: Candidate,
+    ) -> Result<Option<Candidate>, Candidate> {
+        let mut state = self.state.lock();
+        if let Some(pending) = state.pending.get_mut(&address) {
+            let displaced = std::mem::replace(&mut pending.candidate, candidate);
+            pending.priority = priority;
+            drop(state);
+            self.changed.notify_one();
+            return Ok(Some(displaced));
+        }
+        let Some(active) = state.active.get_mut(&address) else {
+            return Err(candidate);
+        };
+        if active.connected || active.retiring {
+            return Err(candidate);
+        }
+        active.retiring = true;
+        let cancellation = active.cancellation.clone();
+        state.sequence = state.sequence.wrapping_add(1);
+        let sequence = state.sequence;
+        state.pending.insert(
+            address,
+            Pending {
+                candidate,
+                priority,
+                sequence,
+            },
+        );
+        drop(state);
+        cancellation.cancel();
+        self.changed.notify_one();
+        return Ok(None);
+    }
+
     pub(super) fn connected(&self, address: SocketAddr, generation: u64) {
         if let Some(active) = self.state.lock().active.get_mut(&address)
             && active.generation == generation
@@ -244,6 +288,34 @@ mod tests {
         assert_eq!(admission.permits.available_permits(), 0);
         drop(second);
         assert_eq!(admission.permits.available_permits(), 1);
+    }
+
+    #[test]
+    fn preemption_replaces_pending_or_unconnected_entries_only() {
+        let admission = Admission::new(4, CancellationToken::new());
+        assert!(matches!(admission.preempt_unconnected(address(1), None, 10), Err(10)));
+
+        assert!(matches!(
+            admission.enqueue(address(1), None, 1),
+            Enqueued::Accepted(None)
+        ));
+        assert!(matches!(admission.preempt_unconnected(address(1), None, 11), Ok(Some(1))));
+        let (candidate, dialing) = admission.next().unwrap();
+        assert_eq!(candidate, 11);
+
+        // An unconnected active dial is cancelled; the replacement waits for its release.
+        assert!(matches!(admission.preempt_unconnected(address(1), None, 12), Ok(None)));
+        assert!(dialing.cancellation().is_cancelled());
+        assert!(admission.next().is_none());
+        assert!(matches!(admission.preempt_unconnected(address(1), None, 13), Ok(Some(12))));
+        drop(dialing);
+        let (candidate, connected) = admission.next().unwrap();
+        assert_eq!(candidate, 13);
+
+        // A connected entry is never replaced.
+        admission.connected(address(1), connected.generation());
+        assert!(matches!(admission.preempt_unconnected(address(1), None, 14), Err(14)));
+        assert!(!connected.cancellation().is_cancelled());
     }
 
     #[test]

@@ -207,6 +207,45 @@ impl StreamConnector {
         &self.stats
     }
 
+    /// Whether outgoing uTP connections leave from the shared listener socket,
+    /// which BEP 55 holepunching relies on. Not available through a proxy.
+    pub(crate) fn holepunch_available(&self) -> bool {
+        self.proxy_config.is_none() && self.utp_socket.is_some()
+    }
+
+    /// Connect over uTP only, from the shared listener socket. Used for BEP 55
+    /// holepunch dials, where a TCP attempt cannot traverse the remote NAT.
+    pub async fn connect_utp(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<(ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite)> {
+        if addr.port() == 0 {
+            return Err(Error::Anyhow(anyhow::anyhow!(
+                "invalid peer address (port 0): {}",
+                addr
+            )));
+        }
+        if self.ipv4_only && addr.is_ipv6() {
+            return Err(Error::Anyhow(anyhow::anyhow!(
+                "ipv6 disabled, skipping connection to {}",
+                addr
+            )));
+        }
+        if self.proxy_config.is_some() {
+            return Err(Error::ConnectDisabled);
+        }
+        let Some(sock) = self.utp_socket.as_ref() else {
+            return Err(Error::ConnectDisabled);
+        };
+        let stream = self
+            .with_stat(ConnectionKind::Utp, addr.is_ipv6(), sock.connect(addr))
+            .await
+            .map_err(Error::UtpConnect)?;
+        debug!(?addr, "connected over uTP (holepunch)");
+        let (r, w) = stream.split();
+        Ok((ConnectionKind::Utp, Box::new(r), Box::new(w)))
+    }
+
     pub async fn connect(
         &self,
         addr: SocketAddr,

@@ -287,6 +287,9 @@ pub(crate) struct LivePeerState {
     pub tx: PeerTx,
 
     pub connection_kind: ConnectionKind,
+
+    /// The peer negotiated BEP 55 `ut_holepunch` in its extended handshake.
+    pub supports_holepunch: bool,
 }
 
 impl LivePeerState {
@@ -307,6 +310,7 @@ impl LivePeerState {
             request_slots_changed: Default::default(),
             tx,
             connection_kind,
+            supports_holepunch: false,
         }
     }
 

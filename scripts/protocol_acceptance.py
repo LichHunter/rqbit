@@ -42,6 +42,14 @@ COMMANDS = {
         "--features", "rust-tls", "--test", "protocol_phase4_dht",
         "--test", "protocol_phase4_priority",
     ],
+    "phase5": [
+        "cargo", "test", "-p", "librqbit", "--no-default-features",
+        "--features", "rust-tls", "--test", "protocol_phase5_holepunch",
+    ],
+    "phase5-linux": [
+        "cargo", "test", "-p", "librqbit", "--no-default-features",
+        "--features", "rust-tls,protocol-linux-tests", "--test", "protocol_phase5_nat",
+    ],
     "phase4-linux": [
         "cargo", "test", "-p", "librqbit", "--no-default-features",
         "--features", "rust-tls,protocol-linux-tests", "--test", "protocol_phase4_lsd",
@@ -293,7 +301,7 @@ def parse_arguments(argv):
         help="Parent Cargo workspace directory; required for compatibility jobs.",
     )
     arguments = parser.parse_args(argv)
-    if arguments.job in ("linux", "phase4-linux") and sys.platform != "linux":
+    if arguments.job in ("linux", "phase4-linux", "phase5-linux") and sys.platform != "linux":
         parser.error("linux acceptance requires Linux; refusing to run zero target tests")
     if arguments.job in ("compatibility", "compatibility-tests"):
         if arguments.compatibility_root is None:

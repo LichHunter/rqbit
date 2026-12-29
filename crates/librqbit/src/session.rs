@@ -273,6 +273,11 @@ fn merge_two_optional_streams<T>(
 pub struct AddTorrentOptions {
     #[serde(default)]
     pub enable_fast: bool,
+    /// Negotiate BEP 55 `ut_holepunch`: relay rendezvous requests and dial
+    /// introduced peers over uTP. Only effective with a uTP listener, without a
+    /// SOCKS proxy, and never for private torrents.
+    #[serde(default)]
+    pub enable_holepunch: bool,
     #[serde(default)]
     pub super_seeding: bool,
     /// Start in paused state.
@@ -942,6 +947,7 @@ impl Session {
                         },
                     );
                 }
+                let forward_udp = listen.utp_socket.is_some();
                 if let Some(utp) = listen.utp_socket.take() {
                     let max_pending_incoming_handshake_checks =
                         listen.max_pending_incoming_handshake_checks;
@@ -960,12 +966,12 @@ impl Session {
                 if listen.enable_upnp_port_forwarding
                     && let Some(announce_port) = listen.announce_port
                 {
-                    info!(port = announce_port, "starting UPnP port forwarder");
+                    info!(port = announce_port, forward_udp, "starting UPnP port forwarder");
                     let bind_device = bind_device.clone();
                     session.spawn(
                         debug_span!(parent: session.rs(), "upnp_forward", port = announce_port),
                         "upnp_forward",
-                        Self::task_upnp_port_forwarder(announce_port, bind_device),
+                        Self::task_upnp_port_forwarder(announce_port, bind_device, forward_udp),
                     );
                 }
             }
@@ -1129,8 +1135,18 @@ impl Session {
     async fn task_upnp_port_forwarder(
         port: u16,
         bind_device: Option<BindDevice>,
+        forward_udp: bool,
     ) -> anyhow::Result<()> {
-        let pf = librqbit_upnp::UpnpPortForwarder::new(vec![port], None, bind_device)?;
+        use librqbit_upnp::PortProtocol;
+        // A TCP mapping does not make the uTP socket reachable: map UDP too
+        // whenever the listener accepts uTP on the same port.
+        let protocols = if forward_udp {
+            vec![PortProtocol::Tcp, PortProtocol::Udp]
+        } else {
+            vec![PortProtocol::Tcp]
+        };
+        let pf = librqbit_upnp::UpnpPortForwarder::new(vec![port], None, bind_device)?
+            .with_protocols(protocols)?;
         pf.run_forever().await
     }
 
@@ -1645,6 +1661,7 @@ impl Session {
                 storage_factory,
                 options: ManagedTorrentOptions {
                     enable_fast: opts.enable_fast,
+                    enable_holepunch: opts.enable_holepunch,
                     super_seeding: opts.super_seeding,
                     force_tracker_interval: opts.force_tracker_interval,
                     peer_connect_timeout: peer_opts.connect_timeout,

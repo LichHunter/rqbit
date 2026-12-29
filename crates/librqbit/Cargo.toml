@@ -138,6 +138,11 @@ path = "tests/protocol_linux.rs"
 required-features = ["protocol-linux-tests"]
 
 [[test]]
+name = "protocol_phase5_nat"
+path = "tests/protocol_phase5_nat.rs"
+required-features = ["protocol-linux-tests"]
+
+[[test]]
 name = "protocol_interop"
 path = "tests/protocol_interop.rs"
 required-features = ["protocol-interop-tests"]

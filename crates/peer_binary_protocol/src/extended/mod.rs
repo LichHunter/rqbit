@@ -20,12 +20,14 @@ use super::MessageDeserializeError;
 
 pub mod handshake;
 pub mod lt_donthave;
+pub mod ut_holepunch;
 pub mod ut_metadata;
 pub mod ut_pex;
 
 use super::MY_EXTENDED_UT_METADATA;
 
 pub const MY_EXTENDED_LT_DONTHAVE: u8 = 4;
+pub const MY_EXTENDED_UT_HOLEPUNCH: u8 = 5;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub struct PeerExtendedMessageIds {
@@ -35,6 +37,10 @@ pub struct PeerExtendedMessageIds {
     pub ut_pex: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lt_donthave: Option<u8>,
+    /// BEP 55. Not part of [`Self::my`]: holepunching is opt-in, and only
+    /// advertised by torrents that can act on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ut_holepunch: Option<u8>,
 }
 
 impl PeerExtendedMessageIds {
@@ -43,6 +49,7 @@ impl PeerExtendedMessageIds {
             ut_metadata: Some(MY_EXTENDED_UT_METADATA),
             ut_pex: Some(MY_EXTENDED_UT_PEX),
             lt_donthave: Some(MY_EXTENDED_LT_DONTHAVE),
+            ut_holepunch: None,
         }
     }
 
@@ -56,6 +63,9 @@ impl PeerExtendedMessageIds {
         if let Some(message_id) = update.lt_donthave {
             self.lt_donthave = (message_id != 0).then_some(message_id);
         }
+        if let Some(message_id) = update.ut_holepunch {
+            self.ut_holepunch = (message_id != 0).then_some(message_id);
+        }
     }
 }
 
@@ -65,6 +75,7 @@ pub enum ExtendedMessage<ByteBuf: ByteBufT> {
     UtMetadata(UtMetadata<ByteBuf>),
     UtPex(UtPex<ByteBuf>),
     LtDontHave(u32),
+    UtHolepunch(ut_holepunch::UtHolepunch),
     Dyn(u8, BencodeValue<ByteBuf>),
 }
 
@@ -108,6 +119,17 @@ impl<'a> ExtendedMessage<ByteBuf<'a>> {
                 out.write_u8(message_id)?;
                 lt_donthave::serialize(*piece_index, &mut out)?;
             }
+            ExtendedMessage::UtHolepunch(message) => {
+                if matches!(message, ut_holepunch::UtHolepunch::Unrecognized { .. }) {
+                    return Err(SerializeError::InvalidHolepunch);
+                }
+                let message_id = peer_extended_msg_ids()
+                    .ut_holepunch
+                    .filter(|message_id| *message_id != 0)
+                    .ok_or(SerializeError::NeedUtHolepunch)?;
+                out.write_u8(message_id)?;
+                ut_holepunch::serialize(message, &mut out)?;
+            }
         }
         Ok(out.position() as usize)
     }
@@ -139,6 +161,9 @@ impl<'a> ExtendedMessage<ByteBuf<'a>> {
             MY_EXTENDED_UT_PEX => Ok(ExtendedMessage::UtPex(from_bytes_contig(&buf)?)),
             MY_EXTENDED_LT_DONTHAVE => {
                 return Ok(ExtendedMessage::LtDontHave(lt_donthave::deserialize(buf)?));
+            }
+            MY_EXTENDED_UT_HOLEPUNCH => {
+                return Ok(ExtendedMessage::UtHolepunch(ut_holepunch::deserialize(buf)?));
             }
             _ => Ok(ExtendedMessage::Dyn(emsg_id, from_bytes_contig(&buf)?)),
         }
@@ -206,6 +231,7 @@ mod tests {
                 ut_metadata: Some(crate::MY_EXTENDED_UT_METADATA),
                 ut_pex: Some(crate::MY_EXTENDED_UT_PEX),
                 lt_donthave: Some(super::MY_EXTENDED_LT_DONTHAVE),
+                ut_holepunch: None,
             }
         );
     }
@@ -233,6 +259,7 @@ mod tests {
                 ut_metadata: message_id,
                 ut_pex: message_id,
                 lt_donthave: message_id,
+                ut_holepunch: message_id,
             };
             let mut output = [0xaa; 100];
             let metadata = ExtendedMessage::UtMetadata(UtMetadata::Request(1));

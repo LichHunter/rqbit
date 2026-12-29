@@ -156,6 +156,7 @@ mod tests {
             ut_metadata: Some(8),
             ut_pex: Some(9),
             lt_donthave: None,
+            ut_holepunch: None,
         };
         assert_eq!(state, expected);
     }

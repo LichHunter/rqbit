@@ -127,6 +127,9 @@ python3 scripts/protocol_acceptance.py loopback
 python3 scripts/protocol_acceptance.py phase1
 python3 scripts/protocol_acceptance.py phase2
 python3 scripts/protocol_acceptance.py phase3
+python3 scripts/protocol_acceptance.py phase4
+python3 scripts/protocol_acceptance.py phase5
+python3 scripts/protocol_acceptance.py phase5-linux
 python3 scripts/protocol_acceptance.py check
 python3 scripts/protocol_acceptance.py clippy
 python3 scripts/protocol_acceptance.py component-regressions
@@ -614,3 +617,120 @@ Post-fix validation is recorded through Loglense:
 The explicit-stop regression requires listener completion and release of all
 handshake references while the client sockets remain open. The full-library
 runs retain both legacy TCP/uTP cleanup assertions and their original deadlines.
+
+## Phase 5: BEP 55 holepunch (engine)
+
+Implemented against the full BEP 55 text and checked against libtorrent 2.1.2's
+`bt_peer_connection::on_holepunch` and `write_holepunch_msg`. `phase5` runs the
+portable scenarios; the independent-client scenarios run in `interop`.
+
+| Requirement (BEP 55) | Implementation |
+| --- | --- |
+| `ut_holepunch` in the BEP 10 `m` dictionary | Advertised only when `AddTorrentOptions::enable_holepunch` is set (default false), a uTP listener socket exists, no SOCKS proxy is configured and the torrent is public. Not part of `PeerExtendedMessageIds::my()`. |
+| Payload `msg_type`, `addr_type`, `addr`, `port`, `err_code` | Always encoded with `err_code` (0 outside errors). The decoder also accepts non-error messages without `err_code`, because libtorrent omits it; error messages must carry it. Unknown message or address types are ignored, never answered. |
+| Relay sends `connect` to both peers | The target is found by connection address or advertised listen address. The initiator is introduced by its observed address over uTP (its uTP mapping), or its advertised listen port over TCP. |
+| Error replies echo the rendezvous endpoint | NoSuchPeer (invalid, the initiator itself, local/non-local bridging), NotConnected, NoSupport, NoSelf. |
+| Ignore messages from peers that did not negotiate the extension | Counted and dropped, no reply. |
+| A target that declines stays silent; already-connected peers ignore `connect` | Every refusal is silent: invalid endpoint, local endpoint from a non-local relay, own endpoint, an existing or opening connection, rate limits, private torrents. |
+| `connect` starts a uTP connection | uTP-only dial from the shared listener socket (`StreamConnector::connect_utp`), never TCP. |
+| Both uTP attempts may succeed | As in libtorrent, the peer with the greater peer ID is the one allowed to initiate. An incoming connection from an endpoint being holepunched replaces our still-unconnected dial when the remote ID is greater (`Admission::preempt_unconnected`); otherwise the incoming connection is dropped. |
+
+Initiation is local policy, matching libtorrent: when an outgoing connection
+to a contact fails before its transport connects, and a live peer that
+negotiated `ut_holepunch` introduced that contact through PEX with flag `0x08`,
+a rendezvous is sent to that peer. Holepunch dials are not retried through
+another rendezvous. PEX now sets flag `0x08` for contacts that negotiated the
+extension when the sending torrent has holepunching enabled.
+
+All state is bounded and expires: 32 pending rendezvous (30 s), one attempt per
+target per 5 minutes, 512 PEX introductions (30 minutes), 32 concurrent
+holepunch dials (60 s), 16 unsolicited `connect` per minute, and 64 relayed
+rendezvous per minute with 8 per initiator. Counters are exposed through
+`TorrentStateLive::holepunch_stats()`.
+
+Validation through Loglense on 2026-12-22:
+
+| Check | Result | Loglense run |
+| --- | --- | --- |
+| Codec units, including exact layouts, both families, libtorrent's short form and truncation | 78 peer-protocol units passed (7 new) | `20261222-53Z0ZM` |
+| Phase 5 scenarios: advertisement gating, relay connect/errors, ignored non-negotiating peer, uTP-only target dial, initiator rendezvous and error paths, simultaneous open for both peer-ID orders | 8 passed, no skips; dials crossed and were resolved in 3 of 6 simultaneous-open runs | `20261222-DRC3E8` |
+| Tie-break control: preemption disabled | Simultaneous open fails: both holepunch dials are lost and only a later direct TCP retry completes the transfer; the temporary switch was removed | `20261222-Z2S3JV` |
+| Independent client: rqbit relays, libtorrent target | libtorrent accepts rqbit's 12-byte `connect` and sends a uTP SYN to the initiator | `20261222-X60PM8` |
+| Independent client: libtorrent relays, rqbit target | libtorrent sends its 8-byte `connect`; rqbit sends a uTP SYN to the initiator | `20261222-X60PM8` |
+| Complete independent-client suite | 35 passed (33 existing, 2 new), no skips | `20261222-NP5PZ2` |
+| Engine library units, check and Clippy | 116 passed (11 new), five existing ignored; warnings unchanged from the 13-warning baseline | `20261222-MJAZKG` |
+| Phases 0–4 plus Phase 5 scenarios | 90 passed, no skips | `20261222-43YG3S` |
+| Component units; Clippy over all protocol test targets | 398 passed, one existing ignored; no new warnings | `20261222-WB46FX`, `20261222-5B1CPG` |
+| Tora compile and tests | Passed; 142 passed, three existing PostgreSQL tests ignored | `20261222-H12RAV` |
+
+### Restrictive NAT acceptance
+
+`phase5-linux` re-executes the test binary in an unprivileged user and network
+namespace and builds five network namespaces with sleeper processes, `veth`
+pairs, `nsenter` and nft: a public network with the relay, and two hosts behind
+NAT routers. Each router masquerades outbound traffic and admits only conntrack
+replies, both forwarded and to itself (`input` policy drop, as on a home
+router). Masquerade keeps the host's source port, so mappings are
+endpoint-independent: the topology class BEP 55 can traverse. No sudo is used.
+
+The target (a seed) connects first; the initiator only after the relay's
+first PEX to the target, so the target cannot open its NAT by an accidental
+direct dial. The relay is limited to one 16 KiB chunk per second, so it
+cannot replace the target as the payload source. A control runs the same
+topology without holepunching on the initiator.
+
+Building it found and fixed one engine defect, and exposed two pre-existing
+issues and one topology mistake:
+
+- **BEP 10 `p` was never sent.** Peers that connected to a session (always the
+  case from behind NAT) had no known listen endpoint, so PEX skipped them and
+  a relay could not introduce them. Live torrents now advertise the same port
+  they announce to trackers. This also changes PEX between rqbit sessions:
+  incoming peers are now advertised, so either side may dial first. Phase 1's
+  `pex_only_discovery_reaches_a_seed_and_verifies_content` attributed payload
+  only to the seed's listen-address entry; it now counts every non-relay peer
+  (the only other peer is the seed), keeps the discovery check, and prints the
+  peer table on failure.
+- **Idle peers time out (pre-existing).** Keep-alives are sent every 120 s but
+  silent peers are dropped after the 10 s read timeout, and torrents ignore
+  `keep_alive_interval`. The test raises the read timeout instead.
+- **Rate limit below chunk size (test mistake).** A 2 KiB/s limit failed every
+  transfer instead of slowing it.
+- **Router without an input filter (topology mistake).** Unsolicited packets
+  to the router confirmed a conntrack entry, masquerade then remapped the
+  target's port, and the punch missed. Real routers drop these; the topology
+  now does too. This is a documented case where holepunching cannot succeed.
+
+| Check | Result | Loglense run |
+| --- | --- | --- |
+| Holepunch through two filtering NATs | Passed: 4,194,304 of 4,194,381 bytes from the NATed target over uTP; rendezvous, relay, both dials and one simultaneous-open preemption recorded; ASSURED conntrack flow on both routers | `20261222-16RAD5` |
+| Control without holepunching | Passed: direct dial dropped by NAT B, no target payload, no rendezvous | `20261222-16RAD5` |
+| Repeatability | Three runs, both scenarios passed each time | `20261222-X8S7PA` |
+| Independent-client suite after the `p` change | 35 passed | `20261222-60G856` |
+| Existing Linux namespace scenarios | Passed | `20261222-60G856` |
+| Engine library units | 116 passed, five existing ignored | `20261222-YD9N3G` |
+| Phases 0–5 scenarios | 88 passed; two failures analysed below | `20261222-J1KRZP` |
+| Clippy, protocol test targets; Tora check and tests | No new warnings; 142 passed, three existing ignored | `20261222-60G856`, `20261222-T0ZVVA` |
+
+The two failures in `20261222-J1KRZP`:
+
+- `tracker_priority_replacement_downloads_real_bytes_without_connecting_lower_peer`
+  (Phase 4) fails intermittently with a tracker fixture background error,
+  "truncated HTTP request header". It fails 1 of 6 runs on the committed
+  baseline `d9220037` (`20261222-ZCVEBZ`) and independently of `p`
+  (`20261222-X4X10J`). It predates Phase 5.
+- `simultaneous_open_keeps_one_connection_for_both_peer_id_orders` failed once:
+  both holepunch dials were lost and a TCP retry completed the transfer. It
+  then passed 6 (`20261222-KHN8VW`) and 20 traced (`20261222-X0HP0S`)
+  repetitions. Observed rate about 1 in 200 dial crossings; the race is not
+  identified yet.
+
+Not covered yet, and not claimed:
+
+- **Port-remapping (symmetric) NATs.** Traversal depends on the NAT keeping
+  the source port. No relay-assisted port prediction is attempted.
+- **Tora.** Tora does not enable holepunching. Its listener and port-mapping
+  policy is TCP-only, so enabling uTP in the daemon (plan task T4) must come
+  first.
+- **IPv6 holepunch scenarios** and an independent-client transfer through a
+  holepunched connection.

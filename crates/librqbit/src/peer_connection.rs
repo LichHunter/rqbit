@@ -116,6 +116,11 @@ fn writer_extension_enabled(request: &WriterRequest, messages: PeerExtendedMessa
                 .lt_donthave
                 .is_some_and(|identifier| identifier != 0);
         }
+        WriterRequest::Message(Message::Extended(ExtendedMessage::UtHolepunch(_))) => {
+            return messages
+                .ut_holepunch
+                .is_some_and(|identifier| identifier != 0);
+        }
         _ => true,
     };
 }
@@ -514,6 +519,7 @@ pub(crate) struct PeerConnection<H> {
     options: PeerConnectionOptions,
     spawner: BlockingSpawner,
     connector: Arc<StreamConnector>,
+    utp_only: bool,
 }
 
 #[cfg(not(feature = "miri"))]
@@ -567,7 +573,14 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             spawner,
             options: options.unwrap_or_default(),
             connector,
+            utp_only: false,
         }
+    }
+
+    /// Dial over uTP only (BEP 55 holepunch).
+    pub fn with_utp_only(mut self, utp_only: bool) -> Self {
+        self.utp_only = utp_only;
+        return self;
     }
 
     // By the time this is called:
@@ -657,7 +670,12 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         let (ckind, mut read, mut write) = with_timeout(
             "connecting",
             connect_timeout,
-            self.connector.connect(self.addr),
+            async {
+                if self.utp_only {
+                    return self.connector.connect_utp(self.addr).await;
+                }
+                return self.connector.connect(self.addr).await;
+            },
         )
         .await?;
 

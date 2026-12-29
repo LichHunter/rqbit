@@ -77,12 +77,30 @@ pub fn get_local_ip_relative_to(
     bail!("couldn't find a local ip address")
 }
 
+/// Transport protocol of a UPnP port mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortProtocol {
+    Tcp,
+    Udp,
+}
+
+impl PortProtocol {
+    fn as_str(self) -> &'static str {
+        match self {
+            PortProtocol::Tcp => "TCP",
+            PortProtocol::Udp => "UDP",
+        }
+    }
+}
+
 async fn forward_port(
     control_url: Url,
     local_ip: IpAddr,
     port: u16,
+    protocol: PortProtocol,
     lease_duration: Duration,
 ) -> anyhow::Result<()> {
+    let protocol_name = protocol.as_str();
     let request_body = format!(
         r#"
         <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
@@ -91,7 +109,7 @@ async fn forward_port(
                 <u:AddPortMapping xmlns:u="{SERVICE_TYPE_WAN_IP_CONNECTION}">
                     <NewRemoteHost></NewRemoteHost>
                     <NewExternalPort>{port}</NewExternalPort>
-                    <NewProtocol>TCP</NewProtocol>
+                    <NewProtocol>{protocol_name}</NewProtocol>
                     <NewInternalPort>{port}</NewInternalPort>
                     <NewInternalClient>{local_ip}</NewInternalClient>
                     <NewEnabled>1</NewEnabled>
@@ -130,7 +148,7 @@ async fn forward_port(
     if !status.is_success() {
         bail!("failed port forwarding: {}", status);
     } else {
-        debug!(%local_ip, port, "successfully port forwarded");
+        debug!(%local_ip, port, protocol = protocol_name, "successfully port forwarded");
     }
     Ok(())
 }
@@ -384,6 +402,7 @@ impl Default for UpnpPortForwarderOptions {
 
 pub struct UpnpPortForwarder {
     ports: Vec<u16>,
+    protocols: Vec<PortProtocol>,
     opts: UpnpPortForwarderOptions,
     bind_device: Option<BindDevice>,
 }
@@ -399,9 +418,19 @@ impl UpnpPortForwarder {
         }
         Ok(Self {
             ports,
+            protocols: vec![PortProtocol::Tcp],
             opts: opts.unwrap_or_default(),
             bind_device,
         })
+    }
+
+    /// Map every port for each of these protocols (default: TCP only).
+    pub fn with_protocols(mut self, protocols: Vec<PortProtocol>) -> anyhow::Result<Self> {
+        if protocols.is_empty() {
+            bail!("empty protocols")
+        }
+        self.protocols = protocols;
+        Ok(self)
     }
 
     async fn parse_endpoint(
@@ -443,14 +472,21 @@ impl UpnpPortForwarder {
         }
     }
 
-    async fn manage_port(&self, control_url: Url, local_ip: IpAddr, port: u16) -> ! {
+    async fn manage_port(
+        &self,
+        control_url: Url,
+        local_ip: IpAddr,
+        port: u16,
+        protocol: PortProtocol,
+    ) -> ! {
         let lease_duration = self.opts.lease_duration;
         let mut interval = tokio::time::interval(lease_duration / 2);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             interval.tick().await;
-            if let Err(e) = forward_port(control_url.clone(), local_ip, port, lease_duration).await
+            if let Err(e) =
+                forward_port(control_url.clone(), local_ip, port, protocol, lease_duration).await
             {
                 warn!("failed to forward port: {e:#}");
             }
@@ -458,9 +494,14 @@ impl UpnpPortForwarder {
     }
 
     async fn manage_service(&self, control_url: Url, local_ip: IpAddr) -> anyhow::Result<()> {
-        futures::future::join_all(self.ports.iter().cloned().map(|port| {
-            self.manage_port(control_url.clone(), local_ip, port)
-                .instrument(debug_span!("manage_port", port = port))
+        let mappings = self.ports.iter().flat_map(|port| {
+            self.protocols
+                .iter()
+                .map(move |protocol| (*port, *protocol))
+        });
+        futures::future::join_all(mappings.map(|(port, protocol)| {
+            self.manage_port(control_url.clone(), local_ip, port, protocol)
+                .instrument(debug_span!("manage_port", port = port, protocol = ?protocol))
         }))
         .await;
         Ok(())

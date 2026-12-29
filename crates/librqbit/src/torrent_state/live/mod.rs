@@ -41,6 +41,7 @@
 // > so don't lock them both at the same time at all, or at the worst lock them in the
 // > same order (peers one first, then the global one).
 
+pub mod holepunch;
 pub mod peer;
 mod peer_admission;
 pub mod peers;
@@ -188,6 +189,7 @@ enum PendingPeer {
 
 pub struct TorrentStateLive {
     superseed: Mutex<Option<superseed::SuperseedState>>,
+    holepunch: Mutex<holepunch::HolepunchState>,
     peers: PeerStates,
     pub(crate) shared: Arc<ManagedTorrentShared>,
     metadata: Arc<TorrentMetadata>,
@@ -274,6 +276,7 @@ impl TorrentStateLive {
 
         let state = Arc::new(TorrentStateLive {
             superseed: Mutex::new(superseed),
+            holepunch: Mutex::new(holepunch::HolepunchState::new()),
             shared: paused.shared.clone(),
             metadata: paused.metadata.clone(),
             peers: PeerStates {
@@ -391,7 +394,20 @@ impl TorrentStateLive {
                 }
                 AddIncomingPeerResult::Added
             }
-            peer_admission::Enqueued::Duplicate(_) => AddIncomingPeerResult::AlreadyActive,
+            peer_admission::Enqueued::Duplicate(PendingPeer::Incoming(checked_peer)) => {
+                match self.holepunch_resolve_duplicate(checked_peer) {
+                    holepunch::DuplicateResolution::Replaced(displaced) => {
+                        if let Some(candidate) = displaced {
+                            self.discard_pending_peer(candidate);
+                        }
+                        AddIncomingPeerResult::Added
+                    }
+                    holepunch::DuplicateResolution::Kept => AddIncomingPeerResult::AlreadyActive,
+                }
+            }
+            peer_admission::Enqueued::Duplicate(PendingPeer::Outgoing(_)) => {
+                AddIncomingPeerResult::AlreadyActive
+            }
             peer_admission::Enqueued::Rejected(_) => AddIncomingPeerResult::ConcurrencyLimitReached,
         });
     }
@@ -523,6 +539,7 @@ impl TorrentStateLive {
             first_message_received: AtomicBool::new(false),
             cancel_token: admission.cancellation(),
             admission_generation: admission.generation(),
+            transport_connected: AtomicBool::new(false),
             client_name_and_version: self.shared.client_name_and_version().to_owned(),
         };
         let _token_guard = handler.cancel_token.clone().drop_guard();
@@ -598,6 +615,7 @@ impl TorrentStateLive {
             first_message_received: AtomicBool::new(false),
             cancel_token: admission.cancellation(),
             admission_generation: admission.generation(),
+            transport_connected: AtomicBool::new(false),
             client_name_and_version: state.shared.client_name_and_version().to_owned(),
         };
         let _token_guard = handler.cancel_token.clone().drop_guard();
@@ -607,6 +625,7 @@ impl TorrentStateLive {
             read_write_timeout: state.shared.options.peer_read_write_timeout,
             ..Default::default()
         };
+        let holepunch_dial = state.holepunch_start_dial(addr);
         let peer_connection = PeerConnection::new(
             addr,
             state.shared.info_hash,
@@ -615,7 +634,8 @@ impl TorrentStateLive {
             Some(options),
             state.shared.spawner.clone(),
             state.shared.connector.clone(),
-        );
+        )
+        .with_utp_only(holepunch_dial);
         let requester = aframe!(
             handler
                 .task_peer_chunk_requester()
@@ -641,6 +661,11 @@ impl TorrentStateLive {
         state
             .admission
             .retiring(handler.addr, handler.admission_generation);
+        if holepunch_dial {
+            state.holepunch_finish_dial(addr);
+        }
+        let connect_failed =
+            res.is_err() && !handler.transport_connected.load(Ordering::Relaxed);
         match res {
             // We disconnected the peer ourselves as we don't need it
             Ok(()) => {
@@ -650,6 +675,10 @@ impl TorrentStateLive {
                 debug!("error managing peer: {:#}", e);
                 handler.on_peer_died(Some(e))?;
             }
+        }
+        // A holepunch dial that fails is not retried through another rendezvous.
+        if connect_failed && !holepunch_dial {
+            state.holepunch_after_connect_failure(addr);
         }
         drop(admission);
         Ok(())
@@ -1122,6 +1151,7 @@ impl TorrentStateLive {
                 .with_peer(this_peer_addr, |peer| peer.outgoing_address)
                 .flatten();
             let mut contacts = Vec::new();
+            let holepunch_enabled = self.holepunch_enabled();
             for entry in self.peers.states.iter() {
                 if *entry.key() == this_peer_addr {
                     continue;
@@ -1151,6 +1181,9 @@ impl TorrentStateLive {
                 }
                 if matches!(live.connection_kind, ConnectionKind::Utp) {
                     flags |= 0x04;
+                }
+                if live.supports_holepunch && holepunch_enabled {
+                    flags |= holepunch::PEX_FLAG_HOLEPUNCH;
                 }
                 contacts.push(PexPeerInfo {
                     addr: address,
@@ -1720,6 +1753,9 @@ struct PeerHandler {
     cancel_token: CancellationToken,
     admission_generation: u64,
 
+    /// The outgoing transport connected (as opposed to failing to connect).
+    transport_connected: AtomicBool,
+
     client_name_and_version: String,
 }
 
@@ -1744,6 +1780,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         return self.state.shared.options.enable_fast;
     }
     fn on_connected(&self, connection_time: Duration) {
+        self.transport_connected.store(true, Ordering::Relaxed);
         self.counters
             .outgoing_connections
             .fetch_add(1, Ordering::Relaxed);
@@ -1868,6 +1905,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             }
             Message::RejectRequest(request) => self.on_reject_request(request)?,
             Message::Extended(ExtendedMessage::LtDontHave(piece)) => self.on_dont_have(piece)?,
+            Message::Extended(ExtendedMessage::UtHolepunch(message)) => self.on_holepunch(message),
             Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Request(
                 metadata_piece_id,
             ))) => {
@@ -2022,6 +2060,13 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             }
         }
 
+        let supports_holepunch = hs.m.ut_holepunch.is_some_and(|identifier| identifier != 0);
+        self.state
+            .peers
+            .with_live_mut(self.addr, "holepunch support", |live| {
+                live.supports_holepunch = supports_holepunch;
+            });
+
         let pex_enabled = !self.state.metadata.info.info().private
             && hs.m.ut_pex.is_some_and(|identifier| identifier != 0);
         if self.pex_sender.set_enabled(pex_enabled) {
@@ -2098,6 +2143,19 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             .last_upload_only = Some(upload_only);
         if self.state.metadata.info.info().private {
             handshake.m.ut_pex = None;
+        }
+        handshake.m.ut_holepunch = self.holepunch_advertisement();
+        // BEP 10 `p`: our listen port, the same one announced to trackers.
+        // Without it, a peer that only knows our connection's source port
+        // (always the case for connections we initiate, e.g. from behind NAT)
+        // can neither advertise us through PEX nor introduce us for BEP 55.
+        if let Some(port) = self.state.shared.session.upgrade().and_then(|session| {
+            session
+                .announce_port()
+                .or_else(|| session.listen_addr().map(|address| address.port()))
+        }) && port != 0
+        {
+            handshake.p = Some(u32::from(port));
         }
         let info_bytes = &self.state.metadata.info_bytes;
         if !info_bytes.is_empty()
@@ -3166,6 +3224,9 @@ impl PeerHandler {
             .lock()
             .apply(&msg, Instant::now())
             .map_err(anyhow::Error::msg)?;
+        if self.state.holepunch_enabled() {
+            self.state.record_holepunch_introductions(self.addr, &msg);
+        }
         for address in added {
             self.state.add_peer_if_not_seen(address)?;
         }
