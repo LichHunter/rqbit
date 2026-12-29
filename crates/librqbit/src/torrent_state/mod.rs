@@ -37,6 +37,7 @@ use tracing::debug_span;
 use tracing::trace;
 use tracing::warn;
 
+use crate::PeerConnectionOptions;
 use crate::Session;
 use crate::chunk_tracker::ChunkTracker;
 use crate::file_info::FileInfo;
@@ -115,6 +116,8 @@ pub(crate) struct ManagedTorrentOptions {
     pub force_tracker_interval: Option<Duration>,
     pub peer_connect_timeout: Option<Duration>,
     pub peer_read_write_timeout: Option<Duration>,
+    pub peer_keep_alive_interval: Option<Duration>,
+    pub peer_idle_timeout: Option<Duration>,
     pub allow_overwrite: bool,
     pub output_folder: PathBuf,
     pub ratelimits: LimitsConfig,
@@ -125,6 +128,16 @@ pub(crate) struct ManagedTorrentOptions {
 }
 
 impl ManagedTorrentOptions {
+    #[allow(clippy::needless_return)]
+    pub fn peer_connection_options(&self) -> PeerConnectionOptions {
+        return PeerConnectionOptions {
+            connect_timeout: self.peer_connect_timeout,
+            read_write_timeout: self.peer_read_write_timeout,
+            keep_alive_interval: self.peer_keep_alive_interval,
+            idle_timeout: self.peer_idle_timeout,
+        };
+    }
+
     #[cfg(feature = "disable-upload")]
     pub fn disable_upload(&self) -> bool {
         self._disable_upload

@@ -56,6 +56,7 @@ impl MetadataSession {
                             connect_timeout: Some(Duration::from_secs(3)),
                             read_write_timeout: Some(Duration::from_secs(5)),
                             keep_alive_interval: Some(Duration::from_secs(60)),
+                            idle_timeout: None,
                         }),
                         ..Default::default()
                     }),

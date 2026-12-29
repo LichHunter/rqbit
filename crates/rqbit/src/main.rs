@@ -133,6 +133,16 @@ struct Opts {
     #[arg(long = "peer-read-write-timeout" , value_parser = parse_duration::parse, default_value="10s", env="RQBIT_PEER_READ_WRITE_TIMEOUT")]
     peer_read_write_timeout: Duration,
 
+    /// How often to send keep-alives to idle peers, e.g. 30s, 2m. Defaults to 2 minutes.
+    #[arg(long = "peer-keep-alive-interval", value_parser = parse_duration::parse, env="RQBIT_PEER_KEEP_ALIVE_INTERVAL")]
+    peer_keep_alive_interval: Option<Duration>,
+
+    /// How long a peer may stay completely silent while we are not waiting for data from it
+    /// (no outstanding requests) before it is disconnected, e.g. 5m. Should be well above
+    /// twice the keep-alive interval. Defaults to 5 minutes.
+    #[arg(long = "peer-idle-timeout", value_parser = parse_duration::parse, env="RQBIT_PEER_IDLE_TIMEOUT")]
+    peer_idle_timeout: Option<Duration>,
+
     /// The maximum number of connected peers per torrent.
     #[arg(long = "peer-limit", env = "RQBIT_PEER_LIMIT")]
     peer_limit: Option<usize>,
@@ -628,6 +638,8 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
             peer_opts: Some(PeerConnectionOptions {
                 connect_timeout: Some(opts.peer_connect_timeout),
                 read_write_timeout: Some(opts.peer_read_write_timeout),
+                keep_alive_interval: opts.peer_keep_alive_interval,
+                idle_timeout: opts.peer_idle_timeout,
                 ..Default::default()
             }),
         }),

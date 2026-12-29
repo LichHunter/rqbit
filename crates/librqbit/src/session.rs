@@ -1226,6 +1226,7 @@ impl Session {
             keep_alive_interval: other
                 .keep_alive_interval
                 .or(self.peer_opts.keep_alive_interval),
+            idle_timeout: other.idle_timeout.or(self.peer_opts.idle_timeout),
         }
     }
 
@@ -1666,6 +1667,8 @@ impl Session {
                     force_tracker_interval: opts.force_tracker_interval,
                     peer_connect_timeout: peer_opts.connect_timeout,
                     peer_read_write_timeout: peer_opts.read_write_timeout,
+                    peer_keep_alive_interval: peer_opts.keep_alive_interval,
+                    peer_idle_timeout: peer_opts.idle_timeout,
                     allow_overwrite: opts.overwrite,
                     output_folder,
                     ratelimits: opts.ratelimits,

@@ -1,4 +1,4 @@
-use std::{io::IoSliceMut, time::Duration};
+use std::{future::Future, io::IoSliceMut, time::Duration};
 
 use crate::{Error, Result};
 use crate::{
@@ -7,7 +7,7 @@ use crate::{
 };
 use futures::TryFutureExt;
 use peer_binary_protocol::{Handshake, Message, MessageDeserializeError};
-use tokio::io::AsyncReadExt;
+use tokio::{io::AsyncReadExt, time::Instant};
 
 // This should be greater than MAX_MSG_LEN
 const BUFLEN: usize = 0x8000; // 32kb
@@ -36,6 +36,77 @@ macro_rules! as_slices {
         let (first, second) = $self.as_slice_ranges();
         (&$self.buf[first], &$self.buf[second])
     }};
+}
+
+/// Read deadlines for an established peer connection.
+///
+/// A socket read is allowed to wait `idle` while we expect nothing from the peer, but only
+/// `short` once data is expected from it (we have outstanding requests, or the read is in
+/// the middle of a message). `expecting_data` is re-evaluated while the read is pending, so
+/// a request sent while the reader is already waiting switches it to the short deadline.
+pub(crate) struct ReadTimeouts<F> {
+    pub short: Duration,
+    pub idle: Duration,
+    pub expecting_data: F,
+}
+
+impl<F: Fn() -> bool> ReadTimeouts<F> {
+    /// How often a pending read re-checks `expecting_data`.
+    #[allow(clippy::needless_return)]
+    fn poll_slice(&self) -> Duration {
+        return (self.short / 4).clamp(Duration::from_millis(10), Duration::from_secs(1));
+    }
+
+    /// Drive `fut` (a single socket read) under the deadline policy.
+    ///
+    /// The deadline is `idle` from the start of the read. Once data is expected (either
+    /// `force_short` or `expecting_data()`), it becomes `short` counted from the moment the
+    /// expectation was first observed, but never later than the idle deadline. The
+    /// expectation is polled in slices of `poll_slice()` so that no extra plumbing is needed
+    /// between the request sender and the reader; the short deadline therefore starts at most
+    /// one slice (at most 1 s) late when a request goes out during an idle wait.
+    #[cfg(not(feature = "miri"))]
+    async fn read_with_deadline<T>(
+        &self,
+        force_short: bool,
+        fut: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let started = Instant::now();
+        // A misconfigured idle timeout must never be tighter than the short one.
+        let idle_deadline = started + self.idle.max(self.short);
+        let slice = self.poll_slice();
+        let mut expecting_since: Option<Instant> = None;
+        tokio::pin!(fut);
+        loop {
+            let now = Instant::now();
+            if force_short || (self.expecting_data)() {
+                expecting_since.get_or_insert(now);
+            } else {
+                expecting_since = None;
+            }
+            let deadline = match expecting_since {
+                Some(since) => idle_deadline.min(since + self.short),
+                None => idle_deadline,
+            };
+            if now >= deadline {
+                return Err(Error::Timeout("reading"));
+            }
+            tokio::select! {
+                biased;
+                result = &mut fut => return result,
+                _ = tokio::time::sleep_until(deadline.min(now + slice)) => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "miri")]
+    async fn read_with_deadline<T>(
+        &self,
+        _force_short: bool,
+        fut: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        return fut.await;
+    }
 }
 
 impl ReadBuf {
@@ -137,11 +208,30 @@ impl ReadBuf {
         ]
     }
 
-    /// Read a message into the buffer, try to deserialize it and call the callback on it.
+    /// Read a message with a single fixed timeout per socket read.
+    #[cfg(test)]
     pub async fn read_message(
         &mut self,
         conn: &mut BoxAsyncReadVectored,
         timeout: Duration,
+    ) -> Result<Message<'_>> {
+        return self
+            .read_message_with(
+                conn,
+                &ReadTimeouts {
+                    short: timeout,
+                    idle: timeout,
+                    expecting_data: || true,
+                },
+            )
+            .await;
+    }
+
+    /// Read a message into the buffer, try to deserialize it and call the callback on it.
+    pub(crate) async fn read_message_with<F: Fn() -> bool>(
+        &mut self,
+        conn: &mut BoxAsyncReadVectored,
+        timeouts: &ReadTimeouts<F>,
     ) -> Result<Message<'_>> {
         loop {
             let err = {
@@ -178,13 +268,16 @@ impl ReadBuf {
                                 need_additional_bytes: need_additional_bytes as u16,
                             });
                         }
-                        let size = with_timeout(
-                            "reading",
-                            timeout,
-                            conn.read_vectored(&mut self.unfilled_ioslices())
-                                .map_err(Error::Write),
-                        )
-                        .await?;
+                        // A partially received message must complete promptly, whatever
+                        // the idle policy says.
+                        let mid_message = self.len > 0;
+                        let size = timeouts
+                            .read_with_deadline(
+                                mid_message,
+                                conn.read_vectored(&mut self.unfilled_ioslices())
+                                    .map_err(Error::Write),
+                            )
+                            .await?;
                         if size == 0 {
                             return Err(Error::PeerDisconnected);
                         }
