@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, atomic::Ordering};
 
 use librqbit_core::hash_id::Id20;
-use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
+use librqbit_core::lengths::{ChunkInfo, UploadRange, ValidPieceIndex};
 use peer_binary_protocol::{Message, Request};
 
 use tokio::sync::{
@@ -450,16 +450,16 @@ pub(crate) enum RemoveInflightRequestResult {
 
 #[derive(Default)]
 pub(crate) struct PendingUploads {
-    requests: HashMap<ChunkInfo, Vec<UploadRequestToken>>,
+    requests: HashMap<UploadRange, Vec<UploadRequestToken>>,
 }
 
 impl PendingUploads {
     pub fn cancel_fast(&mut self, request: Request) -> Vec<Request> {
         let mut rejected = Vec::new();
-        self.requests.retain(|chunk, tokens| {
-            if chunk.piece_index.get() == request.index
-                && chunk.offset == request.begin
-                && chunk.size == request.length
+        self.requests.retain(|range, tokens| {
+            if range.piece_index.get() == request.index
+                && range.offset == request.begin
+                && range.size == request.length
             {
                 for token in tokens {
                     if token.try_finish() {
@@ -473,19 +473,19 @@ impl PendingUploads {
         });
         return rejected;
     }
-    pub fn register(&mut self, chunk: ChunkInfo, token: UploadRequestToken) {
+    pub fn register(&mut self, range: UploadRange, token: UploadRequestToken) {
         self.requests.retain(|_, tokens| {
             tokens.retain(|token| !token.is_finished());
             return !tokens.is_empty();
         });
-        self.requests.entry(chunk).or_default().push(token);
+        self.requests.entry(range).or_default().push(token);
     }
 
     pub fn cancel(&mut self, request: Request) {
-        self.requests.retain(|chunk, tokens| {
-            if chunk.piece_index.get() == request.index
-                && chunk.offset == request.begin
-                && chunk.size == request.length
+        self.requests.retain(|range, tokens| {
+            if range.piece_index.get() == request.index
+                && range.offset == request.begin
+                && range.size == request.length
             {
                 for token in tokens {
                     token.cancel();
@@ -571,11 +571,11 @@ mod phase1_tests {
         let chunk = chunk();
         let first = UploadRequestToken::new(&connection);
         let duplicate = UploadRequestToken::new(&connection);
-        pending.register(chunk, first.clone());
-        pending.register(chunk, duplicate.clone());
+        pending.register(chunk.into(), first.clone());
+        pending.register(chunk.into(), duplicate.clone());
         pending.cancel(request(chunk));
         let replacement = UploadRequestToken::new(&connection);
-        pending.register(chunk, replacement.clone());
+        pending.register(chunk.into(), replacement.clone());
         assert!(first.is_cancelled());
         assert!(duplicate.is_cancelled());
         assert!(!replacement.is_cancelled());
@@ -593,7 +593,7 @@ mod phase1_tests {
         let chunk = chunk();
         pending.cancel(request(chunk));
         let token = UploadRequestToken::new(&connection);
-        pending.register(chunk, token.clone());
+        pending.register(chunk.into(), token.clone());
         for mismatch in [
             Request {
                 index: 1,
@@ -621,11 +621,11 @@ mod phase1_tests {
         let mut pending = PendingUploads::default();
         let chunk = chunk();
         let sent = UploadRequestToken::new(&connection);
-        pending.register(chunk, sent.clone());
+        pending.register(chunk.into(), sent.clone());
         sent.finish();
         let replacement = UploadRequestToken::new(&connection);
-        pending.register(chunk, replacement.clone());
-        assert_eq!(pending.requests[&chunk].len(), 1);
+        pending.register(chunk.into(), replacement.clone());
+        assert_eq!(pending.requests[&UploadRange::from(chunk)].len(), 1);
         pending.cancel(request(chunk));
         assert!(!sent.is_cancelled());
         assert!(replacement.is_cancelled());

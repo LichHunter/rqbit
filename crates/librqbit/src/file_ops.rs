@@ -6,7 +6,7 @@ use std::{
 use anyhow::Context;
 use buffers::{ByteBuf, ByteBufOwned};
 use librqbit_core::{
-    lengths::{ChunkInfo, ValidPieceIndex},
+    lengths::{ChunkInfo, UploadRange, ValidPieceIndex},
     torrent_metainfo::ValidatedTorrentMetaV1Info,
 };
 use peer_binary_protocol::{DoubleBufHelper, Piece};
@@ -256,13 +256,16 @@ impl<'a> FileOps<'a> {
     pub fn read_chunk(
         &self,
         who_sent: PeerHandle,
-        chunk_info: &ChunkInfo,
+        chunk_info: &UploadRange,
         result_buf: &mut [u8],
     ) -> anyhow::Result<()> {
         if result_buf.len() < chunk_info.size as usize {
             anyhow::bail!("read_chunk(): not enough capacity in the provided buffer")
         }
-        let mut absolute_offset = self.torrent.lengths().chunk_absolute_offset(chunk_info);
+        let mut absolute_offset = self
+            .torrent
+            .lengths()
+            .upload_range_absolute_offset(chunk_info);
         let mut buf = &mut result_buf[..chunk_info.size as usize];
 
         for (file_idx, file_info) in self.file_infos.iter().enumerate() {

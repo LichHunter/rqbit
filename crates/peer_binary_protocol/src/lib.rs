@@ -16,7 +16,7 @@ use byteorder::{BE, ByteOrder};
 use bytes::Bytes;
 use clone_to_owned::CloneToOwned;
 use extended::PeerExtendedMessageIds;
-use librqbit_core::{constants::CHUNK_SIZE, hash_id::Id20, lengths::ChunkInfo};
+use librqbit_core::{constants::CHUNK_SIZE, hash_id::Id20, lengths::UploadRange};
 use serde_derive::{Deserialize, Serialize};
 
 pub use crate::double_buf::DoubleBufHelper;
@@ -143,7 +143,7 @@ pub enum MessageDeserializeError {
     HandshakePstrWrongLength(u8),
 }
 
-pub fn serialize_piece_preamble(chunk: &ChunkInfo, mut buf: &mut [u8]) -> usize {
+pub fn serialize_piece_preamble(chunk: &UploadRange, mut buf: &mut [u8]) -> usize {
     let len_prefix = MSGID_LEN as u32 + INTEGER_LEN as u32 * 2 + chunk.size;
     BE::write_u32(&mut buf[0..4], len_prefix);
     buf[4] = MSGID_PIECE;

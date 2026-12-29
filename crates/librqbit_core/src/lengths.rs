@@ -32,6 +32,41 @@ pub struct ChunkInfo {
     pub offset: u32,
 }
 
+/// A byte range inside one piece that a remote peer asked us to upload.
+///
+/// BEP 3 lets a peer request any `begin`/`length` (length <= 16 KiB), so unlike
+/// [`ChunkInfo`] this is not tied to rqbit's own 16 KiB chunk grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UploadRange {
+    pub piece_index: ValidPieceIndex,
+    // Offset of the range in bytes within the piece.
+    pub offset: u32,
+    pub size: u32,
+}
+
+impl From<ChunkInfo> for UploadRange {
+    fn from(chunk: ChunkInfo) -> Self {
+        Self {
+            piece_index: chunk.piece_index,
+            offset: chunk.offset,
+            size: chunk.size,
+        }
+    }
+}
+
+/// Why an incoming `request` cannot be served from the piece layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum UploadRangeError {
+    #[error("piece index {0} is out of range")]
+    InvalidPiece(u32),
+    #[error("request length is zero")]
+    ZeroLength,
+    #[error("request length {0} is larger than {CHUNK_SIZE}")]
+    TooLarge(u32),
+    #[error("request range lies outside of the piece")]
+    OutsidePiece,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Lengths {
     // The total length of the torrent in bytes.
@@ -143,6 +178,9 @@ impl Lengths {
     pub const fn chunk_absolute_offset(&self, chunk_info: &ChunkInfo) -> u64 {
         self.piece_offset(chunk_info.piece_index) + chunk_info.offset as u64
     }
+    pub const fn upload_range_absolute_offset(&self, range: &UploadRange) -> u64 {
+        self.piece_offset(range.piece_index) + range.offset as u64
+    }
     pub const fn piece_offset(&self, index: ValidPieceIndex) -> u64 {
         index.0 as u64 * self.piece_length as u64
     }
@@ -217,6 +255,41 @@ impl Lengths {
             absolute_index,
         })
     }
+
+    /// Validates a peer's `request` for upload (BEP 3).
+    ///
+    /// Any `begin` is accepted as long as `0 < length <= 16 KiB` and the whole
+    /// range lies inside the piece. Intentionally separate from
+    /// [`Self::chunk_info_from_received_data`], which stays strict because it is
+    /// used to match the chunks rqbit itself requested.
+    pub fn upload_range(
+        &self,
+        piece: u32,
+        begin: u32,
+        length: u32,
+    ) -> Result<UploadRange, UploadRangeError> {
+        let piece_index = self
+            .validate_piece_index(piece)
+            .ok_or(UploadRangeError::InvalidPiece(piece))?;
+        if length == 0 {
+            return Err(UploadRangeError::ZeroLength);
+        }
+        if length > CHUNK_SIZE {
+            return Err(UploadRangeError::TooLarge(length));
+        }
+        let end = begin
+            .checked_add(length)
+            .ok_or(UploadRangeError::OutsidePiece)?;
+        if end > self.piece_length(piece_index) {
+            return Err(UploadRangeError::OutsidePiece);
+        }
+        Ok(UploadRange {
+            piece_index,
+            offset: begin,
+            size: length,
+        })
+    }
+
     pub const fn chunk_range(&self, index: ValidPieceIndex) -> std::ops::Range<usize> {
         let start = index.0 * self.chunks_per_piece;
         let end = start + self.chunks_per_piece(index);
@@ -665,5 +738,120 @@ mod tests {
         assert_eq!(l.size_of_piece_in_file(3, 0, 10), 0);
         assert_eq!(l.size_of_piece_in_file(0, 10, 0), 0);
         assert_eq!(l.size_of_piece_in_file(0, 10, 5), 0);
+    }
+
+    fn upload_lengths() -> Lengths {
+        // 3 pieces of 32 KiB, the last one is short (32768 - 1000 = 31768 bytes).
+        Lengths::new(3 * 32768 - 1000, 32768).unwrap()
+    }
+
+    #[test]
+    fn upload_range_accepts_aligned_and_unaligned_ranges() {
+        let l = upload_lengths();
+        let range = l.upload_range(0, 0, 16384).unwrap();
+        assert_eq!(range.piece_index.get(), 0);
+        assert_eq!((range.offset, range.size), (0, 16384));
+        assert_eq!(l.upload_range(0, 0, 8192).unwrap().size, 8192);
+        let second_half = l.upload_range(0, 8192, 8192).unwrap();
+        assert_eq!((second_half.offset, second_half.size), (8192, 8192));
+        let unaligned = l.upload_range(1, 12345, 777).unwrap();
+        assert_eq!((unaligned.offset, unaligned.size), (12345, 777));
+        assert_eq!(l.upload_range_absolute_offset(&unaligned), 32768 + 12345);
+        assert_eq!(l.upload_range(0, 1, 1).unwrap().size, 1);
+    }
+
+    #[test]
+    fn upload_range_matches_chunk_grid_for_aligned_chunks() {
+        let l = upload_lengths();
+        for piece in 0..l.total_pieces() {
+            let piece = l.validate_piece_index(piece).unwrap();
+            for chunk in l.iter_chunk_infos(piece) {
+                assert_eq!(
+                    l.upload_range(piece.get(), chunk.offset, chunk.size),
+                    Ok(UploadRange::from(chunk))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn upload_range_first_and_last_piece_boundaries() {
+        let l = upload_lengths();
+        // End of the first (full) piece.
+        assert!(l.upload_range(0, 32768 - 1, 1).is_ok());
+        assert!(l.upload_range(0, 16384, 16384).is_ok());
+        assert_eq!(
+            l.upload_range(0, 32768 - 1, 2),
+            Err(UploadRangeError::OutsidePiece)
+        );
+        assert_eq!(
+            l.upload_range(0, 32768, 1),
+            Err(UploadRangeError::OutsidePiece)
+        );
+        // Short last piece: 31768 bytes.
+        assert!(l.upload_range(2, 16384, 15384).is_ok());
+        assert!(l.upload_range(2, 31767, 1).is_ok());
+        assert!(l.upload_range(2, 31000, 768).is_ok());
+        assert_eq!(
+            l.upload_range(2, 31000, 769),
+            Err(UploadRangeError::OutsidePiece)
+        );
+        assert_eq!(
+            l.upload_range(2, 16384, 16384),
+            Err(UploadRangeError::OutsidePiece)
+        );
+        assert_eq!(
+            l.upload_range(2, 31768, 1),
+            Err(UploadRangeError::OutsidePiece)
+        );
+    }
+
+    #[test]
+    fn upload_range_rejects_bad_lengths_and_indices() {
+        let l = upload_lengths();
+        assert_eq!(l.upload_range(0, 0, 0), Err(UploadRangeError::ZeroLength));
+        assert_eq!(
+            l.upload_range(0, 0, 16385),
+            Err(UploadRangeError::TooLarge(16385))
+        );
+        assert_eq!(
+            l.upload_range(0, 0, u32::MAX),
+            Err(UploadRangeError::TooLarge(u32::MAX))
+        );
+        assert_eq!(
+            l.upload_range(3, 0, 1),
+            Err(UploadRangeError::InvalidPiece(3))
+        );
+        assert_eq!(
+            l.upload_range(u32::MAX, 0, 1),
+            Err(UploadRangeError::InvalidPiece(u32::MAX))
+        );
+    }
+
+    #[test]
+    fn upload_range_does_not_overflow() {
+        let l = upload_lengths();
+        assert_eq!(
+            l.upload_range(0, u32::MAX, 1),
+            Err(UploadRangeError::OutsidePiece)
+        );
+        assert_eq!(
+            l.upload_range(0, u32::MAX, 16384),
+            Err(UploadRangeError::OutsidePiece)
+        );
+        assert_eq!(
+            l.upload_range(0, u32::MAX - 100, 200),
+            Err(UploadRangeError::OutsidePiece)
+        );
+    }
+
+    #[test]
+    fn chunk_info_from_received_data_stays_strict() {
+        let l = upload_lengths();
+        let piece = l.validate_piece_index(0).unwrap();
+        assert!(l.chunk_info_from_received_data(piece, 0, 16384).is_some());
+        assert!(l.chunk_info_from_received_data(piece, 0, 8192).is_none());
+        assert!(l.chunk_info_from_received_data(piece, 8192, 8192).is_none());
+        assert!(l.chunk_info_from_received_data(piece, 1, 16384).is_none());
     }
 }

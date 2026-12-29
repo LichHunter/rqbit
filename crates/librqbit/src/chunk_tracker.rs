@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use anyhow::Context;
 use buffers::ByteBuf;
-use librqbit_core::lengths::{ChunkInfo, Lengths, ValidPieceIndex};
+use librqbit_core::lengths::{Lengths, ValidPieceIndex};
 use peer_binary_protocol::Piece;
 use tracing::{debug, trace};
 
@@ -281,10 +281,12 @@ impl ChunkTracker {
         }
     }
 
-    pub fn is_chunk_ready_to_upload(&self, chunk: &ChunkInfo) -> bool {
+    /// Only verified pieces are served, regardless of how the requested range
+    /// is aligned inside the piece.
+    pub fn is_piece_ready_to_upload(&self, piece: ValidPieceIndex) -> bool {
         self.have
             .as_slice()
-            .get(chunk.piece_index.get() as usize)
+            .get(piece.get() as usize)
             .map(|b| *b)
             .unwrap_or(false)
     }

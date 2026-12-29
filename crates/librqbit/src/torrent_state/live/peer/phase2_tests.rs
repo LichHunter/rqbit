@@ -1,6 +1,6 @@
 use super::*;
 use futures::FutureExt;
-use librqbit_core::lengths::Lengths;
+use librqbit_core::lengths::{Lengths, UploadRange};
 use tokio_util::sync::CancellationToken;
 
 fn live_peer(fast: bool) -> (LivePeerState, PeerRx) {
@@ -325,7 +325,7 @@ fn fast_upload_cancel_mismatches_do_not_claim_or_cancel_any_generation() {
     let connection = CancellationToken::new();
     let mut pending = PendingUploads::default();
     let token = UploadRequestToken::new(&connection);
-    pending.register(chunks[0], token.clone());
+    pending.register(UploadRange::from(chunks[0]), token.clone());
     for wrong in [
         request(chunks[2]),
         Request {
@@ -340,7 +340,7 @@ fn fast_upload_cancel_mismatches_do_not_claim_or_cancel_any_generation() {
         assert!(pending.cancel_fast(wrong).is_empty());
         assert!(!token.is_finished());
         assert!(!token.is_cancelled());
-        assert_eq!(pending.requests[&chunks[0]].len(), 1);
+        assert_eq!(pending.requests[&UploadRange::from(chunks[0])].len(), 1);
     }
     assert_rejects(
         &pending.cancel_fast(request(chunks[0])),
@@ -358,7 +358,7 @@ fn fast_upload_cancel_claims_once_and_prevents_writer_from_sending_piece() {
     let mut pending = PendingUploads::default();
     let token = UploadRequestToken::new(&connection);
     let writer_token = token.clone();
-    pending.register(chunk, token.clone());
+    pending.register(UploadRange::from(chunk), token.clone());
     assert_rejects(&pending.cancel_fast(request(chunk)), request(chunk), 1);
     assert!(token.is_finished());
     assert!(token.is_cancelled());
@@ -377,7 +377,7 @@ fn writer_first_claim_leaves_piece_uncancelled_and_produces_no_reject() {
     let mut pending = PendingUploads::default();
     let token = UploadRequestToken::new(&connection);
     let writer_token = token.clone();
-    pending.register(chunk, token.clone());
+    pending.register(UploadRange::from(chunk), token.clone());
     assert!(writer_token.try_finish());
     assert!(pending.cancel_fast(request(chunk)).is_empty());
     assert!(pending.cancel_fast(request(chunk)).is_empty());
@@ -398,9 +398,9 @@ fn identical_upload_requests_have_separate_claims_and_rerequest_generation() {
     let mut pending = PendingUploads::default();
     let first = UploadRequestToken::new(&connection);
     let duplicate = UploadRequestToken::new(&connection);
-    pending.register(chunk, first.clone());
-    pending.register(chunk, duplicate.clone());
-    assert_eq!(pending.requests[&chunk].len(), 2);
+    pending.register(UploadRange::from(chunk), first.clone());
+    pending.register(UploadRange::from(chunk), duplicate.clone());
+    assert_eq!(pending.requests[&UploadRange::from(chunk)].len(), 2);
     assert_rejects(&pending.cancel_fast(request(chunk)), request(chunk), 2);
     assert!(first.is_cancelled());
     assert!(duplicate.is_cancelled());
@@ -408,8 +408,8 @@ fn identical_upload_requests_have_separate_claims_and_rerequest_generation() {
     assert!(!duplicate.try_finish());
     assert!(pending.cancel_fast(request(chunk)).is_empty());
     let replacement = UploadRequestToken::new(&connection);
-    pending.register(chunk, replacement.clone());
-    assert_eq!(pending.requests[&chunk].len(), 1);
+    pending.register(UploadRange::from(chunk), replacement.clone());
+    assert_eq!(pending.requests[&UploadRange::from(chunk)].len(), 1);
     assert!(!replacement.is_finished());
     assert!(!replacement.is_cancelled());
     assert!(replacement.try_finish());
@@ -424,8 +424,8 @@ fn duplicate_registration_of_one_upload_generation_still_yields_one_reject() {
     let connection = CancellationToken::new();
     let mut pending = PendingUploads::default();
     let token = UploadRequestToken::new(&connection);
-    pending.register(chunk, token.clone());
-    pending.register(chunk, token.clone());
+    pending.register(UploadRange::from(chunk), token.clone());
+    pending.register(UploadRange::from(chunk), token.clone());
     assert_rejects(&pending.cancel_fast(request(chunk)), request(chunk), 1);
     assert!(token.is_cancelled());
     assert!(!token.try_finish());
@@ -440,8 +440,8 @@ fn identical_upload_generations_can_have_one_piece_winner_and_one_reject_winner(
     let mut pending = PendingUploads::default();
     let writer_first = UploadRequestToken::new(&connection);
     let cancel_first = UploadRequestToken::new(&connection);
-    pending.register(chunk, writer_first.clone());
-    pending.register(chunk, cancel_first.clone());
+    pending.register(UploadRange::from(chunk), writer_first.clone());
+    pending.register(UploadRange::from(chunk), cancel_first.clone());
     assert!(writer_first.try_finish());
     assert_rejects(&pending.cancel_fast(request(chunk)), request(chunk), 1);
     assert!(!writer_first.is_cancelled());
