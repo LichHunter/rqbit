@@ -1,4 +1,8 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, bail};
 use librqbit_dualstack_sockets::ConnectOpts;
@@ -201,6 +205,39 @@ impl StreamConnector {
             ),
         )
         .await
+    }
+
+    /// The source address the OS would pick to reach `remote`, using a
+    /// connected UDP socket (no packets are sent). Honours the session's bind
+    /// device so a VPN interface yields the VPN-side address. `None` when
+    /// outgoing traffic goes through a proxy (the peer sees the proxy) or the
+    /// lookup fails.
+    pub(crate) fn routed_local_ip(&self, remote: IpAddr) -> Option<IpAddr> {
+        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+
+        if self.proxy_config.is_some() {
+            return None;
+        }
+        let remote = remote.to_canonical();
+        let domain = if remote.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+        if !remote.is_loopback()
+            && let Some(device) = self.bind_device.as_ref()
+        {
+            device.bind_sref(&socket, remote.is_ipv6()).ok()?;
+        }
+        socket
+            .connect(&SockAddr::from(SocketAddr::new(remote, 9)))
+            .ok()?;
+        let local = socket.local_addr().ok()?.as_socket()?.ip().to_canonical();
+        if local.is_unspecified() {
+            return None;
+        }
+        return Some(local);
     }
 
     pub fn stats(&self) -> &ConnectStatsAtomic {

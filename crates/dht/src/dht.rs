@@ -1592,6 +1592,13 @@ impl DhtState {
         return self.read_only;
     }
 
+    /// The external address most recently reported to this node by a
+    /// BEP 42-compliant responder. Only recorded when the node listens on an
+    /// unspecified address; it is the latest observation, not a vote.
+    pub fn observed_external_address(&self) -> Option<IpAddr> {
+        return *self.observed_address.read();
+    }
+
     fn supports_address(&self, address: SocketAddr) -> bool {
         return address.port() != 0
             && (self.listen_addr.ip().is_unspecified()
