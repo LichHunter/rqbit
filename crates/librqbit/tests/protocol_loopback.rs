@@ -72,6 +72,47 @@ async fn utp_metadata_exchange_verifies_content() -> Result<()> {
     return transfer(ListenerMode::UtpOnly, true).await;
 }
 
+/// A magnet with `x.pe` as the only peer source (no trackers, no DHT, no `initial_peers`):
+/// metadata is fetched from that peer, then the payload is downloaded.
+async fn x_pe_transfer(x_pe_host: &str) -> Result<()> {
+    let fixture = TorrentFixture::single_file("payload.bin", 9, 96 * 1024 + 7, 16 * 1024)?;
+    let seed_root = TempDir::new()?;
+    let download_root = TempDir::new()?;
+    fixture.write_seed(seed_root.path())?;
+    let seeder = LocalSession::new(seed_root.path(), ListenerMode::TcpOnly, false).await?;
+    seeder.seed(&fixture).await?;
+    let seed_address = seeder.listen_addr().context("missing seed listener")?;
+    let downloader = LocalSession::new(download_root.path(), ListenerMode::TcpOnly, false).await?;
+    let magnet = format!(
+        "magnet:?xt=urn:btih:{}&x.pe={x_pe_host}:{}",
+        hex::encode(fixture.info_hash),
+        seed_address.port()
+    );
+    let download = timeout(
+        DEADLINE,
+        downloader.add_torrent(AddTorrent::from_url(magnet), None),
+    )
+    .await
+    .context("adding x.pe magnet timed out")??
+    .into_handle()
+    .context("missing download handle")?;
+    completed(&download).await?;
+    fixture.verify(&tokio::fs::read(download_root.path().join(&fixture.name)).await?)?;
+    downloader.shutdown().await?;
+    seeder.shutdown().await?;
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn magnet_x_pe_ip_literal_is_the_only_peer_source() -> Result<()> {
+    return x_pe_transfer("127.0.0.1").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn magnet_x_pe_hostname_is_resolved_and_used() -> Result<()> {
+    return x_pe_transfer("localhost").await;
+}
+
 async fn tracker_transfer(udp: bool) -> Result<()> {
     let seed_root = TempDir::new()?;
     let download_root = TempDir::new()?;

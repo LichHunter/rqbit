@@ -1,6 +1,6 @@
 #![allow(clippy::needless_return)]
 
-use std::{collections::BTreeSet, str::FromStr};
+use std::{collections::BTreeSet, net::SocketAddr, str::FromStr};
 
 use anyhow::Context;
 
@@ -8,12 +8,52 @@ use crate::hash_id::{Id20, Id32};
 
 const MAX_SELECT_ONLY_ENTRIES: usize = 65_536;
 
+/// Upper bound on `x.pe` entries kept from one magnet link; the rest are dropped.
+pub const MAX_MAGNET_PEERS: usize = 50;
+
+/// A BEP 9 `x.pe` peer address: `hostname:port`, `ipv4-literal:port` or `[ipv6-literal]:port`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MagnetPeer {
+    /// An IP literal, usable as is.
+    Addr(SocketAddr),
+    /// A hostname that must be resolved before connecting.
+    Host(String, u16),
+}
+
+impl MagnetPeer {
+    /// Parse one `x.pe` value. Returns None for anything malformed.
+    pub fn parse(value: &str) -> Option<Self> {
+        if let Ok(addr) = value.parse::<SocketAddr>() {
+            return (addr.port() != 0).then_some(MagnetPeer::Addr(addr));
+        }
+        let (host, port) = value.rsplit_once(':')?;
+        let port: u16 = port.parse().ok().filter(|port| *port != 0)?;
+        let valid_host = !host.is_empty()
+            && host.len() <= 253
+            && host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+        return valid_host.then(|| MagnetPeer::Host(host.to_owned(), port));
+    }
+}
+
+impl std::fmt::Display for MagnetPeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MagnetPeer::Addr(addr) => write!(f, "{addr}"),
+            MagnetPeer::Host(host, port) => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
 /// A parsed magnet link.
 pub struct Magnet {
     id20: Option<Id20>,
     id32: Option<Id32>,
     pub trackers: Vec<String>,
     pub name: Option<String>,
+    /// Peers from `x.pe` parameters (BEP 9), at most [`MAX_MAGNET_PEERS`].
+    pub peers: Vec<MagnetPeer>,
     select_only: Option<Vec<usize>>,
 }
 
@@ -49,6 +89,7 @@ impl Magnet {
             id32: None,
             trackers,
             name: None,
+            peers: Vec::new(),
             select_only: Self::canonicalize_select_only(select_only),
         }
     }
@@ -67,6 +108,7 @@ impl Magnet {
             id32,
             trackers,
             name: None,
+            peers: Vec::new(),
             select_only: Self::canonicalize_select_only(select_only),
         })
     }
@@ -81,6 +123,7 @@ impl Magnet {
                 id32: None,
                 name: None,
                 trackers: vec![],
+                peers: vec![],
                 select_only: None,
             });
         }
@@ -93,6 +136,7 @@ impl Magnet {
         let mut id32: Option<Id32> = None;
         let mut name: Option<String> = None;
         let mut trackers = Vec::<String>::new();
+        let mut peers = Vec::<MagnetPeer>::new();
         let mut files = BTreeSet::<usize>::new();
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
@@ -105,8 +149,16 @@ impl Magnet {
                         let i = Id32::from_str(ih)?;
                         id32.replace(i);
                         info_hash_found = true;
-                    } else {
-                        anyhow::bail!("expected xt to start with btih or btmh");
+                    }
+                    // Any other URN (urn:sha1:, urn:ed2k:, btmh with another multihash...) is
+                    // not ours to interpret; it must not invalidate the btih/btmh next to it.
+                }
+                "x.pe" => {
+                    if peers.len() < MAX_MAGNET_PEERS
+                        && let Some(peer) = MagnetPeer::parse(&value)
+                        && !peers.contains(&peer)
+                    {
+                        peers.push(peer);
                     }
                 }
                 "tr" => trackers.push(value.into()),
@@ -153,6 +205,7 @@ impl Magnet {
                 id32,
                 trackers,
                 name,
+                peers,
                 select_only: if files.is_empty() {
                     None
                 } else {
@@ -193,6 +246,10 @@ impl std::fmt::Display for Magnet {
             write_ampersand(f)?;
             write!(f, "tr={tracker}")?;
         }
+        for peer in self.peers.iter() {
+            write_ampersand(f)?;
+            write!(f, "x.pe={peer}")?;
+        }
         if let Some(select_only) = &self.select_only
             && !select_only.is_empty()
         {
@@ -215,7 +272,7 @@ mod tests {
 
     use crate::{Id20, Id32};
 
-    use super::{MAX_SELECT_ONLY_ENTRIES, Magnet};
+    use super::{MAX_MAGNET_PEERS, MAX_SELECT_ONLY_ENTRIES, Magnet, MagnetPeer};
 
     const TEST_MAGNET: &str = "magnet:?xt=urn:btih:a621779b5e3d486e127c3efbca9b6f8d135f52e5";
 
@@ -379,6 +436,110 @@ mod tests {
             assert_eq!(magnet.get_select_only(), Some(Vec::new()));
             assert_eq!(magnet.to_string(), TEST_MAGNET);
         }
+    }
+
+    #[test]
+    fn test_xpe_variants() {
+        let magnet = Magnet::parse(&format!(
+            "{TEST_MAGNET}&x.pe=1.2.3.4:6881&x.pe=[2001:db8::1]:51413&x.pe=peer.example.com:80"
+        ))
+        .unwrap();
+        assert_eq!(
+            magnet.peers,
+            vec![
+                MagnetPeer::Addr("1.2.3.4:6881".parse().unwrap()),
+                MagnetPeer::Addr("[2001:db8::1]:51413".parse().unwrap()),
+                MagnetPeer::Host("peer.example.com".to_owned(), 80),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_xpe_percent_encoded() {
+        let magnet = Magnet::parse(&format!("{TEST_MAGNET}&x.pe=%5B%3A%3A1%5D%3A7000")).unwrap();
+        assert_eq!(
+            magnet.peers,
+            vec![MagnetPeer::Addr("[::1]:7000".parse().unwrap())]
+        );
+    }
+
+    #[test]
+    fn test_xpe_invalid_entries_skipped() {
+        let magnet = Magnet::parse(&format!(
+            "{TEST_MAGNET}&x.pe=garbage&x.pe=host&x.pe=host:&x.pe=host:0&x.pe=host:70000&x.pe=:80&x.pe=1.2.3.4&x.pe=::1:80&x.pe=[::1]&x.pe=bad host:80&x.pe=a/b:80&x.pe=&x.pe=1.2.3.4:0&x.pe=ok.example:1234"
+        ))
+        .unwrap();
+        assert_eq!(
+            magnet.peers,
+            vec![MagnetPeer::Host("ok.example".to_owned(), 1234)]
+        );
+    }
+
+    #[test]
+    fn test_xpe_duplicates_and_cap() {
+        let magnet =
+            Magnet::parse(&format!("{TEST_MAGNET}&x.pe=1.2.3.4:5&x.pe=1.2.3.4:5")).unwrap();
+        assert_eq!(magnet.peers.len(), 1);
+
+        let mut url = TEST_MAGNET.to_owned();
+        for port in 1..=(MAX_MAGNET_PEERS as u16 + 25) {
+            url.push_str(&format!("&x.pe=10.0.0.1:{port}"));
+        }
+        let magnet = Magnet::parse(&url).unwrap();
+        assert_eq!(magnet.peers.len(), MAX_MAGNET_PEERS);
+        assert_eq!(
+            magnet.peers[MAX_MAGNET_PEERS - 1],
+            MagnetPeer::Addr(format!("10.0.0.1:{MAX_MAGNET_PEERS}").parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn test_xpe_roundtrip() {
+        let magnet = Magnet::parse(&format!(
+            "{TEST_MAGNET}&tr=udp://t.example:1&x.pe=1.2.3.4:6881&x.pe=[::1]:7&x.pe=peer.example.com:80"
+        ))
+        .unwrap();
+        let rendered = magnet.to_string();
+        assert_eq!(
+            rendered,
+            format!(
+                "{TEST_MAGNET}&tr=udp://t.example:1&x.pe=1.2.3.4:6881&x.pe=[::1]:7&x.pe=peer.example.com:80"
+            )
+        );
+        let reparsed = Magnet::parse(&rendered).unwrap();
+        assert_eq!(reparsed.peers, magnet.peers);
+        assert_eq!(reparsed.as_id20(), magnet.as_id20());
+    }
+
+    #[test]
+    fn test_unknown_xt_ignored_next_to_btih() {
+        let magnet = Magnet::parse(&format!(
+            "magnet:?xt=urn:sha1:YNCKHTQCWBTRNJIV4WNAE52SJUQCZO5C&xt=urn:ed2k:31D6CFE0D16AE931B73C59D7E0C089C0&xt=urn:btmh:1114deadbeef&{}",
+            TEST_MAGNET.trim_start_matches("magnet:?")
+        ))
+        .unwrap();
+        assert_eq!(
+            magnet.as_id20(),
+            Some(Id20::from_str("a621779b5e3d486e127c3efbca9b6f8d135f52e5").unwrap())
+        );
+        assert_eq!(magnet.as_id32(), None);
+    }
+
+    #[test]
+    fn test_only_unknown_xt_is_error() {
+        for url in [
+            "magnet:?xt=urn:sha1:YNCKHTQCWBTRNJIV4WNAE52SJUQCZO5C",
+            "magnet:?xt=urn:btmh:1114deadbeef",
+            "magnet:?xt=urn:ed2k:31D6CFE0D16AE931B73C59D7E0C089C0&x.pe=1.2.3.4:5",
+            "magnet:?dn=nothing",
+        ] {
+            assert!(Magnet::parse(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn test_bad_btih_still_errors() {
+        assert!(Magnet::parse("magnet:?xt=urn:btih:nothex").is_err());
     }
 
     #[test]

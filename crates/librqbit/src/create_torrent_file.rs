@@ -132,6 +132,7 @@ async fn create_torrent_raw<'a>(
                     .components()
                     .map(|c| osstr_to_bytes(c.as_os_str()).into())
                     .collect();
+                let path = Some(path);
                 output_files.push(TorrentMetaV1File {
                     length,
                     path,

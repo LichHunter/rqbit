@@ -407,7 +407,7 @@ mod tests {
                             .iter()
                             .map(|f| TorrentMetaV1File {
                                 length: 1,
-                                path: f.split("/").map(|f| f.as_bytes().into()).collect(),
+                                path: Some(f.split("/").map(|f| f.as_bytes().into()).collect()),
                                 attr: None,
                                 sha1: None,
                                 symlink_path: None,
