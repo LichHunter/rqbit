@@ -26,6 +26,7 @@ use librqbit_core::lengths::Lengths;
 
 use librqbit_core::spawn_utils::spawn_with_cancel;
 use librqbit_core::torrent_metainfo::ValidatedTorrentMetaV1Info;
+use librqbit_core::torrent_metainfo_v2::ValidatedTorrentMetaV2Info;
 pub use live::*;
 use parking_lot::RwLock;
 
@@ -159,6 +160,9 @@ pub struct TorrentMetadata {
     pub torrent_bytes: Bytes,
     pub info_bytes: Bytes,
     pub file_infos: FileInfos,
+    /// The validated v2 half of a hybrid torrent. Declared and checked, not transferred: the
+    /// torrent still downloads over v1.
+    pub v2: Option<Arc<ValidatedTorrentMetaV2Info>>,
 }
 
 impl TorrentMetadata {
@@ -192,7 +196,15 @@ impl TorrentMetadata {
             torrent_bytes,
             info_bytes,
             file_infos,
+            v2: None,
         })
+    }
+
+    /// Attach the validated v2 half of a hybrid torrent.
+    #[allow(clippy::needless_return)]
+    pub(crate) fn with_v2(mut self, v2: Option<ValidatedTorrentMetaV2Info>) -> Self {
+        self.v2 = v2.map(Arc::new);
+        return self;
     }
 
     pub fn lengths(&self) -> &Lengths {

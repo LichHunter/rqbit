@@ -1,4 +1,5 @@
 mod bencode_value;
+pub mod canonical;
 mod deserialize;
 pub mod raw_value;
 mod serialize;

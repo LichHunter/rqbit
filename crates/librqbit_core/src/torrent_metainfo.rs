@@ -454,7 +454,7 @@ where
     }
 }
 
-#[derive(Serialize, Deserialize, Default, Debug, Clone, Copy)]
+#[derive(Serialize, Deserialize, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileDetailsAttrs {
     pub symlink: bool,
     pub hidden: bool,
