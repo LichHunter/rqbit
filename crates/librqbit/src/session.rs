@@ -62,7 +62,7 @@ use itertools::Itertools;
 use librqbit_core::{
     crate_version,
     directories::get_configuration_directory,
-    magnet::Magnet,
+    magnet::{Magnet, MagnetPeer},
     peer_id::generate_azereus_style,
     spawn_utils::spawn_with_cancel,
     torrent_metainfo::{TorrentMetaV1Owned, ValidatedTorrentMetaV1Info},
@@ -132,6 +132,8 @@ pub struct Session {
     dht: Option<Dht>,
     dht_coordinator: Option<Arc<DhtCoordinator>>,
     pub(crate) connector: Arc<StreamConnector>,
+    // Resolver for hostnames in magnet `x.pe`; None means the OS resolver (no bind device).
+    peer_dns_resolver: Option<TrackerDnsResolver>,
     reqwest_client: reqwest::Client,
     tracker_client: TrackerClient,
     tracker_external_addresses: RwLock<Vec<TrackerExternalAddress>>,
@@ -767,6 +769,10 @@ impl Session {
                 Some(resolver) => resolver,
                 None => TrackerDnsResolver::system(bind_device.clone(), opts.ipv4_only)?,
             };
+            // A configured resolver always wins; a bind device also forces ours so lookups
+            // stay on the VPN device rather than going through the OS resolver.
+            let peer_dns_resolver = (opts.tracker_dns_resolver.is_some() || bind_device.is_some())
+                .then(|| tracker_resolver.clone());
             let build_http_client = |source: Option<IpAddr>| -> anyhow::Result<reqwest::Client> {
                 #[allow(unused_mut)]
                 let mut builder = if let Some(proxy_url) = proxy_url {
@@ -910,6 +916,7 @@ impl Session {
                 default_storage_factory: opts.default_storage_factory,
                 reqwest_client,
                 connector: stream_connector,
+                peer_dns_resolver,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),
                 concurrent_initialize_semaphore: Arc::new(tokio::sync::Semaphore::new(
@@ -1297,6 +1304,20 @@ impl Session {
                         // Only overwrite opts.only_files if user didn't specify
                         if opts.only_files.is_none() {
                             opts.only_files = Some(so);
+                        }
+                    }
+
+                    // BEP 9 `x.pe`: direct peers for fetching metadata. They are treated exactly
+                    // like explicit `initial_peers`: used to resolve the magnet, and dropped by
+                    // `make_peer_rx` once the metadata turns out to be private.
+                    let magnet_peers =
+                        resolve_magnet_peers(magnet.peers, self.peer_dns_resolver.as_ref()).await;
+                    if !magnet_peers.is_empty() {
+                        let initial_peers = opts.initial_peers.get_or_insert_with(Vec::new);
+                        for peer in magnet_peers {
+                            if !initial_peers.contains(&peer) {
+                                initial_peers.push(peer);
+                            }
                         }
                     }
 
@@ -2155,6 +2176,62 @@ pub(crate) struct ResolveMagnetResult {
     pub metadata: TorrentMetadata,
     pub peer_rx: PeerStream,
     pub seen_peers: Vec<SocketAddr>,
+}
+
+/// Overall budget for resolving the hostnames of a magnet's `x.pe` peers.
+const MAGNET_PEER_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Addresses kept per resolved `x.pe` hostname.
+const MAGNET_PEER_ADDRS_PER_HOST: usize = 4;
+
+/// Turn `x.pe` peers into socket addresses: IP literals as is, hostnames through the
+/// resolver (or the OS resolver when None), all hostnames concurrently within
+/// [`MAGNET_PEER_RESOLVE_TIMEOUT`]. Failures and timeouts drop the peer.
+async fn resolve_magnet_peers(
+    peers: Vec<MagnetPeer>,
+    resolver: Option<&TrackerDnsResolver>,
+) -> Vec<SocketAddr> {
+    let deadline = tokio::time::Instant::now() + MAGNET_PEER_RESOLVE_TIMEOUT;
+    let mut addrs = Vec::new();
+    let mut lookups = Vec::new();
+    for peer in peers {
+        match peer {
+            MagnetPeer::Addr(addr) => addrs.push(addr),
+            MagnetPeer::Host(host, port) => lookups.push(async move {
+                let lookup = async {
+                    let result: anyhow::Result<Vec<SocketAddr>> = match resolver {
+                        Some(resolver) => resolver.resolve(&host, port).await,
+                        None => tokio::net::lookup_host((host.as_str(), port))
+                            .await
+                            .map(|addrs| addrs.collect())
+                            .map_err(Into::into),
+                    };
+                    return result;
+                };
+                return match tokio::time::timeout_at(deadline, lookup).await {
+                    Ok(Ok(resolved)) => resolved,
+                    Ok(Err(e)) => {
+                        debug!(host, "error resolving magnet x.pe peer: {e:#}");
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        debug!(host, "timed out resolving magnet x.pe peer");
+                        Vec::new()
+                    }
+                };
+            }),
+        }
+    }
+    if lookups.is_empty() {
+        return addrs;
+    }
+    for host_addrs in futures::future::join_all(lookups).await {
+        for addr in host_addrs.into_iter().take(MAGNET_PEER_ADDRS_PER_HOST) {
+            if !addrs.contains(&addr) {
+                addrs.push(addr);
+            }
+        }
+    }
+    return addrs;
 }
 
 fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {

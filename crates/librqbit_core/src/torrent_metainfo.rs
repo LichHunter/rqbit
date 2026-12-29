@@ -38,6 +38,24 @@ pub fn torrent_from_bytes<'de>(
     Ok(t)
 }
 
+#[allow(clippy::needless_return)]
+fn validate_path_component(bit: &[u8]) -> crate::Result<()> {
+    if bit == b".." {
+        return Err(Error::BadTorrentPathTraversal);
+    }
+    use memchr::memchr;
+    if memchr(b'/', bit).is_some() || memchr(b'\\', bit).is_some() {
+        return Err(Error::BadTorrentSeparatorInName);
+    }
+    return Ok(());
+}
+
+/// Whether a BEP 47 `attr` string contains the given flag.
+#[allow(clippy::needless_return)]
+fn attr_has<BufType: AsRef<[u8]>>(attr: Option<&BufType>, flag: u8) -> bool {
+    return attr.is_some_and(|attr| attr.as_ref().contains(&flag));
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -254,6 +272,7 @@ impl<BufType> TorrentMetaV1<BufType> {
 
 /// Main torrent information, shared by .torrent files and magnet link contents.
 #[derive(Default, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(bound(deserialize = "BufType: serde::Deserialize<'de> + AsRef<[u8]>"))]
 pub struct TorrentMetaV1Info<BufType> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<BufType>,
@@ -296,6 +315,9 @@ pub struct FileIteratorName<'a, BufType> {
 pub enum FileIteratorNameData<'a, BufType> {
     Single(Option<&'a BufType>),
     Tree(&'a [BufType]),
+    /// BEP 47 padding file with the `path` omitted: synthetic name `.pad/<length>`.
+    /// For internal use only, never serialised and never used for the info hash.
+    Padding(u64),
 }
 
 impl<BufType> std::fmt::Debug for FileIteratorName<'_, BufType>
@@ -344,18 +366,36 @@ where
     /// unknown characters with a placeholder.
     pub fn iter_components(&self) -> impl Iterator<Item = Cow<'a, str>> + use<'a, BufType> {
         let encoding = self.encoding;
-        self.iter_components_bytes()
-            .map(move |part| encoding.decode(part).0)
+        self.iter_components_bytes().map(move |part| match part {
+            Cow::Borrowed(part) => encoding.decode(part).0,
+            Cow::Owned(part) => Cow::Owned(encoding.decode(&part).0.into_owned()),
+        })
+    }
+
+    /// True if the name was synthesised because the torrent omitted `path` on a padding file.
+    pub fn is_synthetic(&self) -> bool {
+        matches!(self.data, FileIteratorNameData::Padding(_))
     }
 
     /// Iterate path components as bytes.
-    pub fn iter_components_bytes(&self) -> impl Iterator<Item = &'a [u8]> + use<'a, BufType> {
+    pub fn iter_components_bytes(&self) -> impl Iterator<Item = Cow<'a, [u8]>> + use<'a, BufType> {
         let it = match self.data {
             FileIteratorNameData::Single(None) => {
-                return Either::Left(once(&b"torrent-content"[..]));
+                return Either::Left(once(Cow::Borrowed(&b"torrent-content"[..])));
             }
-            FileIteratorNameData::Single(Some(name)) => Either::Left(once((*name).as_ref())),
-            FileIteratorNameData::Tree(t) => Either::Right(t.iter().map(|bb| bb.as_ref())),
+            FileIteratorNameData::Single(Some(name)) => {
+                Either::Left(once(Cow::Borrowed((*name).as_ref())))
+            }
+            FileIteratorNameData::Tree(t) => {
+                Either::Right(Either::Left(t.iter().map(|bb| Cow::Borrowed(bb.as_ref()))))
+            }
+            FileIteratorNameData::Padding(len) => Either::Right(Either::Right(
+                [
+                    Cow::Borrowed(&b".pad"[..]),
+                    Cow::Owned(len.to_string().into_bytes()),
+                ]
+                .into_iter(),
+            )),
         };
         Either::Right(it)
     }
@@ -496,31 +536,43 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
             let mut seen_a_bit = false;
             for bit in file.filename.iter_components_bytes() {
                 seen_a_bit = true;
-                if bit == b".." {
-                    return Err(Error::BadTorrentPathTraversal);
-                }
-                use memchr::memchr;
-                if memchr(b'/', bit).is_some() || memchr(b'\\', bit).is_some() {
-                    return Err(Error::BadTorrentSeparatorInName);
-                }
+                validate_path_component(&bit)?;
             }
             if !seen_a_bit {
                 return Err(Error::BadTorrentFileNoName);
+            }
+
+            // BEP 47: a symlink must say where it points to, under the same path policy.
+            if file.attrs().symlink {
+                let target = file
+                    .symlink_path
+                    .filter(|target| !target.is_empty())
+                    .ok_or(Error::BadTorrentSymlinkNoTarget)?;
+                for bit in target {
+                    validate_path_component(bit.as_ref())?;
+                }
             }
         }
         if seen_files == 0 {
             return Err(Error::BadTorrentNoFiles);
         }
 
+        // Padding files whose `path` was omitted get a synthetic `.pad/<length>` name, which
+        // legitimately repeats, so they don't take part in the uniqueness check.
         let mut unique_filenames = HashSet::<PathBuf>::new();
+        let mut checked_files = 0;
         for fd in validated.iter_file_details() {
+            if fd.filename.is_synthetic() {
+                continue;
+            }
+            checked_files += 1;
             let pb = fd.filename.to_pathbuf();
             if pb.as_os_str().is_empty() {
                 return Err(Error::BadTorrentFileNoName);
             }
             unique_filenames.insert(pb);
         }
-        if unique_filenames.len() != seen_files {
+        if unique_filenames.len() != checked_files {
             return Err(Error::BadTorrentDuplicateFilenames);
         }
 
@@ -548,7 +600,7 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
         }
 
         for file in self.files.iter().flat_map(|f| f.iter()) {
-            for component in file.path.iter() {
+            for component in file.path.iter().flatten() {
                 encdetect.feed(component.as_ref(), false);
             }
         }
@@ -573,6 +625,20 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
                 symlink_path: self.symlink_path.as_deref(),
             }))),
 
+            // Single-file symlink: BEP 47 says `length` is always zero and may be omitted.
+            (None, None) if attr_has(self.attr.as_ref(), b'l') => {
+                Ok(Either::Left(once(FileDetails {
+                    filename: FileIteratorName {
+                        encoding,
+                        data: FileIteratorNameData::Single(self.name.as_ref()),
+                    },
+                    len: 0,
+                    attr: self.attr.as_ref(),
+                    sha1: self.sha1.as_ref(),
+                    symlink_path: self.symlink_path.as_deref(),
+                })))
+            }
+
             // Multi-file
             (None, Some(files)) => {
                 if files.is_empty() {
@@ -581,7 +647,10 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
                 Ok(Either::Right(files.iter().map(move |f| FileDetails {
                     filename: FileIteratorName {
                         encoding,
-                        data: FileIteratorNameData::Tree(&f.path),
+                        data: match &f.path {
+                            Some(path) => FileIteratorNameData::Tree(path),
+                            None => FileIteratorNameData::Padding(f.length),
+                        },
                     },
                     len: f.length,
                     attr: f.attr.as_ref(),
@@ -598,10 +667,21 @@ const fn none<T>() -> Option<T> {
     None
 }
 
+/// A file entry of a multi-file torrent.
+///
+/// BEP 47 relaxations on parsing: `length` may be omitted on symlinks (`attr` contains `l`,
+/// treated as 0) and `path` may be omitted on padding files (`attr` contains `p`, `None` here;
+/// a synthetic `.pad/<length>` name is used by [`FileIteratorName`]). Both are still emitted
+/// when creating torrents, as BEP 47 recommends.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(
+    try_from = "TorrentMetaV1FileRaw<BufType>",
+    bound(deserialize = "BufType: serde::Deserialize<'de> + AsRef<[u8]>")
+)]
 pub struct TorrentMetaV1File<BufType> {
     pub length: u64,
-    pub path: Vec<BufType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<Vec<BufType>>,
 
     #[serde(default = "none", skip_serializing_if = "Option::is_none")]
     pub attr: Option<BufType>,
@@ -613,6 +693,42 @@ pub struct TorrentMetaV1File<BufType> {
         skip_serializing_if = "Option::is_none"
     )]
     pub symlink_path: Option<Vec<BufType>>,
+}
+
+/// Wire representation of [`TorrentMetaV1File`], before the BEP 47 omissions are resolved.
+#[derive(Deserialize)]
+struct TorrentMetaV1FileRaw<BufType> {
+    length: Option<u64>,
+    path: Option<Vec<BufType>>,
+    #[serde(default = "none")]
+    attr: Option<BufType>,
+    #[serde(default = "none")]
+    sha1: Option<BufType>,
+    #[serde(default = "none", rename = "symlink path")]
+    symlink_path: Option<Vec<BufType>>,
+}
+
+impl<BufType: AsRef<[u8]>> TryFrom<TorrentMetaV1FileRaw<BufType>> for TorrentMetaV1File<BufType> {
+    type Error = &'static str;
+
+    #[allow(clippy::needless_return)]
+    fn try_from(raw: TorrentMetaV1FileRaw<BufType>) -> Result<Self, Self::Error> {
+        let length = match raw.length {
+            Some(length) => length,
+            None if attr_has(raw.attr.as_ref(), b'l') => 0,
+            None => return Err("file is missing `length`"),
+        };
+        if raw.path.is_none() && !attr_has(raw.attr.as_ref(), b'p') {
+            return Err("file is missing `path`");
+        }
+        return Ok(TorrentMetaV1File {
+            length,
+            path: raw.path,
+            attr: raw.attr,
+            sha1: raw.sha1,
+            symlink_path: raw.symlink_path,
+        });
+    }
 }
 
 impl<BufType> CloneToOwned for TorrentMetaV1File<BufType>
@@ -1016,5 +1132,181 @@ mod tests {
         let buf = include_bytes!("resources/test/private.torrent");
         let torrent: TorrentMetaV1Borrowed = from_bytes(buf).unwrap();
         assert!(torrent.info.data.private);
+    }
+
+    // BEP 47 omissions.
+
+    /// Builds a multi-file info dict (single piece, 20 zero bytes of "hashes") from the given
+    /// pre-encoded file entries.
+    #[allow(clippy::needless_return)]
+    fn bep47_info(files: &[&str]) -> Vec<u8> {
+        let mut info = b"d5:filesl".to_vec();
+        for file in files {
+            info.extend_from_slice(file.as_bytes());
+        }
+        info.extend_from_slice(b"e4:name1:t12:piece lengthi16384e6:pieces20:");
+        info.extend_from_slice(&[0u8; 20]);
+        info.push(b'e');
+        return info;
+    }
+
+    #[allow(clippy::needless_return)]
+    fn bep47_torrent(info: &[u8]) -> Vec<u8> {
+        let mut torrent = b"d4:info".to_vec();
+        torrent.extend_from_slice(info);
+        torrent.push(b'e');
+        return torrent;
+    }
+
+    const NORMAL_FILE: &str = "d6:lengthi10e4:pathl1:aee";
+
+    #[allow(clippy::needless_return)]
+    fn bep47_validate(
+        files: &[&str],
+    ) -> Result<ValidatedTorrentMetaV1Info<ByteBuf<'static>>, String> {
+        // Leak: tests only, keeps the borrowed ByteBuf lifetime simple.
+        let torrent = Box::leak(bep47_torrent(&bep47_info(files)).into_boxed_slice());
+        let parsed = from_bytes::<TorrentMetaV1<ByteBuf>>(torrent).map_err(|e| e.to_string())?;
+        return parsed.info.data.validate().map_err(|e| e.to_string());
+    }
+
+    #[test]
+    fn test_bep47_symlink_without_length() {
+        let info = bep47_validate(&[NORMAL_FILE, "d4:attr1:l4:pathl4:linke12:symlink pathl1:aee"])
+            .unwrap();
+        let lens: Vec<u64> = info.iter_file_lengths().collect();
+        assert_eq!(lens, vec![10, 0]);
+        let details: Vec<_> = info.iter_file_details().collect();
+        assert!(details[1].attrs().symlink);
+        assert_eq!(details[1].filename.to_vec(), vec!["link".to_owned()]);
+        assert_eq!(info.lengths().total_length(), 10);
+    }
+
+    #[test]
+    fn test_bep47_non_symlink_without_length_fails() {
+        for file in [
+            "d4:pathl1:be",
+            "d4:attr1:x4:pathl1:be",
+            // `p` and `x` don't excuse a missing length.
+            "d4:attr1:p4:pathl1:be",
+        ] {
+            let err = bep47_validate(&[NORMAL_FILE, file]).unwrap_err();
+            assert!(err.contains("length"), "{file}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_bep47_padding_without_path() {
+        let info = bep47_validate(&[
+            NORMAL_FILE,
+            "d4:attr1:p6:lengthi5ee",
+            // Same length twice: synthetic names must not trip the duplicate check.
+            "d4:attr1:p6:lengthi5ee",
+        ])
+        .unwrap();
+        let details: Vec<_> = info.iter_file_details().collect();
+        assert_eq!(details.len(), 3);
+        for padding in &details[1..] {
+            assert!(padding.attrs().padding);
+            assert_eq!(
+                padding.filename.to_vec(),
+                vec![".pad".to_owned(), "5".to_owned()]
+            );
+        }
+        assert_eq!(info.lengths().total_length(), 20);
+    }
+
+    #[test]
+    fn test_bep47_non_padding_without_path_fails() {
+        for file in [
+            "d6:lengthi5ee",
+            "d4:attr1:x6:lengthi5ee",
+            "d4:attr1:l6:lengthi0ee",
+        ] {
+            let err = bep47_validate(&[NORMAL_FILE, file]).unwrap_err();
+            assert!(err.contains("path"), "{file}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_bep47_padding_with_explicit_path_still_works() {
+        let info =
+            bep47_validate(&[NORMAL_FILE, "d4:attr1:p6:lengthi5e4:pathl4:.pad1:5ee"]).unwrap();
+        let details: Vec<_> = info.iter_file_details().collect();
+        assert!(!details[1].filename.is_synthetic());
+        assert_eq!(
+            details[1].filename.to_vec(),
+            vec![".pad".to_owned(), "5".to_owned()]
+        );
+    }
+
+    #[test]
+    fn test_bep47_symlink_path_validation() {
+        // Valid target.
+        bep47_validate(&[
+            NORMAL_FILE,
+            "d4:attr1:l6:lengthi0e4:pathl1:le12:symlink pathl1:aee",
+        ])
+        .unwrap();
+        // Traversal.
+        let err = bep47_validate(&[
+            NORMAL_FILE,
+            "d4:attr1:l6:lengthi0e4:pathl1:le12:symlink pathl2:..1:aee",
+        ])
+        .unwrap_err();
+        assert_eq!(err, Error::BadTorrentPathTraversal.to_string());
+        // Separator inside a component.
+        let err = bep47_validate(&[
+            NORMAL_FILE,
+            "d4:attr1:l6:lengthi0e4:pathl1:le12:symlink pathl3:a/bee",
+        ])
+        .unwrap_err();
+        assert_eq!(err, Error::BadTorrentSeparatorInName.to_string());
+        // Missing and empty targets.
+        for file in [
+            "d4:attr1:l6:lengthi0e4:pathl1:lee",
+            "d4:attr1:l6:lengthi0e4:pathl1:le12:symlink pathlee",
+        ] {
+            let err = bep47_validate(&[NORMAL_FILE, file]).unwrap_err();
+            assert_eq!(err, Error::BadTorrentSymlinkNoTarget.to_string(), "{file}");
+        }
+    }
+
+    #[test]
+    fn test_bep47_single_file_symlink_without_length() {
+        let mut info = b"d4:attr1:l4:name1:l12:piece lengthi16384e6:pieces20:".to_vec();
+        info.extend_from_slice(&[0u8; 20]);
+        info.extend_from_slice(b"12:symlink pathl1:aee");
+        let torrent = bep47_torrent(&info);
+        let parsed = from_bytes::<TorrentMetaV1<ByteBuf>>(&torrent).unwrap();
+        // A lone zero-length symlink is a useless torrent, but parsing must get as far as
+        // length validation instead of tripping on the missing `length`.
+        let err = parsed.info.data.validate().unwrap_err();
+        assert!(matches!(err, Error::BadTorrentZeroLength), "{err}");
+    }
+
+    #[test]
+    #[cfg(any(feature = "sha1-ring", feature = "sha1-crypto-hash"))]
+    fn test_bep47_info_hash_is_of_raw_bytes() {
+        use sha1w::ISha1;
+
+        let info = bep47_info(&[
+            NORMAL_FILE,
+            "d4:attr1:l4:pathl4:linke12:symlink pathl1:aee",
+            "d4:attr1:p6:lengthi5ee",
+        ]);
+        let torrent = bep47_torrent(&info);
+        let parsed = torrent_from_bytes(&torrent).unwrap();
+
+        let mut digest = sha1w::Sha1::new();
+        digest.update(&info);
+        assert_eq!(parsed.info_hash, Id20::new(digest.finish()));
+        assert_eq!(parsed.info.raw_bytes.as_ref(), &info[..]);
+
+        // Re-serialising the parsed info dict adds `length: 0` to the symlink, so it would hash
+        // differently; the info hash must (and does) come from the original bytes.
+        let mut reserialized = Vec::new();
+        bencode::bencode_serialize_to_writer(&parsed.info.data, &mut reserialized).unwrap();
+        assert_ne!(reserialized, info);
     }
 }

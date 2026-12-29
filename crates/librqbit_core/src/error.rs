@@ -10,6 +10,8 @@ pub enum Error {
     BadTorrentPathTraversal,
     #[error("suspicious separator in filename")]
     BadTorrentSeparatorInName,
+    #[error("symlink in torrent has no \"symlink path\"")]
+    BadTorrentSymlinkNoTarget,
     #[error("torrent with 0 length is useless")]
     BadTorrentZeroLength,
     #[error("invalid piece index {0}")]
