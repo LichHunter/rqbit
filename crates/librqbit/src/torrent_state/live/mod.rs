@@ -43,6 +43,7 @@
 
 mod choke_control;
 pub mod choker;
+mod hashes;
 pub mod holepunch;
 pub mod peer;
 mod peer_admission;
@@ -57,7 +58,7 @@ use std::{
     num::NonZeroU32,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -227,6 +228,14 @@ pub struct TorrentStateLive {
         UploadRequestToken,
     )>,
     ratelimits: Limits,
+
+    /// BEP 52: what is left to fetch of the piece layers, and from whom.
+    layer_fetch: Mutex<hashes::LayerFetch>,
+    /// Woken when the hash requesters have something to do: a layer arrived, or a request went
+    /// back to the queue.
+    layer_notify: Notify,
+    /// The metadata with all the layers in it was made (once).
+    layers_finalized: AtomicBool,
 }
 
 impl TorrentStateLive {
@@ -279,6 +288,12 @@ impl TorrentStateLive {
             UploadRequestToken,
         )>();
         let ratelimits = Limits::new(paused.shared.options.ratelimits);
+        let layer_fetch = paused
+            .metadata
+            .verifier
+            .v2()
+            .map(|v2| hashes::LayerFetch::new(v2.layers(), v2.files()))
+            .unwrap_or_default();
 
         let state = Arc::new(TorrentStateLive {
             superseed: Mutex::new(superseed),
@@ -323,6 +338,9 @@ impl TorrentStateLive {
                 .collect(),
             ratelimit_upload_tx,
             ratelimits,
+            layer_fetch: Mutex::new(layer_fetch),
+            layer_notify: Notify::new(),
+            layers_finalized: AtomicBool::new(false),
         });
 
         state.spawn(
@@ -550,6 +568,8 @@ impl TorrentStateLive {
             pending_uploads: Default::default(),
             pex_sender: Default::default(),
             pex_receiver: Default::default(),
+            hash_requests: Default::default(),
+            served_hash_requests: Default::default(),
             state: self.clone(),
             tx,
             counters,
@@ -576,6 +596,7 @@ impl TorrentStateLive {
             _ = handler.cancel_token.cancelled() => Ok(()),
             r = handler.task_peer_interest() => {r}
             r = requester => {r}
+            r = handler.task_peer_hash_requester() => {r}
             r = peer_connection.manage_peer_incoming(
                 rx,
                 checked_peer,
@@ -622,6 +643,8 @@ impl TorrentStateLive {
             pending_uploads: Default::default(),
             pex_sender: Default::default(),
             pex_receiver: Default::default(),
+            hash_requests: Default::default(),
+            served_hash_requests: Default::default(),
             state: state.clone(),
             tx,
             counters,
@@ -664,6 +687,7 @@ impl TorrentStateLive {
             _ = handler.cancel_token.cancelled() => Ok(()),
             r = handler.task_peer_interest() => {r}
             r = requester => {r}
+            r = handler.task_peer_hash_requester() => {r}
             r = conn_manager => {r}
         };
 
@@ -1098,6 +1122,11 @@ impl TorrentStateLive {
     }
 
     fn disconnect_all_peers_that_have_full_torrent(&self) {
+        if self.layers_wanted() {
+            // The peers may still be the ones to ask for the piece layers; the connections
+            // that are no use any more are closed once the layers are in.
+            return;
+        }
         for mut pe in self.peers.states.iter_mut() {
             if let PeerState::Live(l) = pe.value().get_state()
                 && l.has_full_torrent(self.lengths.total_pieces() as usize)
@@ -1858,6 +1887,8 @@ struct PeerFlowControl {
     allowed_fast: HashSet<u32>,
     rejected_pieces: HashSet<u32>,
     last_upload_only: Option<bool>,
+    /// The peer set the BEP 52 v2 bit in its handshake, so it understands hash messages.
+    peer_v2: bool,
 }
 
 impl Default for PeerFlowControl {
@@ -1872,6 +1903,7 @@ impl Default for PeerFlowControl {
             allowed_fast: Default::default(),
             rejected_pieces: Default::default(),
             last_upload_only: None,
+            peer_v2: false,
         }
     }
 }
@@ -1938,6 +1970,11 @@ struct PeerHandler {
     pex_sender: Arc<PexSenderControl>,
     pex_receiver: Mutex<PexReceiverState>,
 
+    /// BEP 52 hash requests that we sent and the peer has not answered.
+    hash_requests: Mutex<hashes::PendingHashRequests>,
+    /// How many hash requests of the peer are being answered.
+    served_hash_requests: Arc<AtomicUsize>,
+
     // This is used to unpause chunk requester once the bitfield
     // is received.
     on_bitfield_notify: Notify,
@@ -1984,11 +2021,12 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     fn expecting_data(&self) -> bool {
         // Outstanding requests (including cancelled ones the peer still owes a reply for)
         // mean the peer should be sending us something soon.
-        return self
-            .state
-            .peers
-            .with_live(self.addr, |live| live.requested_inflight_count() > 0)
-            .unwrap_or(false);
+        return !self.hash_requests.lock().is_empty()
+            || self
+                .state
+                .peers
+                .with_live(self.addr, |live| live.requested_inflight_count() > 0)
+                .unwrap_or(false);
     }
     fn on_connected(&self, connection_time: Duration) {
         self.transport_connected.store(true, Ordering::Relaxed);
@@ -2125,6 +2163,9 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 );
             }
             Message::RejectRequest(request) => self.on_reject_request(request)?,
+            Message::HashRequest(request) => self.on_hash_request(request)?,
+            Message::Hashes(hashes) => self.on_hashes(hashes).context("on_hashes")?,
+            Message::HashReject(request) => self.on_hash_reject(request),
             Message::Extended(ExtendedMessage::LtDontHave(piece)) => self.on_dont_have(piece)?,
             Message::Extended(ExtendedMessage::UtHolepunch(message)) => self.on_holepunch(message),
             Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Request(
@@ -2226,11 +2267,13 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()> {
         let fast = self.fast_extension_enabled() && handshake.supports_fast();
+        let peer_v2 = handshake.supports_v2();
         let upload_only = self.state.is_finished_and_no_active_streams();
         {
             let mut flow = self.lock_flow_control("handshake capabilities");
             flow.fast = fast;
             flow.supports_extended = handshake.supports_extended();
+            flow.peer_v2 = peer_v2;
             flow.negotiate_dht(false);
             flow.last_upload_only = Some(upload_only);
         }
@@ -2252,6 +2295,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             .peers
             .with_live_mut(self.addr, "fast state", |live| {
                 live.fast = fast;
+                live.supports_v2 = peer_v2;
                 live.choke.allowed_fast_sent = allowed_fast;
                 live.choke.pending_uploads = Some(pending_uploads);
                 if unchoked_from_start {
@@ -2516,6 +2560,9 @@ impl PeerHandler {
         match prev {
             PeerState::Connecting(_) => {}
             PeerState::Live(live) => {
+                // What it was asked for in hash requests is free for others.
+                self.state.layer_fetch.lock().release_peer(self.addr);
+                self.state.layer_notify.notify_waiters();
                 let mut g = self.state.lock_write("mark_chunk_requests_canceled");
 
                 // Release all pieces owned by this peer (fixes the bug where pieces
@@ -2693,6 +2740,7 @@ impl PeerHandler {
                         bf.get(piece.get() as usize).map(|value| *value) == Some(true)
                             && (!choked || fast && allowed.contains(&piece.get()))
                             && !rejected.contains(&piece.get())
+                            && !self.state.piece_awaits_layer(piece)
                     },
                     can_steal: |p| {
                         self.state.per_piece_locks[p.get_usize()]
@@ -3118,13 +3166,14 @@ impl PeerHandler {
             // If we have full torrent, we don't need to request more pieces.
             // However we might still need to seed them to the peer.
             if self.state.is_finished_and_no_active_streams() {
-                if self
-                    .state
-                    .peers
-                    .is_peer_not_interested_and_has_full_torrent(
-                        self.addr,
-                        self.state.lengths.total_pieces() as usize,
-                    )
+                if !self.wants_hashes_from_peer()
+                    && self
+                        .state
+                        .peers
+                        .is_peer_not_interested_and_has_full_torrent(
+                            self.addr,
+                            self.state.lengths.total_pieces() as usize,
+                        )
                 {
                     debug!("nothing left to do, neither of us is interested, disconnecting peer");
                     self.tx

@@ -20,7 +20,7 @@ use librqbit_core::{
 };
 use parking_lot::RwLock;
 use peer_binary_protocol::{
-    Handshake, MAX_MSG_LEN, Message,
+    Handshake, Hashes, MAX_MSG_LEN, Message,
     extended::{
         ExtendedMessage, PeerExtendedMessageIds, handshake::ExtendedHandshake,
         ut_metadata::UtMetadata, ut_pex::UtPex,
@@ -89,6 +89,8 @@ pub enum WriterRequest {
     UtPexWithCompletion(UtPex<ByteBufOwned>, tokio::sync::oneshot::Sender<bool>),
     ReadChunkRequest(UploadRange),
     ReadChunkRequestCancellable(UploadRange, UploadRequestToken),
+    /// BEP 52: the answer to a hash request, with the hashes it carries.
+    Hashes(Hashes<ByteBufOwned>),
     Disconnect(anyhow::Result<()>),
 }
 
@@ -1156,6 +1158,8 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                         Message::Extended(ExtendedMessage::UtPex(ut_pex.as_borrowed()))
                             .serialize(&mut *write_buf, ext_msg_ids)?
                     }
+                    WriterRequest::Hashes(hashes) => Message::Hashes(hashes.as_borrowed())
+                        .serialize(&mut *write_buf, ext_msg_ids)?,
                     WriterRequest::ReadChunkRequest(chunk) => {
                         #[allow(unused_mut)]
                         let mut skip_reading_for_e2e_tests = false;

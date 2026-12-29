@@ -97,11 +97,6 @@ pub type TorrentId = usize;
 /// fetched yet.
 const V2_ONLY_MAGNET_NOT_SUPPORTED: &str = "BitTorrent v2-only magnet links are not supported yet";
 
-/// The error for a v2 `.torrent` without all of its `piece layers`: without them the pieces of
-/// a file longer than a piece can't be verified.
-const V2_MISSING_LAYERS: &str =
-    "BitTorrent v2 torrent is missing piece layers; fetching them from peers is not supported yet";
-
 pub(crate) struct ParsedTorrentFile {
     /// The top-level fields that don't depend on the info dict.
     top: TorrentTopLevel<ByteBufOwned>,
@@ -152,11 +147,9 @@ fn validate_v2_half(bytes: &[u8]) -> anyhow::Result<Option<V2Half>> {
     }
     match validate_v2_torrent_file(bytes) {
         Ok(validated) => {
-            // A v2-only torrent is verified through its piece layers, so it needs all of them.
-            // A hybrid without them still works over v1.
-            if !validated.hybrid && !validated.v2.piece_layers_complete() {
-                bail!(V2_MISSING_LAYERS);
-            }
+            // The piece layers are optional in a `.torrent`: the ones that are missing are
+            // fetched from peers (BEP 52 `hash request`). A v2-only torrent can't check the
+            // pieces of a file before it has that file's layer, a hybrid goes by v1 meanwhile.
             Ok(Some(V2Half {
                 v2: validated.v2,
                 hybrid: validated.hybrid,
@@ -2258,6 +2251,17 @@ impl Session {
             && let Err(e) = p.update_metadata(handle.id(), handle).await
         {
             warn!(storage=?p, error=?e, "error updating metadata")
+        }
+    }
+
+    /// The torrent's `.torrent` bytes changed (it fetched its missing piece layers): persist
+    /// them, so that a restart does not need to fetch them again. Storing a torrent again
+    /// replaces its bytes.
+    pub(crate) async fn persist_updated_torrent_bytes(&self, handle: &ManagedTorrentHandle) {
+        if let Some(p) = self.persistence.as_ref()
+            && let Err(e) = p.store(handle.id(), handle).await
+        {
+            warn!(storage=?p, error=?e, "error updating the torrent file");
         }
     }
 

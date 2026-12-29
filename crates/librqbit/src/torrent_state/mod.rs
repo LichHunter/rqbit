@@ -164,7 +164,10 @@ impl ManagedTorrentOptions {
 pub struct TorrentMetadata {
     /// The validated v1 info: set for v1 and hybrid torrents.
     pub v1: Option<ValidatedTorrentMetaV1Info<ByteBufOwned>>,
-    /// The validated v2 info: set for v2 and hybrid torrents.
+    /// The validated v2 info: set for v2 and hybrid torrents. Its `piece_layers` are the ones the
+    /// `.torrent` came with; the layers fetched from peers while the torrent runs are in
+    /// [`piece_layers`](Self::piece_layers), and in here once the metadata is remade with all
+    /// of them.
     pub v2: Option<Arc<ValidatedTorrentMetaV2Info>>,
     /// The piece space.
     pub lengths: Lengths,
@@ -224,6 +227,51 @@ impl TorrentMetadata {
     #[allow(clippy::needless_return)]
     pub fn lengths(&self) -> &Lengths {
         return &self.lengths;
+    }
+
+    /// The piece layers of a v2 or hybrid torrent: the ones the `.torrent` carried and the ones
+    /// fetched from peers since. They are filled in while the torrent runs, so they are not in
+    /// [`v2`](Self::v2), which is as the torrent came.
+    #[allow(clippy::needless_return)]
+    pub fn piece_layers(&self) -> Option<&Arc<crate::piece_layers::PieceLayerStore>> {
+        return self.verifier.layers();
+    }
+
+    /// The same torrent once all its piece layers are known: its `.torrent` bytes carry them
+    /// (and keep everything else the file had), and `v2` has them. The piece layers themselves
+    /// are shared with `self`.
+    #[allow(clippy::needless_return)]
+    pub(crate) fn with_known_layers(&self) -> anyhow::Result<Self> {
+        let layers = self
+            .piece_layers()
+            .context("the torrent has no v2 piece layers")?;
+        anyhow::ensure!(
+            layers.is_complete(),
+            "the piece layers are not complete yet"
+        );
+        let v2 = self.v2.as_ref().context("the torrent has no v2 info")?;
+        let mut filled = (**v2).clone();
+        for (file, slot) in filled.files.iter().zip(filled.piece_layers.iter_mut()) {
+            if let Some(layer) = file.pieces_root.and_then(|root| layers.layer(&root)) {
+                *slot = Some(layer.to_vec());
+            }
+        }
+        let torrent_bytes = crate::piece_layers::torrent_bytes_with_layers(
+            &self.torrent_bytes,
+            &self.info_bytes,
+            &layers.known_layers(),
+        )?;
+        return Ok(Self {
+            v1: self.v1.clone(),
+            v2: Some(Arc::new(filled)),
+            lengths: self.lengths,
+            file_infos: self.file_infos.clone(),
+            name: self.name.clone(),
+            private: self.private,
+            torrent_bytes: torrent_bytes.into(),
+            info_bytes: self.info_bytes.clone(),
+            verifier: self.verifier.clone(),
+        });
     }
 
     /// `name`, or `default()` when the torrent has none.

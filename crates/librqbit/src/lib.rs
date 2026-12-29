@@ -66,6 +66,7 @@ mod merge_streams;
 mod padding;
 mod peer_connection;
 mod peer_info_reader;
+pub mod piece_layers;
 mod piece_tracker;
 pub mod piece_verifier;
 mod read_buf;

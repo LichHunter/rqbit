@@ -12,7 +12,14 @@
 //!   bytes of the piece that come after the file's data (the gap) are ignored.
 //! - **hybrid**: both. They must agree: a piece that is right under one format and wrong
 //!   under the other means that the torrent itself is inconsistent, which is a
-//!   [`VerifyError::HybridInconsistent`] and not a failed piece.
+//!   [`VerifyError::HybridInconsistent`] and not a failed piece. While a piece layer is not
+//!   known yet, the pieces of its file are checked over v1 only.
+//!
+//! The piece layers live in a [`PieceLayerStore`] that is filled in while the torrent runs
+//! (they are fetched from peers when the `.torrent` has none), so a verifier changes without
+//! being replaced: a layer that arrives is used from the next piece on. A v2-only torrent
+//! can't check the pieces of a file whose layer it doesn't have: that is
+//! [`VerifyError::NoLayerHash`].
 
 #![allow(clippy::needless_return)]
 
@@ -27,7 +34,7 @@ use librqbit_core::{
 };
 use sha1w::{ISha1, ISha256, Sha1, Sha256};
 
-use crate::file_info::FileInfo;
+use crate::{file_info::FileInfo, piece_layers::PieceLayerStore};
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum VerifyError {
@@ -45,16 +52,12 @@ pub enum VerifyError {
     },
     #[error("the torrent has no SHA-1 hash for piece {0}")]
     NoV1Hash(u32),
-    #[error("piece {piece} lies in {file:?}, which has no piece layer entry for it")]
+    #[error("piece {piece} lies in {file:?}, whose piece layer is not known (yet)")]
     NoLayerHash { piece: u32, file: String },
     #[error("piece {0} lies in no file that has data")]
     NoFileForPiece(u32),
     #[error("piece {piece} was given {got} bytes of data, expected {expected}")]
     ShortPiece { piece: u32, expected: u64, got: u64 },
-    #[error(
-        "the v2 piece layers are incomplete (fetching them from peers is not supported yet), v2 pieces can't be verified"
-    )]
-    MissingPieceLayers,
     #[error("the v2 files don't line up with the file list of the torrent: {0}")]
     FileMismatch(String),
     #[error("the torrent has neither v1 nor v2 metadata")]
@@ -67,14 +70,27 @@ fn verdict(matches: bool) -> &'static str {
 
 /// One file with data of a v2 (or hybrid) torrent, where it is in the piece space.
 #[derive(Debug, Clone)]
-struct V2DataFile {
+pub struct V2DataFile {
     /// Absolute offset of the first byte of the file. A multiple of the piece length.
-    start: u64,
-    len: u64,
-    first_piece: u32,
+    pub start: u64,
+    pub len: u64,
+    pub first_piece: u32,
     /// Index in the v2 file list (and its `piece_layers`).
-    v2_index: usize,
-    root: Hash,
+    pub v2_index: usize,
+    /// The `pieces root` of the file.
+    pub root: Hash,
+}
+
+impl V2DataFile {
+    /// Whether the file is longer than a piece, and so has a piece layer.
+    pub fn has_layer(&self, piece_length: u64) -> bool {
+        return self.len > piece_length;
+    }
+
+    /// How many pieces the file has.
+    pub fn piece_count(&self, piece_length: u64) -> u32 {
+        return u32::try_from(self.len.div_ceil(piece_length)).unwrap_or(u32::MAX);
+    }
 }
 
 /// The SHA-256 half of a verifier, see [`PieceVerifier`].
@@ -84,6 +100,8 @@ pub struct V2Verifier {
     /// Files with data, sorted by `start`.
     files: Vec<V2DataFile>,
     piece_length: u64,
+    /// The piece layers: the ones the `.torrent` carries and the ones fetched since.
+    layers: Arc<PieceLayerStore>,
 }
 
 impl V2Verifier {
@@ -91,9 +109,6 @@ impl V2Verifier {
         info: &Arc<ValidatedTorrentMetaV2Info>,
         file_infos: &[FileInfo],
     ) -> Result<Self, VerifyError> {
-        if !info.piece_layers_complete() {
-            return Err(VerifyError::MissingPieceLayers);
-        }
         // The file list has the v2 files in order, with padding files (explicit in a hybrid,
         // made from the gaps in a v2-only torrent) in between.
         let mut real = file_infos.iter().filter(|fi| !fi.attrs.padding);
@@ -147,12 +162,26 @@ impl V2Verifier {
         }
         return Ok(Self {
             piece_length: info.piece_length as u64,
+            layers: Arc::new(PieceLayerStore::new(info)),
             info: info.clone(),
             files,
         });
     }
 
-    fn file_of_piece(&self, piece: u32) -> Option<&V2DataFile> {
+    /// The files with data, in piece order.
+    pub fn files(&self) -> &[V2DataFile] {
+        return &self.files;
+    }
+
+    pub fn layers(&self) -> &Arc<PieceLayerStore> {
+        return &self.layers;
+    }
+
+    pub fn piece_length(&self) -> u64 {
+        return self.piece_length;
+    }
+
+    pub fn file_of_piece(&self, piece: u32) -> Option<&V2DataFile> {
         let piece_start = piece as u64 * self.piece_length;
         let after = self.files.partition_point(|f| f.start <= piece_start);
         let file = self.files.get(after.checked_sub(1)?)?;
@@ -190,9 +219,9 @@ impl PieceVerifier {
     /// Choose the verifier.
     ///
     /// - v1 only: [`PieceVerifier::V1`].
-    /// - v2 only: [`PieceVerifier::V2`], which needs complete piece layers.
-    /// - hybrid with complete piece layers: both. With incomplete ones (magnet metadata) only v1
-    ///   is checked, the v2 half stays unverified until the layers are fetched.
+    /// - v2 only: [`PieceVerifier::V2`].
+    /// - hybrid: both. The pieces of a file whose piece layer is not known yet (magnet metadata
+    ///   has none) are checked over v1 only, until the layer is fetched.
     pub fn new(
         v1: Option<&ValidatedTorrentMetaV1Info<ByteBufOwned>>,
         v2: Option<&Arc<ValidatedTorrentMetaV2Info>>,
@@ -207,14 +236,27 @@ impl PieceVerifier {
             (None, None) => Err(VerifyError::NoMetadata),
             (Some(v1), None) => Ok(Self::V1(v1)),
             (None, Some(v2)) => Ok(Self::V2(V2Verifier::new(v2, file_infos)?)),
-            (Some(v1), Some(v2)) if !v2.piece_layers_complete() => Ok(Self::V1(v1)),
             (Some(v1), Some(v2)) => Ok(Self::Hybrid(v1, V2Verifier::new(v2, file_infos)?)),
         };
     }
 
-    /// Whether a piece is checked against v2 (SHA-256) hashes.
+    /// Whether every piece is checked against v2 (SHA-256) hashes: there is a v2 half, and all
+    /// the piece layers it needs are known.
     pub fn verifies_v2(&self) -> bool {
-        return !matches!(self, Self::V1(_));
+        return self.v2().is_some_and(|v2| v2.layers.is_complete());
+    }
+
+    /// The SHA-256 half, for a v2 or hybrid torrent.
+    pub fn v2(&self) -> Option<&V2Verifier> {
+        return match self {
+            Self::V1(_) => None,
+            Self::V2(v2) | Self::Hybrid(_, v2) => Some(v2),
+        };
+    }
+
+    /// The piece layers of a v2 or hybrid torrent, shared with whoever fills them in.
+    pub fn layers(&self) -> Option<&Arc<PieceLayerStore>> {
+        return self.v2().map(V2Verifier::layers);
     }
 
     /// Whether a piece is checked against v1 (SHA-1) hashes.
@@ -236,9 +278,13 @@ impl PieceVerifier {
             Self::V2(v2) => (None, Some(v2)),
             Self::Hybrid(v1, v2) => (Some(v1), Some(v2)),
         };
-        let v2 = v2
-            .map(|verifier| V2PieceState::new(verifier, lengths, piece))
-            .transpose()?;
+        let v2 = match v2.map(|verifier| V2PieceState::new(verifier, lengths, piece)) {
+            None => None,
+            Some(Ok(state)) => Some(state),
+            // A hybrid torrent without this layer yet has the v1 hashes to go by.
+            Some(Err(VerifyError::NoLayerHash { .. })) if v1.is_some() => None,
+            Some(Err(error)) => return Err(error),
+        };
         return Ok(PieceHasher {
             piece: piece.get(),
             expected_len: lengths.piece_length(piece) as u64,
@@ -276,6 +322,9 @@ struct V2PieceState<'a> {
     piece: u32,
     /// The bytes of the file that this piece has.
     data_len: u64,
+    /// The piece layer of the file, as it was when the check started. `None` for a file of at
+    /// most one piece, which has none.
+    layer: Option<Arc<[Hash]>>,
     consumed: u64,
     block: Sha256,
     block_filled: usize,
@@ -294,11 +343,25 @@ impl<'a> V2PieceState<'a> {
         let piece_start = lengths.piece_offset(piece);
         let piece_end = piece_start + lengths.piece_length(piece) as u64;
         let data_len = (file.start + file.len).min(piece_end) - piece_start;
+        let layer = if file.has_layer(verifier.piece_length) {
+            Some(
+                verifier
+                    .layers
+                    .layer(&file.root)
+                    .ok_or_else(|| VerifyError::NoLayerHash {
+                        piece: piece.get(),
+                        file: verifier.info.files[file.v2_index].display_path(),
+                    })?,
+            )
+        } else {
+            None
+        };
         return Ok(Self {
             verifier,
             file,
             piece: piece.get(),
             data_len,
+            layer,
             consumed: 0,
             block: Sha256::new(),
             block_filled: 0,
@@ -344,14 +407,12 @@ impl<'a> V2PieceState<'a> {
             self.push_leaf();
         }
         let piece_length = self.verifier.piece_length;
-        if self.file.len > piece_length {
+        if let Some(layer) = &self.layer {
             // A subtree of one piece: its leaves are padded to the width of a piece.
             let computed = merkle::piece_layer_from_leaves(&self.leaves, piece_length)
                 .ok()
                 .and_then(|layer| layer.first().copied());
-            let expected = self.verifier.info.piece_layers[self.file.v2_index]
-                .as_ref()
-                .and_then(|layer| layer.get((self.piece - self.file.first_piece) as usize));
+            let expected = layer.get((self.piece - self.file.first_piece) as usize);
             return match expected {
                 Some(expected) => Ok(computed.as_ref() == Some(expected)),
                 None => Err(VerifyError::NoLayerHash {
@@ -683,16 +744,65 @@ mod tests {
         );
     }
 
+    /// A v2-only torrent can't check the pieces of a file whose layer it doesn't have, and
+    /// checks the others (the files of at most one piece need no layer).
     #[tokio::test]
-    async fn v2_without_piece_layers_cannot_be_verified() {
+    async fn v2_without_piece_layers_checks_only_the_files_that_need_none() {
         let f = Fixture::new(TorrentVersion::V2).await;
         let mut v2 = (**f.metadata.v2.as_ref().unwrap()).clone();
         v2.piece_layers.fill(None);
         assert!(!v2.piece_layers_complete());
-        assert!(matches!(
-            PieceVerifier::new(None, Some(&Arc::new(v2)), &f.metadata.file_infos),
-            Err(VerifyError::MissingPieceLayers)
-        ));
+        let verifier = PieceVerifier::new(None, Some(&Arc::new(v2)), &f.metadata.file_infos)
+            .expect("a v2 torrent without its layers is a valid torrent");
+        assert!(!verifier.verifies_v2());
+        let layers = verifier.layers().unwrap();
+        // multi.bin and inner.bin are longer than a piece.
+        assert_eq!(layers.missing(), 2);
+        let space = f.piece_space();
+        let needing_a_layer: Vec<_> = ["multi.bin", "sub/inner.bin"]
+            .iter()
+            .flat_map(|name| {
+                f.metadata
+                    .file_infos
+                    .iter()
+                    .find(|fi| fi.relative_filename == Path::new(name))
+                    .unwrap()
+                    .piece_range
+                    .clone()
+            })
+            .collect();
+        for piece in 0..f.lengths().total_pieces() {
+            let index = f.lengths().validate_piece_index(piece).unwrap();
+            let result = verifier.verify_piece(f.lengths(), index, &f.piece_of(&space, piece));
+            if needing_a_layer.contains(&piece) {
+                assert!(
+                    matches!(result, Err(VerifyError::NoLayerHash { piece: p, .. }) if p == piece),
+                    "{piece}: {result:?}"
+                );
+            } else {
+                assert_eq!(result, Ok(true), "{piece}");
+            }
+        }
+
+        // Once the layer is in, the pieces of that file verify, through the same verifier.
+        let full = f.metadata.v2.as_ref().unwrap();
+        for (index, file) in full.files.iter().enumerate() {
+            if let Some(layer) = &full.piece_layers[index] {
+                assert!(!verifier.verifies_v2());
+                layers
+                    .insert(file.pieces_root.as_ref().unwrap(), layer.clone())
+                    .unwrap();
+            }
+        }
+        assert!(verifier.verifies_v2());
+        for piece in 0..f.lengths().total_pieces() {
+            let index = f.lengths().validate_piece_index(piece).unwrap();
+            assert_eq!(
+                verifier.verify_piece(f.lengths(), index, &f.piece_of(&space, piece)),
+                Ok(true),
+                "{piece}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -807,12 +917,13 @@ mod tests {
         );
     }
 
-    /// Magnet metadata of a hybrid has no piece layers: only v1 is checked, v2 is reported as
-    /// unverified.
+    /// Magnet metadata of a hybrid has no piece layers: the pieces of the files that need one
+    /// are checked over v1 only, v2 is reported as unverified, until the layers arrive.
     #[tokio::test]
-    async fn hybrid_without_piece_layers_is_verified_over_v1_only() {
+    async fn hybrid_without_piece_layers_is_verified_over_v1_only_until_they_arrive() {
         let f = Fixture::new(TorrentVersion::Hybrid).await;
-        let mut v2 = (**f.metadata.v2.as_ref().unwrap()).clone();
+        let full = f.metadata.v2.as_ref().unwrap().clone();
+        let mut v2 = (*full).clone();
         v2.piece_layers.fill(None);
         let verifier = PieceVerifier::new(
             f.metadata.v1.as_ref(),
@@ -820,15 +931,56 @@ mod tests {
             &f.metadata.file_infos,
         )
         .unwrap();
-        assert!(matches!(verifier, PieceVerifier::V1(_)));
+        assert!(matches!(verifier, PieceVerifier::Hybrid(..)));
         assert!(!verifier.verifies_v2() && verifier.verifies_v1());
         let space = f.piece_space();
-        for piece in 0..f.lengths().total_pieces() {
-            let index = f.lengths().validate_piece_index(piece).unwrap();
-            assert_eq!(
-                verifier.verify_piece(f.lengths(), index, &f.piece_of(&space, piece)),
-                Ok(true)
-            );
+        let verify_all = |expected: &dyn Fn(u32) -> Result<bool, VerifyError>| {
+            for piece in 0..f.lengths().total_pieces() {
+                let index = f.lengths().validate_piece_index(piece).unwrap();
+                assert_eq!(
+                    verifier.verify_piece(f.lengths(), index, &f.piece_of(&space, piece)),
+                    expected(piece),
+                    "{piece}"
+                );
+            }
+        };
+        verify_all(&|_| Ok(true));
+
+        // Without its layer, a file's piece that is right under v1 and corrupted under v2 can
+        // not be told apart; with it, it is an inconsistency, found by the same verifier.
+        let multi = full
+            .files
+            .iter()
+            .position(|file| file.path == ["multi.bin"])
+            .unwrap();
+        let first_piece = f
+            .metadata
+            .file_infos
+            .iter()
+            .find(|fi| fi.relative_filename == Path::new("multi.bin"))
+            .unwrap()
+            .piece_range
+            .start;
+        let mut wrong_layer = full.piece_layers[multi].clone().unwrap();
+        wrong_layer[0][0] ^= 1;
+        // A layer that doesn't make the root is refused, so the torrent can't be made
+        // inconsistent from outside.
+        let root = full.files[multi].pieces_root.unwrap();
+        let layers = verifier.layers().unwrap();
+        assert!(layers.insert(&root, wrong_layer).is_err());
+        verify_all(&|_| Ok(true));
+        for (index, file) in full.files.iter().enumerate() {
+            if let Some(layer) = &full.piece_layers[index] {
+                layers
+                    .insert(file.pieces_root.as_ref().unwrap(), layer.clone())
+                    .unwrap();
+            }
         }
+        assert!(verifier.verifies_v2());
+        verify_all(&|_| Ok(true));
+        let index = f.lengths().validate_piece_index(first_piece).unwrap();
+        let mut data = f.piece_of(&space, first_piece);
+        data[0] ^= 1;
+        assert_eq!(verifier.verify_piece(f.lengths(), index, &data), Ok(false));
     }
 }
