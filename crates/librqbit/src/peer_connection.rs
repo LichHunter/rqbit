@@ -15,7 +15,7 @@ use clone_to_owned::CloneToOwned;
 use futures::TryFutureExt;
 use librqbit_core::{
     hash_id::Id20,
-    lengths::{ChunkInfo, ValidPieceIndex},
+    lengths::{UploadRange, ValidPieceIndex},
     peer_id::try_decode_peer_id,
 };
 use parking_lot::RwLock;
@@ -59,7 +59,7 @@ pub trait PeerConnectionHandler {
     async fn on_received_message(&self, msg: Message<'_>) -> anyhow::Result<()>;
     fn should_transmit_have(&self, id: ValidPieceIndex) -> bool;
     fn on_uploaded_bytes(&self, bytes: u32);
-    fn read_chunk(&self, chunk: &ChunkInfo, buf: &mut [u8]) -> anyhow::Result<()>;
+    fn read_chunk(&self, chunk: &UploadRange, buf: &mut [u8]) -> anyhow::Result<()>;
     fn update_my_extended_handshake(
         &self,
         _handshake: &mut ExtendedHandshake<ByteBuf>,
@@ -77,8 +77,8 @@ pub enum WriterRequest {
     UtMetadata(UtMetadata<ByteBufOwned>),
     UtPex(UtPex<ByteBufOwned>),
     UtPexWithCompletion(UtPex<ByteBufOwned>, tokio::sync::oneshot::Sender<bool>),
-    ReadChunkRequest(ChunkInfo),
-    ReadChunkRequestCancellable(ChunkInfo, UploadRequestToken),
+    ReadChunkRequest(UploadRange),
+    ReadChunkRequestCancellable(UploadRange, UploadRequestToken),
     Disconnect(anyhow::Result<()>),
 }
 
@@ -251,7 +251,7 @@ mod dht_negotiation_tests {
 
         fn on_uploaded_bytes(&self, _bytes: u32) {}
 
-        fn read_chunk(&self, _chunk: &ChunkInfo, _buffer: &mut [u8]) -> anyhow::Result<()> {
+        fn read_chunk(&self, _chunk: &UploadRange, _buffer: &mut [u8]) -> anyhow::Result<()> {
             anyhow::bail!("unexpected upload in DHT negotiation test");
         }
     }

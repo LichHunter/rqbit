@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, net::SocketAddr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+};
 
 #[derive(Default)]
 struct PieceState {
@@ -11,6 +14,9 @@ struct PieceState {
 
 struct PeerState {
     advertised: Option<u32>,
+    // Every piece that was ever advertised to this connection. A piece stays here
+    // after redistribution so a peer that is mid-transfer is not cut off.
+    revealed: BTreeSet<u32>,
     connected_generation: u64,
 }
 
@@ -43,6 +49,7 @@ impl SuperseedState {
             peer,
             PeerState {
                 advertised: None,
+                revealed: BTreeSet::new(),
                 connected_generation: self.connection_generation,
             },
         );
@@ -142,6 +149,15 @@ impl SuperseedState {
         return Vec::new();
     }
 
+    /// Whether `piece` was revealed (advertised) to the currently connected
+    /// `peer`. Superseeding must not serve any other piece to it.
+    pub(super) fn revealed_to(&self, peer: SocketAddr, piece: u32) -> bool {
+        return self
+            .peers
+            .get(&peer)
+            .is_some_and(|state| state.revealed.contains(&piece));
+    }
+
     #[cfg(test)]
     pub(super) fn peer_connected(&mut self, peer: SocketAddr) -> Option<u32> {
         return self.peer_connected_filtered(peer, |_, _| false);
@@ -200,6 +216,7 @@ impl SuperseedState {
         state.owner = Some(peer);
         state.possessed = false;
         peer_state.advertised = Some(next_piece);
+        peer_state.revealed.insert(next_piece);
 
         return Some(next_piece);
     }
@@ -529,6 +546,55 @@ mod tests {
         assert!(!state.can_upload(first, 4));
         assert!(!state.can_upload(first, u32::MAX));
         assert_invariants(&state, 4, 2);
+    }
+
+    #[test]
+    fn revealed_to_tracks_only_pieces_advertised_to_that_connection() {
+        let mut state = SuperseedState::new(4);
+        let first = peer(10001);
+        let second = peer(10002);
+        let unknown = peer(10003);
+
+        assert!(!state.revealed_to(first, 0));
+        assert_eq!(state.peer_connected(first), Some(0));
+        assert_eq!(state.peer_connected(second), Some(1));
+        for piece in 0..4 {
+            assert_eq!(state.revealed_to(first, piece), piece == 0);
+            assert_eq!(state.revealed_to(second, piece), piece == 1);
+            assert!(!state.revealed_to(unknown, piece));
+        }
+        assert!(!state.revealed_to(first, 4));
+        assert!(!state.revealed_to(first, u32::MAX));
+
+        // Possession does not un-reveal the piece.
+        assert!(state.peer_have(first, 0).is_empty());
+        assert!(state.revealed_to(first, 0));
+
+        // A duplicate connect does not reveal anything new.
+        assert_eq!(state.peer_connected(first), Some(0));
+        assert!(!state.revealed_to(first, 2));
+        assert_invariants(&state, 4, 2);
+    }
+
+    #[test]
+    fn revealed_to_survives_redistribution_but_not_disconnect() {
+        let mut state = SuperseedState::new(3);
+        let owner = peer(10001);
+        let witness = peer(10002);
+
+        assert_eq!(state.peer_connected(owner), Some(0));
+        assert_eq!(state.peer_connected(witness), Some(1));
+        // Another peer proves piece 0 is spread, so the owner advances to piece 2.
+        assert_eq!(state.peer_have(witness, 0), vec![(owner, 2)]);
+        assert_eq!(state.advertised_piece(owner), Some(2));
+        assert!(state.revealed_to(owner, 0));
+        assert!(state.revealed_to(owner, 2));
+        assert!(!state.revealed_to(owner, 1));
+        assert!(!state.revealed_to(witness, 0));
+
+        state.peer_disconnected(owner);
+        assert!(!state.revealed_to(owner, 0));
+        assert!(!state.revealed_to(owner, 2));
     }
 
     #[test]

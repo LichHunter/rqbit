@@ -1061,6 +1061,75 @@ async fn run_old_advertised_piece(fast: bool) -> Result<()> {
     return seed.finish(result).await;
 }
 
+async fn probe_unrevealed(
+    leecher: &mut RawLeecher,
+    piece: u32,
+    begin: u32,
+    length: u32,
+) -> Result<()> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&piece.to_be_bytes());
+    payload.extend_from_slice(&begin.to_be_bytes());
+    payload.extend_from_slice(&length.to_be_bytes());
+    leecher.socket.write_all(&wire_message(6, &payload)).await?;
+    let fast = leecher.fast;
+    let deadline = Instant::now() + if fast { PEER_DEADLINE } else { SILENCE };
+    loop {
+        let frame = match timeout_at(deadline, leecher.frame()).await {
+            Err(_) => {
+                ensure!(!fast, "no reject for a request of an unrevealed piece");
+                return Ok(());
+            }
+            Ok(frame) => frame?.context("seed disconnected over an unrevealed request")?,
+        };
+        match frame.first().copied() {
+            Some(7) => bail!("seed uploaded an unrevealed piece: {piece}/{begin}/{length}"),
+            Some(16) => {
+                ensure!(fast, "reject without Fast negotiation");
+                ensure!(
+                    frame[1..] == payload[..],
+                    "reject does not echo the request"
+                );
+                return Ok(());
+            }
+            _ => leecher.observe(&frame)?,
+        }
+    }
+}
+
+async fn unrevealed_request_transfer(seed: &Seed, fast: bool) -> Result<()> {
+    let mut leecher = RawLeecher::connect(seed, 131, fast, true).await?;
+    ensure!(leecher.next_advertisement().await? == 0);
+    let mut other = RawLeecher::connect(seed, 132, fast, true).await?;
+    ensure!(other.next_advertisement().await? == 1);
+    tokio::try_join!(leecher.quiet(), other.quiet())?;
+    while !leecher.unchoked {
+        let frame = leecher
+            .frame()
+            .await?
+            .context("seed closed before unchoking")?;
+        leecher.observe(&frame)?;
+    }
+
+    // Piece 1 was revealed to another peer only, piece 3 to nobody.
+    probe_unrevealed(&mut leecher, 1, 0, PIECE_LENGTH as u32).await?;
+    probe_unrevealed(&mut leecher, 3, 0, 1000).await?;
+    probe_unrevealed(&mut leecher, 3, 100, 50).await?;
+    // The connection is still usable and still serves the revealed piece.
+    leecher.fetch(&seed.fixture, 0).await?;
+    other.fetch(&seed.fixture, 1).await?;
+    return Ok(());
+}
+
+async fn run_unrevealed_request(fast: bool) -> Result<()> {
+    let seed = Seed::new(4, true, fast).await?;
+    let result = timeout(SCENARIO_DEADLINE, unrevealed_request_transfer(&seed, fast))
+        .await
+        .context("unrevealed request scenario exceeded its deadline")
+        .and_then(|result| result);
+    return seed.finish(result).await;
+}
+
 async fn delayed_interest_transfer(seed: &Seed, fast: bool) -> Result<()> {
     let mut leecher = RawLeecher::connect_with_options(
         seed,
@@ -1327,6 +1396,16 @@ async fn legacy_superseed_serves_old_advertised_piece_after_advancing_grant() ->
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fast_superseed_serves_old_advertised_piece_after_advancing_grant() -> Result<()> {
     return run_old_advertised_piece(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_superseed_ignores_requests_for_unrevealed_pieces() -> Result<()> {
+    return run_unrevealed_request(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_superseed_rejects_requests_for_unrevealed_pieces() -> Result<()> {
+    return run_unrevealed_request(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

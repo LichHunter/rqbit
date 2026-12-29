@@ -66,7 +66,7 @@ use clone_to_owned::CloneToOwned;
 use librqbit_core::{
     constants::CHUNK_SIZE,
     hash_id::Id20,
-    lengths::{ChunkInfo, Lengths, ValidPieceIndex},
+    lengths::{ChunkInfo, Lengths, UploadRange, UploadRangeError, ValidPieceIndex},
     peer_priority::canonical_priority,
     spawn_utils::spawn_with_cancel,
     speed_estimator::SpeedEstimator,
@@ -218,7 +218,7 @@ pub struct TorrentStateLive {
 
     ratelimit_upload_tx: tokio::sync::mpsc::UnboundedSender<(
         tokio::sync::mpsc::UnboundedSender<WriterRequest>,
-        ChunkInfo,
+        UploadRange,
         UploadRequestToken,
     )>,
     ratelimits: Limits,
@@ -269,7 +269,7 @@ impl TorrentStateLive {
 
         let (ratelimit_upload_tx, ratelimit_upload_rx) = tokio::sync::mpsc::unbounded_channel::<(
             tokio::sync::mpsc::UnboundedSender<WriterRequest>,
-            ChunkInfo,
+            UploadRange,
             UploadRequestToken,
         )>();
         let ratelimits = Limits::new(paused.shared.options.ratelimits);
@@ -483,7 +483,7 @@ impl TorrentStateLive {
         self: Arc<Self>,
         mut rx: tokio::sync::mpsc::UnboundedReceiver<(
             tokio::sync::mpsc::UnboundedSender<WriterRequest>,
-            ChunkInfo,
+            UploadRange,
             UploadRequestToken,
         )>,
     ) -> crate::Result<()> {
@@ -1796,7 +1796,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             &message,
             Message::Bitfield(_) | Message::HaveAll | Message::HaveNone
         );
-        let first = !self.first_message_received.swap(true, Ordering::Relaxed);
+        // Keep-alives carry no information and may precede the availability
+        // message, so they never count as the first message.
+        let first = !matches!(&message, Message::KeepAlive)
+            && !self.first_message_received.swap(true, Ordering::Relaxed);
         if fast {
             anyhow::ensure!(
                 availability == first,
@@ -1813,6 +1816,11 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                         | Message::RejectRequest(_)
                 ),
                 "Fast message received without negotiation"
+            );
+            // BEP 3: a bitfield may only be sent immediately after the handshake.
+            anyhow::ensure!(
+                first || !matches!(&message, Message::Bitfield(_)),
+                "bitfield received after the first message"
             );
             if first && !availability {
                 self.on_bitfield(ByteBufOwned::from(vec![
@@ -1860,7 +1868,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             Message::KeepAlive => {
                 trace!("keepalive received");
             }
-            Message::Have(h) => self.on_have(h),
+            Message::Have(h) => self.on_have(h).context("on_have")?,
             Message::NotInterested => {
                 self.state.peers.mark_peer_interested(self.addr, false);
             }
@@ -2059,7 +2067,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
-    fn read_chunk(&self, chunk: &ChunkInfo, buf: &mut [u8]) -> anyhow::Result<()> {
+    fn read_chunk(&self, chunk: &UploadRange, buf: &mut [u8]) -> anyhow::Result<()> {
         self.state.file_ops().read_chunk(self.addr, chunk, buf)
     }
 
@@ -2482,35 +2490,55 @@ impl PeerHandler {
             anyhow::bail!("upload disabled, but peer requested a piece")
         }
 
-        let piece_index = match self.state.lengths.validate_piece_index(request.index) {
-            Some(p) => p,
-            None => {
-                anyhow::bail!(
-                    "received {:?}, but it is not a valid chunk request (piece index is invalid). Ignoring.",
-                    request
-                );
+        let range = self
+            .state
+            .lengths
+            .upload_range(request.index, request.begin, request.length);
+        let range = match range {
+            Ok(range) => range,
+            // BEP 3: close connections which request an amount greater than 16 KiB.
+            // Dropped regardless of Fast, as BEP 6 does not relax this.
+            Err(error @ UploadRangeError::TooLarge(_)) => {
+                anyhow::bail!("received {:?}: {}", request, error);
+            }
+            Err(error) => {
+                if fast {
+                    debug!(?request, %error, "rejecting invalid upload request");
+                    self.tx
+                        .send(WriterRequest::Message(Message::RejectRequest(request)))?;
+                    return Ok(());
+                }
+                anyhow::bail!("received {:?}: {}", request, error);
             }
         };
 
-        let chunk_info = match self.state.lengths.chunk_info_from_received_data(
-            piece_index,
-            request.begin,
-            request.length,
-        ) {
-            Some(d) => d,
-            None => {
-                anyhow::bail!(
-                    "received {:?}, but it is not a valid chunk request (chunk data is invalid). Ignoring.",
-                    request
+        if self.state.shared.options.super_seeding {
+            let revealed = self
+                .state
+                .superseed
+                .lock()
+                .as_ref()
+                .is_some_and(|state| state.revealed_to(self.addr, range.piece_index.get()));
+            if !revealed {
+                // The peer may know about the piece from other peers' HAVEs, so
+                // this is not a protocol violation.
+                debug!(
+                    ?request,
+                    "refusing request for a piece not revealed to the peer"
                 );
+                if fast {
+                    self.tx
+                        .send(WriterRequest::Message(Message::RejectRequest(request)))?;
+                }
+                return Ok(());
             }
-        };
+        }
 
         if !self
             .state
-            .lock_read("is_chunk_ready_to_upload")
+            .lock_read("is_piece_ready_to_upload")
             .get_chunks()?
-            .is_chunk_ready_to_upload(&chunk_info)
+            .is_piece_ready_to_upload(range.piece_index)
         {
             if fast {
                 self.tx
@@ -2518,22 +2546,24 @@ impl PeerHandler {
                 return Ok(());
             }
             anyhow::bail!(
-                "got request for a chunk that is not ready to upload. chunk {:?}",
-                &chunk_info
+                "got request for a range that is not ready to upload. range {:?}",
+                range
             );
         }
 
         let token = UploadRequestToken::new(&self.cancel_token);
-        self.pending_uploads
-            .lock()
-            .register(chunk_info, token.clone());
+        self.pending_uploads.lock().register(range, token.clone());
         self.state
             .ratelimit_upload_tx
-            .send((self.tx.clone(), chunk_info, token))?;
+            .send((self.tx.clone(), range, token))?;
         return Ok(());
     }
 
-    fn on_have(&self, have: u32) {
+    fn on_have(&self, have: u32) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.state.lengths.validate_piece_index(have).is_some(),
+            "received have {have} out of range"
+        );
         self.lock_flow_control("have clears rejection")
             .rejected_pieces
             .remove(&have);
@@ -2545,19 +2575,9 @@ impl PeerHandler {
                 if live.bitfield.is_empty() {
                     live.bitfield = make_piece_bitfield(&self.state.lengths);
                 }
-                match live.bitfield.get_mut(have as usize) {
-                    Some(mut v) => *v = true,
-                    None => {
-                        warn!(
-                            id = self.state.shared.id,
-                            info_hash = ?self.state.shared.info_hash,
-                            addr = ?self.addr,
-                            "received have {} out of range",
-                            have
-                        );
-                        return;
-                    }
-                };
+                if let Some(mut v) = live.bitfield.get_mut(have as usize) {
+                    *v = true;
+                }
                 trace!("updated bitfield with have={}", have);
                 if let Some(true) = live
                     .bitfield
@@ -2585,6 +2605,7 @@ impl PeerHandler {
         self.state.send_superseed_advertisements(advertisements);
         self.notify_request_slots_changed();
         self.state.new_pieces_notify.notify_waiters();
+        return Ok(());
     }
 
     fn release_piece_if_idle(&self, piece: ValidPieceIndex) {

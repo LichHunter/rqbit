@@ -6,7 +6,7 @@ use bytes::Bytes;
 use librqbit_core::{
     constants::CHUNK_SIZE,
     hash_id::Id20,
-    lengths::{ChunkInfo, last_element_size},
+    lengths::{UploadRange, last_element_size},
     torrent_metainfo::TorrentMetaV1Info,
 };
 use parking_lot::{Mutex, RwLock};
@@ -241,7 +241,7 @@ impl PeerConnectionHandler for Handler {
 
     fn on_uploaded_bytes(&self, _bytes: u32) {}
 
-    fn read_chunk(&self, _chunk: &ChunkInfo, _buf: &mut [u8]) -> anyhow::Result<()> {
+    fn read_chunk(&self, _chunk: &UploadRange, _buf: &mut [u8]) -> anyhow::Result<()> {
         anyhow::bail!("the peer is not supposed to be requesting chunks")
     }
 
