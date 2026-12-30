@@ -1443,8 +1443,8 @@ mod tests {
     ];
 
     /// `pieces root` and piece layer (hex) of the files above (with a piece length of 32768,
-    /// which is also what `v2_tree` uses), computed by `docs/specs/bep_0052_torrent_creator.py`
-    /// over files with this content.
+    /// which is also what `v2_tree` uses), computed by the BEP 52 reference torrent creator from
+    /// bittorrent.org over files with this content.
     fn reference(name: &str) -> (Option<&'static str>, Option<&'static str>) {
         return match name {
             "a.bin" => (

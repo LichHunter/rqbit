@@ -451,7 +451,7 @@ mod tests {
     use super::*;
 
     /// Deterministic file content that the test vectors below were generated from (the
-    /// reference creator in `docs/specs/bep_0052_torrent_creator.py`, run over files holding
+    /// BEP 52 reference torrent creator from bittorrent.org, run over files holding
     /// this content).
     fn content(len: usize) -> Vec<u8> {
         return (0..len)
@@ -586,7 +586,8 @@ mod tests {
 
     /// `(content length, piece length, pieces root, SHA-256 of the concatenated piece layer
     /// or None when the file has no layer)`, from the reference creator
-    /// (`docs/specs/bep_0052_torrent_creator.py`) run over files holding [`content`].
+    /// (the BEP 52 reference torrent creator from bittorrent.org) run over files holding
+    /// [`content`].
     const REFERENCE_VECTORS: &[(usize, u64, &str, Option<&str>)] = &[
         // One byte: a single short leaf.
         (
