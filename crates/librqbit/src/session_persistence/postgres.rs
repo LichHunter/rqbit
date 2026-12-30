@@ -92,6 +92,37 @@ impl PostgresSessionStorage {
 
         Ok(Self { pool })
     }
+
+    /// Inserts the torrent, or, when `id` already exists, replaces only its `.torrent` bytes
+    /// (they change when a BEP 52 torrent fetches its missing piece layers).
+    async fn store_row(&self, id: TorrentId, torrent: &SerializedTorrent) -> anyhow::Result<()> {
+        let q = "INSERT INTO torrents (id, info_hash, info_hash_v2, torrent_bytes, trackers, output_folder, only_files, is_paused)
+        VALUES($1, $2, $3, $4, $5, $6, $7, $8)
+        ON CONFLICT(id) DO UPDATE SET torrent_bytes = EXCLUDED.torrent_bytes";
+        sqlx::query(q)
+            .bind::<i32>(id.try_into()?)
+            .bind(&torrent.info_hash.0[..])
+            .bind(torrent.info_hash_v2.map(|v2| v2.0.to_vec()))
+            .bind(torrent.torrent_bytes.as_ref())
+            .bind(torrent.trackers.iter().cloned().collect::<Vec<_>>())
+            .bind(
+                torrent
+                    .output_folder
+                    .to_str()
+                    .context("output_folder")?
+                    .to_owned(),
+            )
+            .bind(torrent.only_files.as_ref().map(|o| {
+                o.iter()
+                    .filter_map(|o| (*o).try_into().ok())
+                    .collect::<Vec<i32>>()
+            }))
+            .bind(torrent.is_paused)
+            .execute(&self.pool)
+            .await
+            .context("error executing INSERT INTO torrents")?;
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -111,41 +142,21 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .as_ref()
             .map(|i| i.torrent_bytes.clone())
             .unwrap_or_default();
-        let q = "INSERT INTO torrents (id, info_hash, info_hash_v2, torrent_bytes, trackers, output_folder, only_files, is_paused)
-        VALUES($1, $2, $3, $4, $5, $6, $7, $8)
-        ON CONFLICT(id) DO UPDATE SET torrent_bytes = EXCLUDED.torrent_bytes";
-        sqlx::query(q)
-            .bind::<i32>(id.try_into()?)
-            .bind(&torrent.info_hash().0[..])
-            .bind(torrent.info_hashes().v2().map(|v2| v2.0.to_vec()))
-            .bind(torrent_bytes.as_ref())
-            .bind(
-                torrent
-                    .shared()
-                    .trackers
-                    .iter()
-                    .map(|t| t.to_string())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(
-                torrent
-                    .shared()
-                    .options
-                    .output_folder
-                    .to_str()
-                    .context("output_folder")?
-                    .to_owned(),
-            )
-            .bind(torrent.only_files().map(|o| {
-                o.into_iter()
-                    .filter_map(|o| o.try_into().ok())
-                    .collect::<Vec<i32>>()
-            }))
-            .bind(torrent.is_paused())
-            .execute(&self.pool)
-            .await
-            .context("error executing INSERT INTO torrents")?;
-        Ok(())
+        let row = SerializedTorrent {
+            info_hash: torrent.info_hash(),
+            info_hash_v2: torrent.info_hashes().v2(),
+            torrent_bytes,
+            trackers: torrent
+                .shared()
+                .trackers
+                .iter()
+                .map(|t| t.to_string())
+                .collect(),
+            output_folder: torrent.shared().options.output_folder.clone(),
+            only_files: torrent.only_files(),
+            is_paused: torrent.is_paused(),
+        };
+        self.store_row(id, &row).await
     }
 
     async fn delete(&self, id: TorrentId) -> anyhow::Result<()> {
@@ -158,7 +169,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
     }
 
     async fn get(&self, id: TorrentId) -> anyhow::Result<SerializedTorrent> {
-        let row = sqlx::query_as::<_, TorrentsTableRecord>("SELECT * FROM torrents WHERE id = ?")
+        let row = sqlx::query_as::<_, TorrentsTableRecord>("SELECT * FROM torrents WHERE id = $1")
             .bind::<i32>(id.try_into()?)
             .fetch_one(&self.pool)
             .await
@@ -373,5 +384,241 @@ impl BitVFactory for PostgresSessionStorage {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashSet,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    use bytes::Bytes;
+    use futures::TryStreamExt;
+    use sqlx::{Connection, PgConnection};
+
+    use super::*;
+
+    /// A server for these tests, e.g. `postgres://user@127.0.0.1:5432/postgres?sslmode=disable`.
+    /// Every test creates and drops its own database on it. When unset the tests do nothing.
+    const URL_ENV: &str = "RQBIT_TEST_POSTGRES_URL";
+
+    static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
+
+    struct TestDb {
+        server_url: String,
+        name: String,
+        storage: PostgresSessionStorage,
+    }
+
+    impl TestDb {
+        async fn create() -> Option<Self> {
+            let Ok(server_url) = std::env::var(URL_ENV) else {
+                eprintln!("{URL_ENV} is not set: skipping the Postgres test");
+                return None;
+            };
+            let name = format!(
+                "rqbit_test_{}_{}",
+                std::process::id(),
+                NEXT_DB.fetch_add(1, Ordering::Relaxed)
+            );
+            let mut admin = PgConnection::connect(&server_url).await.unwrap();
+            sqlx::query(&format!("CREATE DATABASE {name}"))
+                .execute(&mut admin)
+                .await
+                .unwrap();
+            let mut url = url::Url::parse(&server_url).unwrap();
+            url.set_path(&format!("/{name}"));
+            let storage = PostgresSessionStorage::new(url.as_str()).await.unwrap();
+            Some(Self {
+                server_url,
+                name,
+                storage,
+            })
+        }
+
+        async fn drop_database(self) {
+            self.storage.pool.close().await;
+            let mut admin = PgConnection::connect(&self.server_url).await.unwrap();
+            sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
+                .execute(&mut admin)
+                .await
+                .unwrap();
+        }
+    }
+
+    fn id20(byte: u8) -> Id20 {
+        Id20::from_bytes(&[byte; 20]).unwrap()
+    }
+
+    fn v1_torrent(byte: u8) -> SerializedTorrent {
+        SerializedTorrent {
+            info_hash: id20(byte),
+            info_hash_v2: None,
+            torrent_bytes: Bytes::from_static(b"original torrent bytes"),
+            trackers: HashSet::from(["http://tracker.example/announce".to_owned()]),
+            output_folder: PathBuf::from("/downloads/x"),
+            only_files: Some(vec![0, 2]),
+            is_paused: true,
+        }
+    }
+
+    fn hybrid_torrent(byte: u8) -> SerializedTorrent {
+        SerializedTorrent {
+            info_hash_v2: Some(Id32::from_bytes(&[byte; 32]).unwrap()),
+            only_files: None,
+            is_paused: false,
+            ..v1_torrent(byte)
+        }
+    }
+
+    fn assert_same(actual: &SerializedTorrent, expected: &SerializedTorrent) {
+        assert_eq!(actual.info_hash, expected.info_hash);
+        assert_eq!(actual.info_hash_v2, expected.info_hash_v2);
+        assert_eq!(actual.torrent_bytes, expected.torrent_bytes);
+        assert_eq!(actual.trackers, expected.trackers);
+        assert_eq!(actual.output_folder, expected.output_folder);
+        assert_eq!(actual.only_files, expected.only_files);
+        assert_eq!(actual.is_paused, expected.is_paused);
+    }
+
+    async fn loaded_bitfield(
+        storage: &PostgresSessionStorage,
+        id: TorrentIdOrHash,
+    ) -> Option<Vec<u8>> {
+        let bitfield = storage.load(id).await.unwrap()?;
+        Some(bitfield.as_bytes().to_vec())
+    }
+
+    /// The bitfield flush runs in a spawned task, so wait for the stored value to change.
+    async fn wait_for_bitfield(
+        storage: &PostgresSessionStorage,
+        id: TorrentIdOrHash,
+        expected: Option<Vec<u8>>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while loaded_bitfield(storage, id).await != expected {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("bitfield never became {expected:?}"));
+    }
+
+    #[tokio::test]
+    async fn stored_torrents_are_returned_by_get_and_stream_all() {
+        let Some(db) = TestDb::create().await else {
+            return;
+        };
+        let (v1, hybrid) = (v1_torrent(1), hybrid_torrent(2));
+        db.storage.store_row(1, &v1).await.unwrap();
+        db.storage.store_row(2, &hybrid).await.unwrap();
+
+        assert_same(&db.storage.get(1).await.unwrap(), &v1);
+        assert_same(&db.storage.get(2).await.unwrap(), &hybrid);
+
+        let mut all: Vec<_> = db
+            .storage
+            .stream_all()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        all.sort_by_key(|(id, _)| *id);
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].0, all[1].0), (1, 2));
+        assert_same(&all[0].1, &v1);
+        assert_same(&all[1].1, &hybrid);
+        db.drop_database().await;
+    }
+
+    #[tokio::test]
+    async fn get_of_an_unknown_id_is_an_error() {
+        let Some(db) = TestDb::create().await else {
+            return;
+        };
+        assert!(db.storage.get(404).await.is_err());
+        db.drop_database().await;
+    }
+
+    #[tokio::test]
+    async fn storing_again_replaces_only_the_torrent_bytes() {
+        let Some(db) = TestDb::create().await else {
+            return;
+        };
+        let original = v1_torrent(1);
+        db.storage.store_row(1, &original).await.unwrap();
+
+        let updated = SerializedTorrent {
+            torrent_bytes: Bytes::from_static(b"bytes with the fetched piece layers"),
+            trackers: HashSet::new(),
+            only_files: None,
+            is_paused: false,
+            ..original.clone()
+        };
+        db.storage.store_row(1, &updated).await.unwrap();
+
+        let expected = SerializedTorrent {
+            torrent_bytes: updated.torrent_bytes.clone(),
+            ..original
+        };
+        assert_same(&db.storage.get(1).await.unwrap(), &expected);
+        db.drop_database().await;
+    }
+
+    #[tokio::test]
+    async fn delete_removes_only_that_torrent() {
+        let Some(db) = TestDb::create().await else {
+            return;
+        };
+        db.storage.store_row(1, &v1_torrent(1)).await.unwrap();
+        db.storage.store_row(2, &v1_torrent(2)).await.unwrap();
+        db.storage.delete(1).await.unwrap();
+
+        assert!(db.storage.get(1).await.is_err());
+        assert_same(&db.storage.get(2).await.unwrap(), &v1_torrent(2));
+        db.drop_database().await;
+    }
+
+    #[tokio::test]
+    async fn next_id_never_repeats() {
+        let Some(db) = TestDb::create().await else {
+            return;
+        };
+        let first = db.storage.next_id().await.unwrap();
+        let second = db.storage.next_id().await.unwrap();
+        assert!(second > first);
+        db.drop_database().await;
+    }
+
+    #[tokio::test]
+    async fn bitfield_is_stored_loaded_by_each_identity_and_cleared() {
+        let Some(db) = TestDb::create().await else {
+            return;
+        };
+        let hybrid = hybrid_torrent(7);
+        db.storage.store_row(1, &hybrid).await.unwrap();
+        let by_id = TorrentIdOrHash::Id(1);
+        let by_hash = TorrentIdOrHash::Hash(hybrid.info_hash);
+        let by_hash_v2 = TorrentIdOrHash::HashV2(hybrid.info_hash_v2.unwrap());
+
+        assert_eq!(loaded_bitfield(&db.storage, by_id).await, None);
+        db.storage
+            .store_initial_check(by_id, BF::from_boxed_slice(vec![0b1010_0000].into()))
+            .await
+            .unwrap();
+        for id in [by_id, by_hash, by_hash_v2] {
+            wait_for_bitfield(&db.storage, id, Some(vec![0b1010_0000])).await;
+        }
+
+        db.storage.clear(by_hash_v2).await.unwrap();
+        for id in [by_id, by_hash, by_hash_v2] {
+            assert_eq!(loaded_bitfield(&db.storage, id).await, None);
+        }
+        db.drop_database().await;
     }
 }
