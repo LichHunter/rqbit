@@ -3,6 +3,8 @@
 #[path = "protocol_interop/bep52.rs"]
 mod bep52;
 mod common;
+#[path = "protocol_interop/utp_proxy.rs"]
+mod utp_proxy;
 
 use std::{
     collections::BTreeSet,
@@ -118,8 +120,18 @@ impl Oracle {
         peer: SocketAddr,
         options: OracleOptions,
     ) -> Result<Self> {
+        return Self::start_by_hashes_on(root, "tcp", peer, options).await;
+    }
+
+    /// `start_by_hashes` over `transport` (`tcp` or `utp`).
+    async fn start_by_hashes_on(
+        root: &Path,
+        transport: &str,
+        peer: SocketAddr,
+        options: OracleOptions,
+    ) -> Result<Self> {
         ensure!(options.info_hash_v1.is_some() || options.info_hash_v2.is_some());
-        return Self::start_source(None, root, "download", "tcp", Some(peer), options).await;
+        return Self::start_source(None, root, "download", transport, Some(peer), options).await;
     }
 
     async fn start_source(
@@ -185,6 +197,7 @@ impl Oracle {
         for bootstrap in &options.dht_bootstrap {
             command.arg("--dht-bootstrap").arg(bootstrap.to_string());
         }
+
         let mut child = command
             .spawn()
             .context("could not start pinned libtorrent oracle")?;
@@ -295,7 +308,13 @@ impl Oracle {
         return Ok(());
     }
 
-    async fn shutdown(mut self) -> Result<()> {
+    async fn shutdown(self) -> Result<()> {
+        return self.shutdown_within(Duration::from_secs(5)).await;
+    }
+
+    /// `shutdown`, for a session that has trackers to say goodbye to: libtorrent waits for them
+    /// (up to its `stop_tracker_timeout` of 5 s) before it exits.
+    async fn shutdown_within(mut self, limit: Duration) -> Result<()> {
         self.input
             .write_all(b"{\"stop\":true}\n")
             .await
@@ -304,7 +323,7 @@ impl Oracle {
             .flush()
             .await
             .context("flush oracle stop command")?;
-        let status = timeout(Duration::from_secs(5), self.child.wait())
+        let status = timeout(limit, self.child.wait())
             .await
             .context("oracle shutdown timed out")??;
         ensure!(status.success(), "oracle failed: {status}");
@@ -2201,7 +2220,22 @@ impl Drop for OracleDhtRoot {
 struct DhtOnlyOracleSession(Arc<Session>);
 
 impl DhtOnlyOracleSession {
+    /// The port of the listener is reserved by binding and releasing it, so another process may
+    /// take it in between (the jobs run concurrently): try again a few times.
     async fn new(root: &Path, bootstrap: SocketAddr) -> Result<Self> {
+        let mut attempt = 1;
+        loop {
+            match Self::try_new(root, bootstrap).await {
+                Err(error) if attempt < 5 => {
+                    eprintln!("DHT-only session, attempt {attempt}: {error:#}");
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn try_new(root: &Path, bootstrap: SocketAddr) -> Result<Self> {
         let reservation = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let listen_addr = reservation.local_addr()?;
         drop(reservation);

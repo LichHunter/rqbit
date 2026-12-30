@@ -36,6 +36,7 @@ use super::{
     Oracle, OracleOptions, RecordedDirection, RecordedWire, WireSource, assert_empty_or_absent,
     common::{DEADLINE, LocalSession, completed},
     record_direction,
+    utp_proxy::UtpProxy,
 };
 
 const NAME: &str = "bep52set";
@@ -566,6 +567,57 @@ fn link_answered_v2(link: &RecordedWire, v2: [u8; 20]) -> Result<bool> {
 // Scenario 1 and 3: transfers from a .torrent, hybrid upgrade
 // -------------------------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transport {
+    Tcp,
+    Utp,
+}
+
+impl Transport {
+    fn mode(self) -> ListenerMode {
+        return match self {
+            Self::Tcp => ListenerMode::TcpOnly,
+            Self::Utp => ListenerMode::UtpOnly,
+        };
+    }
+
+    fn oracle_name(self) -> &'static str {
+        return match self {
+            Self::Tcp => "tcp",
+            Self::Utp => "utp",
+        };
+    }
+}
+
+/// A recording relay in front of a peer, on either transport.
+enum Proxy {
+    Tcp(LinkProxy),
+    Utp(UtpProxy),
+}
+
+impl Proxy {
+    async fn start(transport: Transport, target: SocketAddr, client: WireSource) -> Result<Self> {
+        return Ok(match transport {
+            Transport::Tcp => Self::Tcp(LinkProxy::start(target, client).await?),
+            Transport::Utp => Self::Utp(UtpProxy::start(target, client).await?),
+        });
+    }
+
+    fn address(&self) -> SocketAddr {
+        return match self {
+            Self::Tcp(proxy) => proxy.address,
+            Self::Utp(proxy) => proxy.address(),
+        };
+    }
+
+    fn links(&self) -> Result<Vec<RecordedWire>> {
+        return match self {
+            Self::Tcp(proxy) => Ok(proxy.links()),
+            Self::Utp(proxy) => proxy.links(),
+        };
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Case {
     version: TorrentVersion,
@@ -573,6 +625,7 @@ struct Case {
     rqbit_downloads: bool,
     rqbit_dials: bool,
     fast: bool,
+    transport: Transport,
 }
 
 struct Outcome {
@@ -580,6 +633,9 @@ struct Outcome {
     watch: PeerView,
     made: Made,
     pieces: u32,
+    /// The transfer was too short for the peer snapshots to catch a settled peer: then the links
+    /// on the wire are the evidence, and a peer that was seen still has to be v2.
+    peers_may_be_unseen: bool,
 }
 
 /// Seeds with one implementation and downloads with the other, through a recording proxy.
@@ -599,7 +655,7 @@ async fn transfer(case: Case) -> Result<Outcome> {
     } else {
         "download"
     };
-    let session = LocalSession::new(rqbit_root, ListenerMode::TcpOnly, false).await?;
+    let session = LocalSession::new(rqbit_root, case.transport.mode(), false).await?;
     let torrent = || return AddTorrent::from_bytes(made.bytes.clone());
     let options = |peers: Option<Vec<SocketAddr>>| {
         return AddTorrentOptions {
@@ -618,33 +674,36 @@ async fn transfer(case: Case) -> Result<Outcome> {
         };
     };
 
-    let (mut oracle, proxy, handle) = if case.rqbit_dials {
+    let (mut oracle, proxy, handle, watch) = if case.rqbit_dials {
         // The oracle listens first (a seed after its check, a downloader at once).
         let oracle = Oracle::start_with_options(
             &made.file,
             oracle_root,
             oracle_mode,
-            "tcp",
+            case.transport.oracle_name(),
             None,
             oracle_options(),
         )
         .await?;
-        let proxy = LinkProxy::start(oracle.address, WireSource::Rqbit).await?;
-        let handle = add(&session, torrent(), options(Some(vec![proxy.address]))).await?;
-        (oracle, proxy, handle)
+        let proxy = Proxy::start(case.transport, oracle.address, WireSource::Rqbit).await?;
+        let handle = add(&session, torrent(), options(Some(vec![proxy.address()]))).await?;
+        let watch = PeerWatch::start(handle.clone());
+        (oracle, proxy, handle, watch)
     } else {
         let handle = add(&session, torrent(), options(None)).await?;
-        let proxy = LinkProxy::start(rqbit_listener, WireSource::Oracle).await?;
+        // Watching has to start before the other side connects.
+        let watch = PeerWatch::start(handle.clone());
+        let proxy = Proxy::start(case.transport, rqbit_listener, WireSource::Oracle).await?;
         let oracle = Oracle::start_with_options(
             &made.file,
             oracle_root,
             oracle_mode,
-            "tcp",
-            Some(proxy.address),
+            case.transport.oracle_name(),
+            Some(proxy.address()),
             oracle_options(),
         )
         .await?;
-        (oracle, proxy, handle)
+        (oracle, proxy, handle, watch)
     };
     ensure!(
         oracle.info_hashes == made.hex,
@@ -652,7 +711,6 @@ async fn transfer(case: Case) -> Result<Outcome> {
         oracle.info_hashes,
         made.hex
     );
-    let watch = PeerWatch::start(handle.clone());
     if case.rqbit_downloads {
         completed(&handle).await?;
     } else {
@@ -674,10 +732,11 @@ async fn transfer(case: Case) -> Result<Outcome> {
     // Let the last messages cross, then stop.
     sleep(Duration::from_millis(100)).await;
     let outcome = Outcome {
-        links: proxy.links(),
+        links: proxy.links()?,
         watch: watch.seen(),
         made,
         pieces,
+        peers_may_be_unseen: false,
     };
     oracle.shutdown().await?;
     session.shutdown().await?;
@@ -685,6 +744,11 @@ async fn transfer(case: Case) -> Result<Outcome> {
 }
 
 impl Outcome {
+    fn peers_are_v2(&self) -> bool {
+        return self.watch.all_v2()
+            || (self.peers_may_be_unseen && self.watch.last.is_empty() && !self.watch.regressed);
+    }
+
     /// Handshake and connection evidence common to every transfer of `version`.
     fn assert_connection(&self, case: Case) -> Result<()> {
         let describe = summary(&self.links);
@@ -707,7 +771,7 @@ impl Outcome {
                     );
                 }
                 ensure!(
-                    self.watch.all_v2(),
+                    self.peers_are_v2(),
                     "rqbit saw a connection that was not v2: {:?}; {describe}",
                     self.watch
                 );
@@ -738,7 +802,7 @@ impl Outcome {
                     );
                 }
                 ensure!(
-                    self.watch.all_v2(),
+                    self.peers_are_v2(),
                     "rqbit's peers were not all v2 connections: {:?}; {describe}",
                     self.watch
                 );
@@ -776,6 +840,7 @@ macro_rules! transfer_tests {
                     rqbit_downloads: $down,
                     rqbit_dials: $dial,
                     fast: $fast,
+                    transport: Transport::Tcp,
                 };
                 let outcome = transfer(case).await?;
                 eprintln!("{case:?}: {}; watch={:?}", summary(&outcome.links), outcome.watch);
@@ -917,6 +982,7 @@ macro_rules! fast_tests {
                     rqbit_downloads: $down,
                     rqbit_dials: $dial,
                     fast: true,
+                    transport: Transport::Tcp,
                 };
                 let outcome = transfer(case).await?;
                 outcome.assert_connection(case)?;
@@ -949,7 +1015,11 @@ enum Magnet {
 }
 
 /// rqbit adds a magnet and gets the metadata, and for v2 the piece layers, from libtorrent.
-async fn rqbit_resolves_from_libtorrent(version: TorrentVersion, magnet: Magnet) -> Result<()> {
+async fn rqbit_resolves_from_libtorrent(
+    version: TorrentVersion,
+    magnet: Magnet,
+    transport: Transport,
+) -> Result<()> {
     let root = TempDir::new()?;
     let seed_root = root.path().join("seed");
     let download_root = root.path().join("download");
@@ -959,7 +1029,7 @@ async fn rqbit_resolves_from_libtorrent(version: TorrentVersion, magnet: Magnet)
         &made.file,
         &seed_root,
         "seed",
-        "tcp",
+        transport.oracle_name(),
         None,
         OracleOptions {
             plaintext: true,
@@ -968,7 +1038,7 @@ async fn rqbit_resolves_from_libtorrent(version: TorrentVersion, magnet: Magnet)
     )
     .await?;
     ensure!(oracle.info_hashes == made.hex);
-    let link = LinkProxy::start(oracle.address, WireSource::Rqbit).await?;
+    let link = Proxy::start(transport, oracle.address, WireSource::Rqbit).await?;
     let hashes = hashes_of(&made)?;
     let uri = match magnet {
         Magnet::Btmh => format!(
@@ -980,13 +1050,13 @@ async fn rqbit_resolves_from_libtorrent(version: TorrentVersion, magnet: Magnet)
             hashes.v1().context("no v1 hash")?.as_string()
         ),
     };
-    let session = LocalSession::new(&download_root, ListenerMode::TcpOnly, false).await?;
+    let session = LocalSession::new(&download_root, transport.mode(), false).await?;
     let handle = add(
         &session,
         AddTorrent::from_url(uri),
         AddTorrentOptions {
             disable_trackers: true,
-            initial_peers: Some(vec![link.address]),
+            initial_peers: Some(vec![link.address()]),
             ..Default::default()
         },
     )
@@ -996,10 +1066,10 @@ async fn rqbit_resolves_from_libtorrent(version: TorrentVersion, magnet: Magnet)
     assert_rqbit_view(&handle, &made, version)?;
     verify_dataset(&download_root, None)?;
     sleep(Duration::from_millis(100)).await;
-    let links = link.links();
+    let links = link.links()?;
     let describe = summary(&links);
     eprintln!(
-        "{version:?} {magnet:?} magnet: {describe}; watch={:?}",
+        "{version:?} {magnet:?} magnet over {transport:?}: {describe}; watch={:?}",
         watch.seen()
     );
     // The piece layers came from libtorrent in hash requests and answers, on v2 connections.
@@ -1026,18 +1096,20 @@ async fn rqbit_resolves_from_libtorrent(version: TorrentVersion, magnet: Magnet)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_rqbit_resolves_a_btmh_magnet_from_libtorrent() -> Result<()> {
-    return rqbit_resolves_from_libtorrent(TorrentVersion::V2, Magnet::Btmh).await;
+    return rqbit_resolves_from_libtorrent(TorrentVersion::V2, Magnet::Btmh, Transport::Tcp).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hybrid_rqbit_resolves_a_btmh_magnet_from_libtorrent() -> Result<()> {
-    return rqbit_resolves_from_libtorrent(TorrentVersion::Hybrid, Magnet::Btmh).await;
+    return rqbit_resolves_from_libtorrent(TorrentVersion::Hybrid, Magnet::Btmh, Transport::Tcp)
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hybrid_rqbit_resolves_a_v1_magnet_then_gets_layers_over_an_upgraded_connection()
 -> Result<()> {
-    return rqbit_resolves_from_libtorrent(TorrentVersion::Hybrid, Magnet::Btih).await;
+    return rqbit_resolves_from_libtorrent(TorrentVersion::Hybrid, Magnet::Btih, Transport::Tcp)
+        .await;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1049,12 +1121,16 @@ enum Hashes {
 
 /// libtorrent is given info hashes only. It gets the metadata, and for v2 the piece layers, from
 /// rqbit.
-async fn libtorrent_resolves_from_rqbit(version: TorrentVersion, given: Hashes) -> Result<()> {
+async fn libtorrent_resolves_from_rqbit(
+    version: TorrentVersion,
+    given: Hashes,
+    transport: Transport,
+) -> Result<()> {
     let root = TempDir::new()?;
     let seed_root = root.path().join("seed");
     let download_root = root.path().join("download");
     let made = make(&seed_root, version, Maker::Rqbit, Vec::new()).await?;
-    let session = LocalSession::new(&seed_root, ListenerMode::TcpOnly, false).await?;
+    let session = LocalSession::new(&seed_root, transport.mode(), false).await?;
     let seeded = add(
         &session,
         AddTorrent::from_bytes(made.bytes.clone()),
@@ -1067,7 +1143,8 @@ async fn libtorrent_resolves_from_rqbit(version: TorrentVersion, given: Hashes) 
     .await?;
     completed(&seeded).await?;
     assert_rqbit_view(&seeded, &made, version)?;
-    let link = LinkProxy::start(
+    let link = Proxy::start(
+        transport,
         session.listen_addr().context("no listener")?,
         WireSource::Oracle,
     )
@@ -1078,9 +1155,10 @@ async fn libtorrent_resolves_from_rqbit(version: TorrentVersion, given: Hashes) 
         Hashes::V1Only => (v1, None),
         Hashes::V2Only => (None, v2),
     };
-    let mut oracle = Oracle::start_by_hashes(
+    let mut oracle = Oracle::start_by_hashes_on(
         &download_root,
-        link.address,
+        transport.oracle_name(),
+        link.address(),
         OracleOptions {
             plaintext: true,
             info_hash_v1: v1.clone(),
@@ -1113,9 +1191,9 @@ async fn libtorrent_resolves_from_rqbit(version: TorrentVersion, given: Hashes) 
     ensure!(identity(&result) == made.hex, "{result}");
     verify_dataset(&download_root, None)?;
     sleep(Duration::from_millis(100)).await;
-    let links = link.links();
+    let links = link.links()?;
     let describe = summary(&links);
-    eprintln!("libtorrent by {given:?} hashes of a {version:?}: {describe}");
+    eprintln!("libtorrent by {given:?} hashes of a {version:?} over {transport:?}: {describe}");
     let (rqbit_hashes, _) = counts(&links, ID_HASHES);
     let (_, oracle_requests) = counts(&links, ID_HASH_REQUEST);
     // Piece layers are outside the metadata: libtorrent has to ask for them if it has no v1.
@@ -1133,22 +1211,26 @@ async fn libtorrent_resolves_from_rqbit(version: TorrentVersion, given: Hashes) 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_libtorrent_resolves_from_rqbit_by_its_v2_hash() -> Result<()> {
-    return libtorrent_resolves_from_rqbit(TorrentVersion::V2, Hashes::V2Only).await;
+    return libtorrent_resolves_from_rqbit(TorrentVersion::V2, Hashes::V2Only, Transport::Tcp)
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hybrid_libtorrent_resolves_from_rqbit_by_both_hashes() -> Result<()> {
-    return libtorrent_resolves_from_rqbit(TorrentVersion::Hybrid, Hashes::Both).await;
+    return libtorrent_resolves_from_rqbit(TorrentVersion::Hybrid, Hashes::Both, Transport::Tcp)
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hybrid_libtorrent_resolves_from_rqbit_by_its_v2_hash() -> Result<()> {
-    return libtorrent_resolves_from_rqbit(TorrentVersion::Hybrid, Hashes::V2Only).await;
+    return libtorrent_resolves_from_rqbit(TorrentVersion::Hybrid, Hashes::V2Only, Transport::Tcp)
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hybrid_libtorrent_resolves_from_rqbit_by_its_v1_hash() -> Result<()> {
-    return libtorrent_resolves_from_rqbit(TorrentVersion::Hybrid, Hashes::V1Only).await;
+    return libtorrent_resolves_from_rqbit(TorrentVersion::Hybrid, Hashes::V1Only, Transport::Tcp)
+        .await;
 }
 
 // -------------------------------------------------------------------------------------------
@@ -1490,7 +1572,9 @@ async fn dual_swarm(rqbit_downloads: bool) -> Result<()> {
         ..Default::default()
     };
 
-    let (mut oracle, handle) = if rqbit_downloads {
+    // The watch has to run before the other side connects, or a short transfer is over before it
+    // has seen a peer.
+    let (mut oracle, handle, watch) = if rqbit_downloads {
         // libtorrent seeds and announces first; the tracker then hands it to rqbit.
         let oracle =
             Oracle::start_with_trackers(&made.file, &seed_root, "seed", "tcp", None, true).await?;
@@ -1520,7 +1604,8 @@ async fn dual_swarm(rqbit_downloads: bool) -> Result<()> {
             options,
         )
         .await?;
-        (oracle, handle)
+        let watch = PeerWatch::start(handle.clone());
+        (oracle, handle, watch)
     } else {
         // rqbit seeds and announces first; the tracker then hands it to libtorrent.
         let handle = add(
@@ -1530,6 +1615,7 @@ async fn dual_swarm(rqbit_downloads: bool) -> Result<()> {
         )
         .await?;
         completed(&handle).await?;
+        let watch = PeerWatch::start(handle.clone());
         wait_until("rqbit to announce under both ids", || {
             return announced_ids(&tracker, rqbit_port) == both;
         })
@@ -1538,10 +1624,9 @@ async fn dual_swarm(rqbit_downloads: bool) -> Result<()> {
         let oracle =
             Oracle::start_with_trackers(&made.file, &download_root, "download", "tcp", None, true)
                 .await?;
-        (oracle, handle)
+        (oracle, handle, watch)
     };
     ensure!(oracle.info_hashes == made.hex);
-    let watch = PeerWatch::start(handle.clone());
     if rqbit_downloads {
         completed(&handle).await?;
     } else {
@@ -1590,6 +1675,7 @@ async fn v1_fast_control_allowed_fast_set_of_libtorrent() -> Result<()> {
         rqbit_downloads: true,
         rqbit_dials: true,
         fast: true,
+        transport: Transport::Tcp,
     };
     let outcome = transfer(case).await?;
     outcome.assert_fast(case)?;
@@ -1821,7 +1907,7 @@ async fn oracle_v2_modes_reject_unsafe_and_incompatible_arguments() -> Result<()
         (
             [
                 &hashes_base[..],
-                &["--info-hash-v2", v2.as_str(), "--transport", "utp"],
+                &["--info-hash-v2", v2.as_str(), "--superseed-leecher"],
             ]
             .concat(),
             "--info-hash-v1/--info-hash-v2 require",
@@ -1905,3 +1991,16 @@ async fn oracle_v2_modes_reject_unsafe_and_incompatible_arguments() -> Result<()
     );
     return Ok(());
 }
+
+// -------------------------------------------------------------------------------------------
+// Slice 8a: transports and discovery the first interop slice left out
+// -------------------------------------------------------------------------------------------
+
+#[path = "bep52_allowed_fast.rs"]
+mod allowed_fast;
+#[path = "bep52_dht.rs"]
+mod dht;
+#[path = "bep52_trackers.rs"]
+mod trackers;
+#[path = "bep52_utp.rs"]
+mod utp;

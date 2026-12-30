@@ -8,6 +8,9 @@ use librqbit::{
 use librqbit_protocol_test_support::fixtures::TorrentFixture;
 use tokio::time::timeout;
 
+#[allow(dead_code)]
+pub mod dht_root;
+
 pub const DEADLINE: Duration = Duration::from_secs(30);
 
 pub struct LocalSession(Arc<Session>);

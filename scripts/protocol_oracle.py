@@ -343,7 +343,6 @@ def run(arguments, deadline):
         raise OracleError("--torrent is required unless --info-hash-v1/--info-hash-v2 or --make-torrent is used")
     if metadata_mode and (
         arguments.mode != "download"
-        or arguments.transport != "tcp"
         or not arguments.peer
         or arguments.allow_local_trackers
         or arguments.scrape_only
@@ -352,7 +351,7 @@ def run(arguments, deadline):
         or arguments.only_files is not None
         or arguments.defer_completion_recheck
     ):
-        raise OracleError("--info-hash-v1/--info-hash-v2 require download/TCP/explicit peers without trackers, DHT, scraping, superseeding, file selection or deferred verification")
+        raise OracleError("--info-hash-v1/--info-hash-v2 require download/explicit peers without trackers, DHT, scraping, superseeding, file selection or deferred verification")
 
     root = arguments.root.resolve()
     if arguments.mode == "download":
@@ -583,7 +582,12 @@ def run(arguments, deadline):
             if arguments.mode == "seed" and checked and status.state not in checking_states:
                 if not verified_content:
                     raise OracleError("existing seed content did not pass full hash verification")
-            can_be_ready = arguments.mode == "download" or verified_content
+            # A downloader with a torrent is ready once its initial check ended: libtorrent drops
+            # the connections of peers that arrive while it still checks, which raced with
+            # a peer that dials as soon as the oracle reports its port.
+            can_be_ready = (
+                arguments.mode == "download" and (metadata_mode or checked)
+            ) or verified_content
             if (
                 not ready
                 and can_be_ready
@@ -695,7 +699,7 @@ def main():
         "--info-hash-v1",
         type=parse_hex_hash(40),
         metavar="HEX40",
-        help="metadata-from-peers download: add by this SHA-1 info hash alone, without --torrent; requires download/TCP/explicit peers and no trackers, DHT, scraping, superseeding, selection or deferred verification",
+        help="metadata-from-peers download: add by this SHA-1 info hash alone, without --torrent; requires download/explicit peers (TCP or uTP) and no trackers, DHT, scraping, superseeding, selection or deferred verification",
     )
     parser.add_argument(
         "--info-hash-v2",
