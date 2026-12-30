@@ -1476,9 +1476,11 @@ impl DhtState {
     #[inline(never)]
     pub fn with_config<'a>(mut config: DhtConfig<'a>) -> BoxFuture<'a, crate::Result<Arc<Self>>> {
         async move {
-            let addr = config
-                .listen_addr
-                .unwrap_or((Ipv6Addr::UNSPECIFIED, 0).into());
+            let addr = librqbit_core::udp_port::exclusive_udp_addr(
+                config
+                    .listen_addr
+                    .unwrap_or((Ipv6Addr::UNSPECIFIED, 0).into()),
+            );
             let socket = UdpSocket::bind_udp(
                 addr,
                 librqbit_dualstack_sockets::BindOpts {

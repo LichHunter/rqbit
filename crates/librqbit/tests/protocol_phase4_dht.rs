@@ -225,6 +225,15 @@ fn has_contact(node: &Dht, address: SocketAddr, id: Id20) -> bool {
     });
 }
 
+fn contacts(node: &Dht) -> Vec<(SocketAddr, Id20)> {
+    return node.with_routing_tables(|v4, v6| {
+        v4.iter()
+            .chain(v6.iter())
+            .map(|contact| (contact.addr(), contact.id()))
+            .collect()
+    });
+}
+
 async fn contact_visible(root: &LocalDht, node: &Dht) -> Result<()> {
     timeout(DEADLINE, async {
         while !has_contact(root, node.listen_addr(), node.node_id()) {
@@ -757,7 +766,12 @@ async fn metainfo_nodes_bootstraps_empty_dht_and_transfers_without_other_discove
     config.bootstrap_addrs.clear();
     let downloader = TestSession::new(&download_root, V4, vec![config]).await?;
     let node = downloader.get_dht_nodes().pop().unwrap();
-    ensure!(node.stats().routing_table_size == 0);
+    ensure!(
+        node.stats().routing_table_size == 0,
+        "downloader {} already has contacts: {:?}",
+        node.listen_addr(),
+        contacts(&node)
+    );
     let handle = timeout(
         DEADLINE,
         downloader.add_torrent(
