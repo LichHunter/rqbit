@@ -12,8 +12,6 @@
 //!   have, read from disk; the proof above the piece layer comes from the layer.
 
 #![allow(clippy::needless_return)]
-// Lint baseline: nesting predates the limit; remove when refactored.
-#![expect(clippy::excessive_nesting)]
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -1270,13 +1268,7 @@ impl PeerHandler {
                         .ok()
                         .and_then(NonZeroU32::new);
                     if let Some(bytes) = bytes {
-                        let limited = async {
-                            state.ratelimits.prepare_for_upload(bytes).await?;
-                            if let Some(session) = state.shared.session.upgrade() {
-                                session.ratelimits.prepare_for_upload(bytes).await?;
-                            }
-                            return crate::Result::Ok(());
-                        };
+                        let limited = prepare_hash_upload(&state, bytes);
                         tokio::select! {
                             biased;
                             _ = token.cancelled() => return Ok(()),
@@ -1309,4 +1301,13 @@ impl PeerHandler {
         );
         return Ok(());
     }
+}
+
+/// Wait until the torrent's and the session's upload rate limits allow `bytes` more.
+async fn prepare_hash_upload(state: &TorrentStateLive, bytes: NonZeroU32) -> crate::Result<()> {
+    state.ratelimits.prepare_for_upload(bytes).await?;
+    if let Some(session) = state.shared.session.upgrade() {
+        session.ratelimits.prepare_for_upload(bytes).await?;
+    }
+    return Ok(());
 }
