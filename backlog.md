@@ -135,15 +135,19 @@
   > Done. All 27 `#[expect(clippy::too_many_lines)]` and 11 `#![expect(clippy::excessive_nesting)]` baselines are removed; `rg 'expect\(clippy::(too_many_lines|excessive_nesting)\)' crates` finds nothing. The five largest files were split into modules: `torrent_state/live/mod.rs` (3816 to 599 lines), `session.rs` (2867 to 302), `create_torrent_file.rs` (1987 to 162), `tracker_comms/src/client.rs` (1884 to 164) and `peer_connection.rs` (1821 to 240).
   > 
   > Still over 1,500 lines and not split: `tracker_comms/src/tracker_comms_udp.rs`, `dht/src/dht.rs`, `tracker_comms/src/dns.rs`, `librqbit_core/src/torrent_metainfo.rs`, plus test files.
-- [ ] [P1] Flake: `protocol_phase1_pex::pex_only_discovery_reaches_a_seed_and_verifies_content` *(tags: flake tests, id: i-nxq9j1nf, created: 2026-12-30T19:45:02Z, updated: 2026-12-30T19:45:02Z)*
-  > Fails with "PEX did not discover the seed" after its 10 s wait. On 2026-12-30 it failed on every run of the refactored tree and of the commits before the `librqbit` refactors, and also once on code identical to `bcb3ae05`, though that same code passed twice earlier. It looks load- or timing-dependent rather than caused by the module splits, but the cause is not found. Run with `cargo test -p librqbit --features librqbit/protocol-linux-tests --test protocol_phase1_pex`.
-- [ ] [P1] Flake: `client::peer_host_tests::hostname_dict_peers_are_capped_per_response` *(tags: flake tests, id: i-xjz78dig, created: 2026-12-30T19:45:02Z, updated: 2026-12-30T19:45:02Z)*
-  > Failed once in the full-workspace run: `host18.example.` appears twice in the DNS fixture's query log (probably a resolver retry under load). Passes alone and in the crate's own run.
+- [x] [P1] Flake: `protocol_phase1_pex::pex_only_discovery_reaches_a_seed_and_verifies_content` *(tags: flake tests, progress: 100, id: i-nxq9j1nf, created: 2026-12-30T19:45:02Z, updated: 2026-12-30T21:09:59Z)*
+  > Root cause: a stale assertion in the test, not a product bug. When PEX tells the seed about the downloader, the seed can dial first. The downloader then keys that peer by the seed's ephemeral source port, so `peers.contains_key(seed_address)` failed even though the content arrived from the PEX-discovered seed (54 pieces, 884736 bytes in the captured failure). Fixed in 20b2aab8 by dropping the racy lookup; the `from_seed > 0` check covers PEX discovery. Passed 5 of 5 afterwards. Not caused by the refactor.
+- [x] [P1] Flake: `client::peer_host_tests::hostname_dict_peers_are_capped_per_response` *(tags: flake tests, progress: 100, id: i-xjz78dig, created: 2026-12-30T19:45:02Z, updated: 2026-12-30T21:09:59Z)*
+  > Root cause: a real bug in the DNS client. `UdpSocket::bind_udp` (librqbit-dualstack-sockets 0.7.0, socket.rs:140) sets SO_REUSEADDR on every UDP socket on Unix, so Linux can give two ephemeral binds the same port (18 duplicate ports in 900 binds, 0 without the option). A reply then reaches only one of the two sockets, the other lookup waits out QUERY_TIMEOUT (1 s) and repeats the query without EDNS. That second query is the duplicate in the fixture log. Seen in logs: host1 queried with EDNS at 21 ms and again without EDNS at 1.02 s, while the other 49 names were answered within 29 ms. Fixed in 28e928f0 by binding the per-query socket with socket2 and no reuse, plus a regression test that fails when reuse is turned back on. 24 of 24 concurrent suite runs passed afterwards. The same load made `udp_truncation_retries_over_tcp_for_a_and_aaaa` fail once before the fix, with the same likely cause. Upstream: ephemeral UDP binds in librqbit-dualstack-sockets should not set SO_REUSEADDR.
 
 <!-- SECTION: HISTORY -->
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-30T21:09:59.164Z | i-xjz78dig | item_edited | body |
+| 2026-12-30T21:09:59.164Z | i-xjz78dig | status_changed | open → done |
+| 2026-12-30T21:09:59.140Z | i-nxq9j1nf | item_edited | body |
+| 2026-12-30T21:09:59.140Z | i-nxq9j1nf | status_changed | open → done |
 | 2026-12-30T19:45:02.535Z | i-ce4aclzm | item_edited | body |
 | 2026-12-30T19:45:02.470Z | i-xjz78dig | item_created | Flake: `client::peer_host_tests::hostname_dict_peers_are_capped_per_response` |
 | 2026-12-30T19:45:02.416Z | i-nxq9j1nf | item_created | Flake: `protocol_phase1_pex::pex_only_discovery_reaches_a_seed_and_verifies_content` |
@@ -216,4 +220,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-30T19:45:02Z | checksum: sha256:ff4a0aa8d6aa6fbaca21ed3bc084e731435cc5260e29db43dfde63f7e0465226 | entries: 59 | history: 69 -->
+<!-- saved: 2026-12-30T21:09:59Z | checksum: sha256:7d869da2ffdd08113eef060ab3a6ab053541764cddb5255eadb607bbaf4e2e76 | entries: 59 | history: 73 -->
