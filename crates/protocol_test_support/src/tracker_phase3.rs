@@ -511,6 +511,19 @@ fn number(bytes: &[u8]) -> Result<u64> {
         .context("integer overflow");
 }
 
+/// The HTTP `key` is opaque. rqbit sends it in decimal and libtorrent as up to eight hexadecimal
+/// digits (`key=780E3E87`): decimal is tried first.
+fn announce_key(value: &[u8]) -> Result<u32> {
+    if let Ok(decimal) = number(value) {
+        return u32::try_from(decimal).context("invalid announce key");
+    }
+    ensure!(
+        (1..=8).contains(&value.len()) && value.iter().all(u8::is_ascii_hexdigit),
+        "invalid announce key"
+    );
+    return u32::from_str_radix(std::str::from_utf8(value)?, 16).context("invalid announce key");
+}
+
 fn required_number(parameters: &HttpParameters, name: &[u8]) -> Result<u64> {
     return number(parameter(parameters, name)?.context("missing numeric HTTP parameter")?);
 }
@@ -594,7 +607,7 @@ fn parse_http(source: SocketAddr, raw: &[u8]) -> Result<ParsedHttp> {
     };
     let key = parameter(&parameters, b"key")?
         .map(|value| -> Result<u32> {
-            return u32::try_from(number(value)?).context("invalid announce key");
+            return announce_key(value);
         })
         .transpose()?;
     let requested_ip = parameter(&parameters, b"ip")?
@@ -1446,6 +1459,31 @@ mod tests {
         assert!(parse_http(source, duplicate.as_bytes()).is_err());
         assert!(query_parameters(b"/announce?secret=%").is_err());
         assert!(parse_http(source, &vec![b'x'; MAX_REQUEST_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn http_announce_key_is_decimal_or_the_hexadecimal_libtorrent_sends() -> Result<()> {
+        let source = "127.0.0.1:4000".parse()?;
+        let raw = String::from_utf8(http_announce())?;
+        for (sent, expected) in [
+            ("305419896", Some(305_419_896)),
+            ("780E3E87", Some(0x780E_3E87)),
+            ("ff", Some(0xff)),
+            ("123456789", Some(123_456_789)),
+            ("1ffffffff", None),
+            ("xyz", None),
+            ("", None),
+        ] {
+            let changed = raw.replace("key=305419896", &format!("key={sent}"));
+            match (parse_http(source, changed.as_bytes()), expected) {
+                (Ok(ParsedHttp::Announce(announce)), Some(expected)) => {
+                    assert_eq!(announce.key, Some(expected), "{sent}");
+                }
+                (Err(_), None) => {}
+                (other, expected) => panic!("{sent}: {} against {expected:?}", other.is_ok()),
+            }
+        }
+        return Ok(());
     }
 
     #[tokio::test]
