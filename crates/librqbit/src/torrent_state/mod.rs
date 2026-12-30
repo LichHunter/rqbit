@@ -416,6 +416,17 @@ pub(crate) struct PendingStart {
     start_paused: bool,
 }
 
+/// Clears [`ManagedTorrent::pending_start`] when the check task ends in any way, including
+/// cancellation or an early error, so a later `start` is never mistaken for one that arrived
+/// while a check was still running.
+struct ClearPendingStart(Arc<ManagedTorrent>);
+
+impl Drop for ClearPendingStart {
+    fn drop(&mut self) {
+        self.0.pending_start.lock().take();
+    }
+}
+
 pub struct ManagedTorrent {
     // Static torrent configuration that doesn't change.
     pub shared: Arc<ManagedTorrentShared>,
@@ -597,6 +608,7 @@ impl ManagedTorrent {
                         "initialize_and_start",
                         token.clone(),
                         async move {
+                            let _clear_pending = ClearPendingStart(t.clone());
                             let concurrent_init_semaphore =
                                 session.concurrent_initialize_semaphore.clone();
                             let _permit = concurrent_init_semaphore
