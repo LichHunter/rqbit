@@ -9,3 +9,9 @@
 .claude
 .serena/
 node_modules
+
+# devenv / direnv
+.devenv*
+devenv.local.nix
+devenv.local.yaml
+.direnv
