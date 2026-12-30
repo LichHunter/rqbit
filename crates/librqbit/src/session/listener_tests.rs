@@ -21,9 +21,9 @@ use tokio::{
 };
 use tokio_util::sync::DropGuard;
 
-use super::{ConnectionOptions, Session, SessionOptions};
+use super::{Session, SessionOptions};
 use crate::{
-    AddTorrent, AddTorrentOptions, PeerConnectionOptions,
+    AddTorrent, AddTorrentOptions, ConnectionOptions, PeerConnectionOptions,
     listen::Accept,
     stream_connect::ConnectionKind,
     tests::test_util::{wait_until, wait_until_i_am_the_last_task},

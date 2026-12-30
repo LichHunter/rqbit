@@ -1,0 +1,267 @@
+use std::sync::Arc;
+
+use anyhow::{Context, bail};
+use bytes::Bytes;
+use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use itertools::Itertools;
+use librqbit_core::{info_hash::InfoHashes, magnet::Magnet};
+use tracing::{Instrument, debug_span};
+
+use http::StatusCode;
+
+use super::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, Session,
+    magnet::resolve_magnet_peers,
+    torrent_file::{ParsedTorrentFile, torrent_from_bytes, torrent_from_url},
+};
+use crate::{
+    ApiError, CreateTorrentOptions,
+    api_error::WithStatus,
+    create_torrent,
+    create_torrent_file::CreateTorrentResult,
+    torrent_state::{ManagedTorrentHandle, TorrentMetadata},
+};
+
+/// What a torrent source (a magnet link, a `.torrent` file) tells about the torrent to add.
+pub(super) struct InternalAddResult {
+    pub info_hashes: InfoHashes,
+    pub metadata: Option<TorrentMetadata>,
+    pub trackers: Vec<url::Url>,
+    pub tracker_tiers: Vec<Vec<url::Url>>,
+    pub name: Option<String>,
+    /// `opts.only_files` came from the magnet link's `so` (BEP 53), see
+    /// [`super::magnet::magnet_select_only_to_file_indices`].
+    pub only_files_from_magnet_so: bool,
+}
+
+fn is_magnet_source(url: &str) -> bool {
+    url.starts_with("magnet:") || url.len() == 40 || url.len() == 64
+}
+
+fn parse_tracker(tracker: &[u8]) -> Option<url::Url> {
+    std::str::from_utf8(tracker)
+        .ok()
+        .and_then(|tracker| url::Url::parse(tracker).ok())
+}
+
+/// The tracker tiers of a `.torrent`: its `announce-list`, or else its `announce`, plus the
+/// custom trackers as a tier of their own.
+fn tracker_tiers_of(
+    torrent: &ParsedTorrentFile,
+    custom_trackers: Option<&[String]>,
+) -> Vec<Vec<url::Url>> {
+    let mut tracker_tiers: Vec<Vec<url::Url>> =
+        if torrent.top.announce_list.iter().flatten().next().is_some() {
+            torrent
+                .top
+                .announce_list
+                .iter()
+                .map(|tier| {
+                    return tier
+                        .iter()
+                        .filter_map(|tracker| parse_tracker(tracker.as_ref()))
+                        .unique()
+                        .collect();
+                })
+                .filter(|tier: &Vec<url::Url>| !tier.is_empty())
+                .collect()
+        } else {
+            torrent
+                .top
+                .announce
+                .as_ref()
+                .and_then(|tracker| parse_tracker(tracker.as_ref()))
+                .map(|tracker| vec![vec![tracker]])
+                .unwrap_or_default()
+        };
+    if let Some(custom_trackers) = custom_trackers {
+        tracker_tiers.push(
+            custom_trackers
+                .iter()
+                .filter_map(|tracker| url::Url::parse(tracker).ok())
+                .collect(),
+        );
+    }
+    tracker_tiers
+}
+
+impl Session {
+    /// Add a torrent to the session.
+    #[inline(never)]
+    pub fn add_torrent<'a>(
+        self: &'a Arc<Self>,
+        add: AddTorrent<'a>,
+        opts: Option<AddTorrentOptions>,
+    ) -> BoxFuture<'a, anyhow::Result<AddTorrentResponse>> {
+        async move {
+            let mut opts = opts.unwrap_or_default();
+            let add_res = match add {
+                AddTorrent::Url(magnet) if is_magnet_source(&magnet) => {
+                    self.add_result_from_magnet(&magnet, &mut opts).await?
+                }
+                other => self.add_result_from_torrent_file(other, &opts).await?,
+            };
+
+            self.add_torrent_internal(add_res, opts).await
+        }
+        .instrument(debug_span!(parent: self.rs(), "add_torrent"))
+        .boxed()
+    }
+
+    async fn add_result_from_magnet(
+        &self,
+        magnet: &str,
+        opts: &mut AddTorrentOptions,
+    ) -> anyhow::Result<InternalAddResult> {
+        let magnet = Magnet::parse(magnet).context("provided path is not a valid magnet URL")?;
+        let info_hashes =
+            InfoHashes::from_magnet(&magnet).context("magnet link didn't contain an infohash")?;
+        let only_files_from_magnet_so = match magnet.get_select_only() {
+            // Only overwrite opts.only_files if user didn't specify
+            Some(so) if opts.only_files.is_none() => {
+                opts.only_files = Some(so);
+                true
+            }
+            _ => false,
+        };
+
+        // BEP 9 `x.pe`: direct peers for fetching metadata. They are treated exactly
+        // like explicit `initial_peers`: used to resolve the magnet, and dropped by
+        // `make_peer_rx` once the metadata turns out to be private.
+        let magnet_peers =
+            resolve_magnet_peers(magnet.peers, self.peer_dns_resolver.as_ref()).await;
+        if !magnet_peers.is_empty() {
+            let initial_peers = opts.initial_peers.get_or_insert_with(Vec::new);
+            for peer in magnet_peers {
+                if !initial_peers.contains(&peer) {
+                    initial_peers.push(peer);
+                }
+            }
+        }
+
+        let trackers: Vec<url::Url> = magnet
+            .trackers
+            .into_iter()
+            .filter_map(|tracker| url::Url::parse(&tracker).ok())
+            .collect();
+        Ok(InternalAddResult {
+            info_hashes,
+            tracker_tiers: vec![trackers.clone()],
+            trackers,
+            metadata: None,
+            name: magnet.name,
+            only_files_from_magnet_so,
+        })
+    }
+
+    async fn add_result_from_torrent_file(
+        self: &Arc<Self>,
+        add: AddTorrent<'_>,
+        opts: &AddTorrentOptions,
+    ) -> anyhow::Result<InternalAddResult> {
+        let torrent = match add {
+            AddTorrent::Url(url) if url.starts_with("http://") || url.starts_with("https://") => {
+                torrent_from_url(&self.reqwest_client, &url).await?
+            }
+            AddTorrent::Url(url) => {
+                bail!(
+                    "unsupported URL {:?}. Supporting magnet:, http:, and https",
+                    url
+                )
+            }
+            AddTorrent::TorrentFileBytes(bytes) => {
+                torrent_from_bytes(bytes).context("error decoding torrent")?
+            }
+        };
+
+        if !opts.list_only && !torrent.private() && !self.get_dht_nodes().is_empty() {
+            self.spawn_metainfo_dht_bootstrap(&torrent);
+        }
+
+        let tracker_tiers = tracker_tiers_of(&torrent, opts.trackers.as_deref());
+        let trackers = tracker_tiers.iter().flatten().cloned().unique().collect();
+
+        let (metadata, info_hashes) = torrent.into_metadata()?;
+        Ok(InternalAddResult {
+            info_hashes,
+            metadata: Some(metadata),
+            trackers,
+            tracker_tiers,
+            name: None,
+            only_files_from_magnet_so: false,
+        })
+    }
+
+    /// Bootstrap the DHT nodes a `.torrent` lists (BEP 5 `nodes`), in the background.
+    fn spawn_metainfo_dht_bootstrap(self: &Arc<Self>, torrent: &ParsedTorrentFile) {
+        let nodes = torrent
+            .top
+            .nodes
+            .iter()
+            .map(|(host, port)| (String::from_utf8_lossy(host.as_ref()).into_owned(), *port))
+            .collect::<Vec<_>>();
+        let session = self.clone();
+        self.spawn(
+            debug_span!("metainfo_dht_bootstrap"),
+            "metainfo_dht_bootstrap",
+            async move {
+                let mut requests = FuturesUnordered::new();
+                for (host, port) in nodes {
+                    requests.push(session.bootstrap_from_metainfo_node(host, port));
+                }
+                while requests.next().await.is_some() {}
+                Ok(())
+            },
+        );
+    }
+
+    async fn bootstrap_from_metainfo_node(&self, host: String, port: u16) {
+        let Ok(addresses) = tokio::net::lookup_host((host.as_str(), port)).await else {
+            return;
+        };
+        for address in addresses.take(16) {
+            let _ = self.bootstrap_dht_candidate(address).await;
+        }
+    }
+
+    pub async fn create_and_serve_torrent(
+        self: &Arc<Self>,
+        path: &std::path::Path,
+        opts: CreateTorrentOptions<'_>,
+    ) -> Result<(CreateTorrentResult, ManagedTorrentHandle), ApiError> {
+        if !path.exists() {
+            return Err(ApiError::from((
+                StatusCode::BAD_REQUEST,
+                "path doesn't exist",
+            )));
+        }
+
+        let torrent = create_torrent(path, opts, &self.spawner)
+            .await
+            .with_status(StatusCode::BAD_REQUEST)?;
+
+        let bytes: Bytes = torrent.as_bytes()?;
+
+        let handle = self
+            .add_torrent(
+                AddTorrent::TorrentFileBytes(bytes.clone()),
+                Some(AddTorrentOptions {
+                    paused: false,
+                    overwrite: true,
+                    output_folder: Some(
+                        torrent
+                            .output_folder
+                            .to_str()
+                            .context("invalid utf-8")?
+                            .to_owned(),
+                    ),
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("error adding to session")?;
+
+        Ok((torrent, handle))
+    }
+}

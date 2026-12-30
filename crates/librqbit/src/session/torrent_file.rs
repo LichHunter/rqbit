@@ -1,0 +1,310 @@
+use anyhow::{Context, bail};
+use bencode::bencode_serialize_to_writer;
+use buffers::{ByteBuf, ByteBufOwned};
+use bytes::Bytes;
+use clone_to_owned::CloneToOwned;
+use librqbit_core::{
+    info_hash::{InfoHashes, META_VERSION_V2},
+    torrent_metainfo::{TorrentMetaV1, TorrentMetaV1Info, TorrentTopLevel},
+    torrent_metainfo_v2::{
+        MetaV2Error, ValidatedTorrentMetaV2Info, split_torrent_file, trim_trailing_whitespace,
+        validate_hybrid_info, validate_torrent_file as validate_v2_torrent_file, validate_v2_info,
+    },
+};
+use serde::Serialize;
+use tracing::{trace, warn};
+
+use crate::torrent_state::TorrentMetadata;
+
+pub(crate) struct ParsedTorrentFile {
+    /// The top-level fields that don't depend on the info dict.
+    pub(super) top: TorrentTopLevel<ByteBufOwned>,
+    /// The (not yet validated) v1 info: v1 and hybrid torrents.
+    v1: Option<TorrentMetaV1Info<ByteBufOwned>>,
+    /// The validated v2 info: v2 and hybrid torrents.
+    v2: Option<ValidatedTorrentMetaV2Info>,
+    info_hashes: InfoHashes,
+    info_bytes: Bytes,
+    torrent_bytes: Bytes,
+}
+
+impl ParsedTorrentFile {
+    pub(super) fn private(&self) -> bool {
+        return self.v1.as_ref().is_some_and(|info| info.private)
+            || self.v2.as_ref().is_some_and(|v2| v2.private);
+    }
+
+    pub(crate) fn into_metadata(self) -> anyhow::Result<(TorrentMetadata, InfoHashes)> {
+        let v1 = self.v1.map(|info| info.validate()).transpose()?;
+        let metadata = TorrentMetadata::new(v1, self.v2, self.torrent_bytes, self.info_bytes)?;
+        return Ok((metadata, self.info_hashes));
+    }
+}
+
+/// The bytes that precede a `meta version` entry of an info dict. Only a file that has them
+/// can be a BEP 52 torrent, anything else skips the v2 checks entirely.
+const META_VERSION_MARKER: &[u8] = b"12:meta versioni";
+
+/// A `.torrent` whose v2 half is valid.
+struct V2Half {
+    v2: ValidatedTorrentMetaV2Info,
+    /// The torrent also has the v1 fields (and they agree with the v2 half).
+    hybrid: bool,
+}
+
+fn has_meta_version_marker(bytes: &[u8]) -> bool {
+    bytes
+        .windows(META_VERSION_MARKER.len())
+        .any(|window| window == META_VERSION_MARKER)
+}
+
+/// Validate the v2 half of a `.torrent` that declares `meta version` 2, before the v1 half is
+/// even read: a broken v2 part is reported as what it is.
+///
+/// `Ok(None)` means the file doesn't declare `meta version` 2 (it has no `meta version`, or
+/// one the v1 path deals with), so it is not a v2 torrent as far as this check goes.
+fn validate_v2_half(bytes: &[u8]) -> anyhow::Result<Option<V2Half>> {
+    if !has_meta_version_marker(bytes) {
+        return Ok(None);
+    }
+    match validate_v2_torrent_file(bytes) {
+        Ok(validated) => {
+            // The piece layers are optional in a `.torrent`: the ones that are missing are
+            // fetched from peers (BEP 52 `hash request`). A v2-only torrent can't check the
+            // pieces of a file before it has that file's layer, a hybrid goes by v1 meanwhile.
+            Ok(Some(V2Half {
+                v2: validated.v2,
+                hybrid: validated.hybrid,
+            }))
+        }
+        Err(MetaV2Error::MissingMetaVersion | MetaV2Error::UnsupportedMetaVersion(_)) => Ok(None),
+        Err(e) => Err(anyhow::Error::new(e).context("invalid BitTorrent v2 metadata")),
+    }
+}
+
+/// A v2-only torrent has no v1 info to parse, and none is made up for it.
+fn parse_v2_only_torrent(
+    bytes: Bytes,
+    v2: ValidatedTorrentMetaV2Info,
+) -> anyhow::Result<ParsedTorrentFile> {
+    let info_bytes = Bytes::copy_from_slice(split_torrent_file(&bytes)?.info_bytes);
+    let borrowed = bencode::from_bytes::<TorrentTopLevel<ByteBuf<'_>>>(&bytes)
+        .map_err(|e| e.into_kind())
+        .context("error reading the top-level fields of the torrent")?;
+    let top = TorrentTopLevel {
+        announce: borrowed.announce.map(|b| ByteBufOwned::from(b.as_ref())),
+        announce_list: borrowed
+            .announce_list
+            .into_iter()
+            .map(|tier| {
+                tier.into_iter()
+                    .map(|b| ByteBufOwned::from(b.as_ref()))
+                    .collect()
+            })
+            .collect(),
+        nodes: borrowed
+            .nodes
+            .into_iter()
+            .map(|(host, port)| (ByteBufOwned::from(host.as_ref()), port))
+            .collect(),
+    };
+    let info_hashes = InfoHashes::from_info_bytes(&info_bytes, false, Some(META_VERSION_V2))?;
+    Ok(ParsedTorrentFile {
+        top,
+        v1: None,
+        v2: Some(v2),
+        info_hashes,
+        info_bytes,
+        torrent_bytes: bytes,
+    })
+}
+
+/// A v1 torrent, or a hybrid when `v2` is the validated v2 half.
+fn parse_v1_torrent(
+    bytes: Bytes,
+    v2: Option<ValidatedTorrentMetaV2Info>,
+) -> anyhow::Result<ParsedTorrentFile> {
+    // BEP 52: check `meta version` first, so a torrent from a newer revision of the spec is
+    // reported as such and not as a generic parse error.
+    let unsupported_meta_version = librqbit_core::torrent_metainfo::info_meta_version(&bytes)
+        .filter(|v| *v != librqbit_core::info_hash::META_VERSION_V2);
+    let parsed = match librqbit_core::torrent_metainfo::torrent_from_bytes(&bytes) {
+        Ok(parsed) => parsed,
+        Err(e) if unsupported_meta_version.is_some() => {
+            let v = unsupported_meta_version.unwrap_or_default();
+            return Err(anyhow::Error::new(e).context(format!(
+                "torrent has meta version {v}, which this client does not support (supported: {})",
+                librqbit_core::info_hash::META_VERSION_V2
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(v) = unsupported_meta_version {
+        // The v1 fields still describe the content, so the torrent works as plain v1.
+        warn!(
+            meta_version = v,
+            "torrent declares an unsupported meta version, using only its v1 (BEP 3) part"
+        );
+    }
+    // The v1 fields are mandatory to get here, `meta version` makes it a hybrid.
+    let info_hashes = InfoHashes::from_info_bytes(
+        parsed.info.raw_bytes.as_ref(),
+        true,
+        parsed.info.data.meta_version,
+    )?;
+    let TorrentMetaV1 {
+        announce,
+        announce_list,
+        nodes,
+        info,
+        ..
+    } = parsed.clone_to_owned(Some(&bytes));
+    Ok(ParsedTorrentFile {
+        top: TorrentTopLevel {
+            announce,
+            announce_list,
+            nodes,
+        },
+        v1: Some(info.data),
+        v2,
+        info_hashes,
+        info_bytes: info.raw_bytes.0,
+        torrent_bytes: bytes,
+    })
+}
+
+pub(crate) fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
+    trace!(
+        "all fields in torrent: {:#?}",
+        bencode::dyn_from_bytes::<ByteBuf>(&bytes)
+    );
+    // A BEP 52 file may have trailing whitespace after the final `e`, which tools add and
+    // other clients accept. Plain v1 files are read exactly as before.
+    let mut bytes = bytes;
+    if has_meta_version_marker(&bytes) {
+        let trimmed_len = trim_trailing_whitespace(&bytes).len();
+        bytes.truncate(trimmed_len);
+    }
+    let v2_half = validate_v2_half(&bytes)?;
+
+    if let Some(V2Half { v2, hybrid: false }) = v2_half {
+        return parse_v2_only_torrent(bytes, v2);
+    }
+    parse_v1_torrent(bytes, v2_half.map(|half| half.v2))
+}
+
+pub(super) async fn torrent_from_url(
+    reqwest_client: &reqwest::Client,
+    url: &str,
+) -> anyhow::Result<ParsedTorrentFile> {
+    let response = reqwest_client
+        .get(url)
+        .send()
+        .await
+        .context("error downloading torrent metadata")?;
+    if !response.status().is_success() {
+        bail!("GET {} returned {}", url, response.status())
+    }
+    let b = response
+        .bytes()
+        .await
+        .with_context(|| format!("error reading response body from {url}"))?;
+    torrent_from_bytes(b).context("error decoding torrent")
+}
+
+fn torrent_file_from_info_bytes(info_bytes: &[u8], trackers: &[url::Url]) -> anyhow::Result<Bytes> {
+    #[derive(Serialize)]
+    struct Tmp<'a> {
+        announce: &'a str,
+        #[serde(rename = "announce-list")]
+        announce_list: &'a [&'a [url::Url]],
+        info: bencode::raw_value::RawValue<&'a [u8]>,
+    }
+
+    let mut w = Vec::new();
+    let v = Tmp {
+        info: bencode::raw_value::RawValue(info_bytes),
+        announce: trackers.first().map(|s| s.as_str()).unwrap_or(""),
+        announce_list: &[trackers],
+    };
+    bencode_serialize_to_writer(&v, &mut w)?;
+    Ok(w.into())
+}
+
+/// The metadata of a torrent that was fetched for a magnet link (BEP 9): just the info dict,
+/// already verified against the magnet. The info dict decides what the torrent is (`info_hashes`
+/// is the identity it has):
+///
+/// - v1 fields only: a v1 torrent.
+/// - v1 fields and `meta version` 2: a hybrid. Its v2 half has to hold up as well, and agree
+///   with the v1 half.
+/// - `meta version` 2 only: a v2-only torrent.
+///
+/// The piece layers of the v2 kinds are not in the info dict, they are fetched from peers (BEP 52
+/// hash requests).
+pub(super) fn metadata_from_info_bytes(
+    info_bytes: &ByteBufOwned,
+    info_hashes: &InfoHashes,
+    trackers: &[url::Url],
+) -> anyhow::Result<TorrentMetadata> {
+    let torrent_bytes = torrent_file_from_info_bytes(info_bytes.as_ref(), trackers)?;
+    let (v1, v2) = match (info_hashes.v1(), info_hashes.v2()) {
+        (Some(_), v2) => {
+            let borrowed =
+                bencode::from_bytes::<TorrentMetaV1Info<ByteBuf<'_>>>(info_bytes.as_ref())
+                    .map_err(|e| e.into_kind())
+                    .context("error deserializing the fetched info dict")?;
+            let info: TorrentMetaV1Info<ByteBufOwned> =
+                borrowed.clone_to_owned(Some(&info_bytes.0));
+            let v2 = if v2.is_some() {
+                Some(
+                    validate_hybrid_info(info_bytes.as_ref(), &info)
+                        .map_err(anyhow::Error::new)
+                        .context("fetched metadata is an invalid BitTorrent v2 hybrid")?,
+                )
+            } else {
+                None
+            };
+            (Some(info.validate()?), v2)
+        }
+        (None, Some(_)) => {
+            let v2 = validate_v2_info(info_bytes.as_ref(), None)
+                .map_err(anyhow::Error::new)
+                .context("fetched metadata is an invalid BitTorrent v2 info dict")?;
+            (None, Some(v2))
+        }
+        (None, None) => bail!("fetched metadata has no identity"),
+    };
+    return TorrentMetadata::new(v1, v2, torrent_bytes, info_bytes.0.clone());
+}
+
+#[cfg(test)]
+mod tests {
+    use buffers::ByteBuf;
+    use itertools::Itertools;
+    use librqbit_core::torrent_metainfo::{TorrentMetaV1, torrent_from_bytes};
+
+    use super::torrent_file_from_info_bytes;
+
+    #[test]
+    fn test_torrent_file_from_info_and_bytes() {
+        fn get_trackers(info: &TorrentMetaV1<ByteBuf>) -> Vec<url::Url> {
+            info.iter_announce()
+                .filter_map(|t| std::str::from_utf8(t.as_ref()).ok().map(|t| t.to_owned()))
+                .filter_map(|t| t.parse().ok())
+                .collect_vec()
+        }
+
+        let orig_full_torrent =
+            include_bytes!("../../resources/ubuntu-21.04-desktop-amd64.iso.torrent");
+        let parsed = torrent_from_bytes(&orig_full_torrent[..]).unwrap();
+        let parsed_trackers = get_trackers(&parsed);
+
+        let generated_torrent =
+            torrent_file_from_info_bytes(parsed.info.raw_bytes.as_ref(), &parsed_trackers).unwrap();
+        let generated_parsed = torrent_from_bytes(generated_torrent.as_ref()).unwrap();
+        assert_eq!(parsed.info_hash, generated_parsed.info_hash);
+        assert_eq!(parsed.info, generated_parsed.info);
+        assert_eq!(parsed_trackers, get_trackers(&generated_parsed));
+    }
+}
