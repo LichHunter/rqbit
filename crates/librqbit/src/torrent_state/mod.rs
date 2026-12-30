@@ -1,6 +1,3 @@
-// Lint baseline: nesting predates the limit; remove when refactored.
-#![expect(clippy::excessive_nesting)]
-
 pub mod initializing;
 pub mod live;
 pub mod paused;
@@ -567,137 +564,11 @@ impl ManagedTorrent {
 
     /// peer_rx: the peer stream. If start_paused=false, must be set.
     /// start_paused: if set, the torrent will initialize (check file integrity), but will not start
-    #[expect(clippy::too_many_lines)]
     pub(crate) fn start(
         self: &Arc<Self>,
         peer_rx: Option<PeerStream>,
         start_paused: bool,
     ) -> anyhow::Result<()> {
-        #[expect(clippy::too_many_lines)]
-        fn _start<'a>(
-            t: &'a Arc<ManagedTorrent>,
-            peer_rx: Option<PeerStream>,
-            start_paused: bool,
-            session: Arc<Session>,
-            g: Option<parking_lot::RwLockWriteGuard<'a, ManagedTorrentLocked>>,
-            token: CancellationToken,
-        ) -> anyhow::Result<()> {
-            let mut g = g.unwrap_or_else(|| t.locked.write());
-
-            match &g.state {
-                ManagedTorrentState::Live(_) => {
-                    bail!("torrent is already live");
-                }
-                ManagedTorrentState::Initializing(init) => {
-                    // One check runs per initialization. A `start` that arrives while it runs
-                    // replaces what the one that began it asked for (an `unpause` after an add
-                    // with `paused`), and the check applies the latest request when it ends.
-                    {
-                        let mut pending = t.pending_start.lock();
-                        let running = pending.is_some();
-                        *pending = Some(PendingStart {
-                            peer_rx,
-                            start_paused,
-                        });
-                        if running {
-                            return Ok(());
-                        }
-                    }
-                    let init = init.clone();
-                    let t = t.clone();
-                    let span = t.shared().span.clone();
-                    let token = token.clone();
-
-                    spawn_with_cancel(
-                        debug_span!(parent: span.clone(), "initialize_and_start"),
-                        "initialize_and_start",
-                        token.clone(),
-                        async move {
-                            let _clear_pending = ClearPendingStart(t.clone());
-                            let concurrent_init_semaphore =
-                                session.concurrent_initialize_semaphore.clone();
-                            let _permit = concurrent_init_semaphore
-                                .acquire()
-                                .await
-                                .context("bug: concurrent init semaphore was closed")?;
-
-                            match init.check().await {
-                                Ok(paused) => {
-                                    let mut g = t.locked.write();
-                                    let request = t.pending_start.lock().take();
-                                    if let ManagedTorrentState::Initializing(_) = &g.state {
-                                    } else {
-                                        debug!(
-                                            "no need to start torrent anymore, as it switched state from initializing"
-                                        );
-                                        return Ok(());
-                                    }
-
-                                    g.state = ManagedTorrentState::Paused(paused);
-                                    t.state_change_notify.notify_waiters();
-                                    let (peer_rx, start_paused) = match request {
-                                        Some(request) => (request.peer_rx, request.start_paused),
-                                        None => (None, true),
-                                    };
-                                    _start(&t, peer_rx, start_paused, session, Some(g), token)
-                                }
-                                Err(err) => {
-                                    let result = anyhow::anyhow!("{:?}", err);
-                                    t.pending_start.lock().take();
-                                    t.locked.write().state = ManagedTorrentState::Error(err);
-                                    t.state_change_notify.notify_waiters();
-                                    Err(result)
-                                }
-                            }
-                        },
-                    );
-                    Ok(())
-                }
-                ManagedTorrentState::Paused(_) => {
-                    if start_paused {
-                        return Ok(());
-                    }
-                    let paused = g.state.take().assert_paused();
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    let live = match TorrentStateLive::new(paused, tx, token.clone()) {
-                        Ok(live) => live,
-                        Err(error) => {
-                            let result = anyhow::anyhow!("{error:#}");
-                            g.state = ManagedTorrentState::Error(error);
-                            t.state_change_notify.notify_waiters();
-                            return Err(result);
-                        }
-                    };
-                    g.state = ManagedTorrentState::Live(live.clone());
-                    t.state_change_notify.notify_waiters();
-
-                    spawn_fatal_errors_receiver(t, rx, token);
-                    if let Some(peer_rx) = peer_rx {
-                        spawn_peer_adder(&live, peer_rx);
-                    }
-                    Ok(())
-                }
-                ManagedTorrentState::Error(_) => {
-                    let metadata = t.metadata.load_full().expect("TODO");
-                    let initializing = Arc::new(TorrentStateInitializing::new(
-                        t.shared.clone(),
-                        metadata.clone(),
-                        g.only_files.clone(),
-                        t.shared
-                            .storage_factory
-                            .create_and_init(t.shared(), &metadata)?,
-                        true,
-                    ));
-                    g.state = ManagedTorrentState::Initializing(initializing.clone());
-                    t.state_change_notify.notify_waiters();
-
-                    // Recurse.
-                    _start(t, peer_rx, start_paused, session, Some(g), token)
-                }
-                ManagedTorrentState::None => bail!("bug: torrent is in empty state"),
-            }
-        }
-
         let session = self
             .shared
             .session
@@ -707,7 +578,7 @@ impl ManagedTorrent {
         g.paused = start_paused;
         let cancellation_token = session.cancellation_token().child_token();
 
-        _start(
+        start_locked(
             self,
             peer_rx,
             start_paused,
@@ -898,6 +769,174 @@ impl ManagedTorrent {
 }
 
 pub type ManagedTorrentHandle = Arc<ManagedTorrent>;
+
+type LockedGuard<'a> = parking_lot::RwLockWriteGuard<'a, ManagedTorrentLocked>;
+
+/// Move the torrent towards live (or paused), according to the state it is in. `g` is the
+/// write guard of the caller, if it already holds one.
+fn start_locked<'a>(
+    t: &'a Arc<ManagedTorrent>,
+    peer_rx: Option<PeerStream>,
+    start_paused: bool,
+    session: Arc<Session>,
+    g: Option<LockedGuard<'a>>,
+    token: CancellationToken,
+) -> anyhow::Result<()> {
+    let g = g.unwrap_or_else(|| t.locked.write());
+
+    match &g.state {
+        ManagedTorrentState::Live(_) => {
+            bail!("torrent is already live");
+        }
+        ManagedTorrentState::Initializing(init) => {
+            let init = init.clone();
+            start_initializing(t, init, peer_rx, start_paused, session, token);
+            Ok(())
+        }
+        ManagedTorrentState::Paused(_) => start_paused_torrent(t, g, peer_rx, start_paused, token),
+        ManagedTorrentState::Error(_) => {
+            restart_after_error(t, g, peer_rx, start_paused, session, token)
+        }
+        ManagedTorrentState::None => bail!("bug: torrent is in empty state"),
+    }
+}
+
+/// One check runs per initialization. A `start` that arrives while it runs replaces what the
+/// one that began it asked for (an `unpause` after an add with `paused`), and the check applies
+/// the latest request when it ends.
+fn start_initializing(
+    t: &Arc<ManagedTorrent>,
+    init: Arc<TorrentStateInitializing>,
+    peer_rx: Option<PeerStream>,
+    start_paused: bool,
+    session: Arc<Session>,
+    token: CancellationToken,
+) {
+    {
+        let mut pending = t.pending_start.lock();
+        let running = pending.is_some();
+        *pending = Some(PendingStart {
+            peer_rx,
+            start_paused,
+        });
+        if running {
+            return;
+        }
+    }
+    let t = t.clone();
+    let span = t.shared().span.clone();
+
+    spawn_with_cancel(
+        debug_span!(parent: span.clone(), "initialize_and_start"),
+        "initialize_and_start",
+        token.clone(),
+        initialize_and_start(t, init, session, token),
+    );
+}
+
+async fn initialize_and_start(
+    t: Arc<ManagedTorrent>,
+    init: Arc<TorrentStateInitializing>,
+    session: Arc<Session>,
+    token: CancellationToken,
+) -> anyhow::Result<()> {
+    let _clear_pending = ClearPendingStart(t.clone());
+    let concurrent_init_semaphore = session.concurrent_initialize_semaphore.clone();
+    let _permit = concurrent_init_semaphore
+        .acquire()
+        .await
+        .context("bug: concurrent init semaphore was closed")?;
+
+    match init.check().await {
+        Ok(paused) => start_after_check(&t, paused, session, token),
+        Err(err) => {
+            let result = anyhow::anyhow!("{:?}", err);
+            t.pending_start.lock().take();
+            t.locked.write().state = ManagedTorrentState::Error(err);
+            t.state_change_notify.notify_waiters();
+            Err(result)
+        }
+    }
+}
+
+/// The check succeeded: apply the latest request, unless the torrent has moved on meanwhile.
+fn start_after_check(
+    t: &Arc<ManagedTorrent>,
+    paused: TorrentStatePaused,
+    session: Arc<Session>,
+    token: CancellationToken,
+) -> anyhow::Result<()> {
+    let mut g = t.locked.write();
+    let request = t.pending_start.lock().take();
+    if !matches!(&g.state, ManagedTorrentState::Initializing(_)) {
+        debug!("no need to start torrent anymore, as it switched state from initializing");
+        return Ok(());
+    }
+
+    g.state = ManagedTorrentState::Paused(paused);
+    t.state_change_notify.notify_waiters();
+    let (peer_rx, start_paused) = match request {
+        Some(request) => (request.peer_rx, request.start_paused),
+        None => (None, true),
+    };
+    start_locked(t, peer_rx, start_paused, session, Some(g), token)
+}
+
+fn start_paused_torrent(
+    t: &Arc<ManagedTorrent>,
+    mut g: LockedGuard<'_>,
+    peer_rx: Option<PeerStream>,
+    start_paused: bool,
+    token: CancellationToken,
+) -> anyhow::Result<()> {
+    if start_paused {
+        return Ok(());
+    }
+    let paused = g.state.take().assert_paused();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let live = match TorrentStateLive::new(paused, tx, token.clone()) {
+        Ok(live) => live,
+        Err(error) => {
+            let result = anyhow::anyhow!("{error:#}");
+            g.state = ManagedTorrentState::Error(error);
+            t.state_change_notify.notify_waiters();
+            return Err(result);
+        }
+    };
+    g.state = ManagedTorrentState::Live(live.clone());
+    t.state_change_notify.notify_waiters();
+
+    spawn_fatal_errors_receiver(t, rx, token);
+    if let Some(peer_rx) = peer_rx {
+        spawn_peer_adder(&live, peer_rx);
+    }
+    Ok(())
+}
+
+fn restart_after_error<'a>(
+    t: &'a Arc<ManagedTorrent>,
+    mut g: LockedGuard<'a>,
+    peer_rx: Option<PeerStream>,
+    start_paused: bool,
+    session: Arc<Session>,
+    token: CancellationToken,
+) -> anyhow::Result<()> {
+    let metadata = t.metadata.load_full().expect("TODO");
+    let initializing = Arc::new(TorrentStateInitializing::new(
+        t.shared.clone(),
+        metadata.clone(),
+        g.only_files.clone(),
+        t.shared
+            .storage_factory
+            .create_and_init(t.shared(), &metadata)?,
+        true,
+    ));
+    g.state = ManagedTorrentState::Initializing(initializing.clone());
+    t.state_change_notify.notify_waiters();
+
+    // Recurse.
+    start_locked(t, peer_rx, start_paused, session, Some(g), token)
+}
 
 fn spawn_fatal_errors_receiver(
     state: &Arc<ManagedTorrent>,

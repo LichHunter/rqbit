@@ -155,7 +155,24 @@ impl TorrentStateInitializing {
         Some(hp)
     }
 
-    #[expect(clippy::too_many_lines)]
+    /// The bitfield saved for this torrent, unless the torrent errored before.
+    async fn load_have_pieces(
+        &self,
+        bitv_factory: &dyn BitVFactory,
+        id: TorrentIdOrHash,
+    ) -> anyhow::Result<Option<Box<dyn BitV>>> {
+        if self.previously_errored {
+            if let Err(e) = bitv_factory.clear(id).await {
+                warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, error=?e, "error clearing bitfield");
+            }
+            return Ok(None);
+        }
+        return bitv_factory
+            .load(id)
+            .await
+            .context("error loading have_pieces");
+    }
+
     pub async fn check(&self) -> anyhow::Result<TorrentStatePaused> {
         let id: TorrentIdOrHash = self.shared.info_hash.into();
         let bitv_factory = self
@@ -165,17 +182,7 @@ impl TorrentStateInitializing {
             .context("session is dead")?
             .bitv_factory
             .clone();
-        let have_pieces = if self.previously_errored {
-            if let Err(e) = bitv_factory.clear(id).await {
-                warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, error=?e, "error clearing bitfield");
-            }
-            None
-        } else {
-            bitv_factory
-                .load(id)
-                .await
-                .context("error loading have_pieces")?
-        };
+        let have_pieces = self.load_have_pieces(&*bitv_factory, id).await?;
 
         let have_pieces = self.validate_fastresume(&*bitv_factory, have_pieces).await;
 
@@ -226,41 +233,7 @@ impl TorrentStateInitializing {
             SF::new(hns.selected_bytes)
         );
 
-        // Ensure file lengths are correct, and reopen read-only.
-        self.shared
-            .spawner
-            .block_in_place_with_semaphore(|| {
-                for (idx, fi) in self.metadata.file_infos.iter().enumerate() {
-                    if self
-                        .only_files
-                        .as_ref()
-                        .map(|v| v.contains(&idx))
-                        .unwrap_or(true)
-                    {
-                        let now = Instant::now();
-                        // Padding files and symlinks have no file of their own.
-                        if fi.is_virtual() {
-                            continue;
-                        }
-                        if let Err(err) = self.files.ensure_file_length(idx, fi.len) {
-                            warn!(
-                                id=?self.shared.id, info_hash = ?self.shared.info_hash,
-                                "Error setting length for file {:?} to {}: {:#?}",
-                                fi.relative_filename, fi.len, err
-                            );
-                        } else {
-                            trace!(
-                                "Set length for file {:?} to {} in {:?}",
-                                fi.relative_filename,
-                                SF::new(fi.len),
-                                now.elapsed()
-                            );
-                        }
-                    }
-                }
-                Ok::<_, anyhow::Error>(())
-            })
-            .await?;
+        self.ensure_file_lengths().await?;
 
         let paused = TorrentStatePaused {
             shared: self.shared.clone(),
@@ -270,5 +243,44 @@ impl TorrentStateInitializing {
             streams: Arc::new(Default::default()),
         };
         Ok(paused)
+    }
+
+    /// Ensure file lengths are correct, and reopen read-only.
+    async fn ensure_file_lengths(&self) -> anyhow::Result<()> {
+        self.shared
+            .spawner
+            .block_in_place_with_semaphore(|| {
+                for (idx, fi) in self.metadata.file_infos.iter().enumerate() {
+                    if !self
+                        .only_files
+                        .as_ref()
+                        .map(|v| v.contains(&idx))
+                        .unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    let now = Instant::now();
+                    // Padding files and symlinks have no file of their own.
+                    if fi.is_virtual() {
+                        continue;
+                    }
+                    if let Err(err) = self.files.ensure_file_length(idx, fi.len) {
+                        warn!(
+                            id=?self.shared.id, info_hash = ?self.shared.info_hash,
+                            "Error setting length for file {:?} to {}: {:#?}",
+                            fi.relative_filename, fi.len, err
+                        );
+                    } else {
+                        trace!(
+                            "Set length for file {:?} to {} in {:?}",
+                            fi.relative_filename,
+                            SF::new(fi.len),
+                            now.elapsed()
+                        );
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
     }
 }

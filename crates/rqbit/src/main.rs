@@ -14,13 +14,15 @@ use clap_complete::Shell;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ConnectionOptions,
     CreateTorrentOptions, DhtSessionConfig, ListOnlyResponse, ListenerMode, ListenerOptions,
-    PeerConnectionOptions, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
-    TorrentVersion,
+    ManagedTorrent, PeerConnectionOptions, Session, SessionOptions, SessionPersistenceConfig,
+    TorrentStatsState, TorrentVersion,
     dht::DhtPersistenceConfig,
     http_api::{HttpApi, HttpApiOptions},
     librqbit_spawn,
     limits::LimitsConfig,
-    storage::{StorageFactory, StorageFactoryExt, filesystem::FilesystemStorageFactory},
+    storage::{
+        BoxStorageFactory, StorageFactory, StorageFactoryExt, filesystem::FilesystemStorageFactory,
+    },
     tracing_subscriber_config_utils::{InitLoggingOptions, InitLoggingResult, init_logging},
 };
 use librqbit_dualstack_sockets::TcpListener;
@@ -590,77 +592,82 @@ async fn parse_trackers_file(filename: &str) -> anyhow::Result<HashSet<url::Url>
     Ok(trackers)
 }
 
-#[expect(clippy::too_many_lines)]
-async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result<()> {
-    let log_config = init_logging(InitLoggingOptions {
-        default_rust_log_value: Some(match opts.log_level.unwrap_or(LogLevel::Info) {
-            LogLevel::Trace => "trace",
-            LogLevel::Debug => "debug",
-            LogLevel::Info => "info",
-            LogLevel::Warn => "warn",
-            LogLevel::Error => "error",
-        }),
-        log_file: opts.log_file.as_deref(),
-        log_file_rust_log: Some(&opts.log_file_rust_log),
-        log_file_json: opts.log_file_json,
-    })?;
+fn rust_log_value(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Trace => "trace",
+        LogLevel::Debug => "debug",
+        LogLevel::Info => "info",
+        LogLevel::Warn => "warn",
+        LogLevel::Error => "error",
+    }
+}
 
-    match librqbit::try_increase_nofile_limit() {
-        Ok(limit) => info!(limit = limit, "increased open file limit"),
-        Err(e) => warn!("failed increasing open file limit: {:#}", e),
-    };
-
-    let trackers = if let Some(f) = &opts.trackers_filename {
-        parse_trackers_file(f)
-            .await
-            .inspect_err(|e| warn!("error reading trackers file: {e:#}"))
-            .unwrap_or_default()
-    } else {
-        Default::default()
-    };
-
+fn listener_options(opts: &Opts) -> Option<ListenerOptions> {
     let listen_mode = match (!opts.disable_tcp_listen, opts.enable_utp_listen) {
         (true, false) => Some(ListenerMode::TcpOnly),
         (false, true) => Some(ListenerMode::UtpOnly),
         (true, true) => Some(ListenerMode::TcpAndUtp),
         (false, false) => None,
     };
-    let listen = listen_mode.map(|mode| ListenerOptions {
+    listen_mode.map(|mode| ListenerOptions {
         mode,
         listen_addr: (opts.listen_ip, opts.listen_port.unwrap_or(0)).into(),
         enable_upnp_port_forwarding: !opts.disable_upnp_port_forward,
         announce_port: opts.announce_port,
         ipv4_only: opts.ipv4_only,
         ..Default::default()
-    });
+    })
+}
 
-    let dht = if opts.disable_dht {
+fn dht_config(opts: &Opts) -> Option<DhtSessionConfig> {
+    if opts.disable_dht {
+        return None;
+    }
+    let persistence = if opts.disable_dht_persistence {
         None
     } else {
-        let persistence = if opts.disable_dht_persistence {
-            None
-        } else {
-            Some(DhtPersistenceConfig::default())
-        };
-        Some(DhtSessionConfig {
-            bootstrap_addrs: opts
-                .dht_bootstrap_addrs
-                .as_ref()
-                .map(|s| s.split(",").map(|v| v.to_string()).collect()),
-            port: None,
-            persistence,
-        })
+        Some(DhtPersistenceConfig::default())
     };
+    Some(DhtSessionConfig {
+        bootstrap_addrs: opts
+            .dht_bootstrap_addrs
+            .as_ref()
+            .map(|s| s.split(",").map(|v| v.to_string()).collect()),
+        port: None,
+        persistence,
+    })
+}
 
-    let mut sopts = SessionOptions {
-        dht,
+fn default_storage_factory() -> BoxStorageFactory {
+    fn wrap<S: StorageFactory + Clone>(s: S) -> impl StorageFactory {
+        #[cfg(feature = "debug_slow_disk")]
+        {
+            use librqbit::storage::middleware::{
+                slow::SlowStorageFactory, timing::TimingStorageFactory,
+            };
+            TimingStorageFactory::new("hdd".to_owned(), SlowStorageFactory::new(s))
+        }
+        #[cfg(not(feature = "debug_slow_disk"))]
+        s
+    }
+
+    wrap(FilesystemStorageFactory::default()).boxed()
+}
+
+fn session_options(
+    opts: &mut Opts,
+    trackers: HashSet<url::Url>,
+    cancel: &CancellationToken,
+) -> SessionOptions {
+    SessionOptions {
+        dht: dht_config(opts),
         dht_nodes: None,
         tracker_bind_addresses: Vec::new(),
         tracker_dns_resolver: None,
         // This will be overridden by "server start" below if needed.
         persistence: None,
         peer_id: None,
-        listen,
+        listen: listener_options(opts),
         connect: Some(ConnectionOptions {
             proxy_url: opts.socks_url.take(),
             enable_tcp: !opts.disable_tcp_connect,
@@ -672,21 +679,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
             }),
         }),
         bind_device_name: opts.bind_device_name.take(),
-        default_storage_factory: Some({
-            fn wrap<S: StorageFactory + Clone>(s: S) -> impl StorageFactory {
-                #[cfg(feature = "debug_slow_disk")]
-                {
-                    use librqbit::storage::middleware::{
-                        slow::SlowStorageFactory, timing::TimingStorageFactory,
-                    };
-                    TimingStorageFactory::new("hdd".to_owned(), SlowStorageFactory::new(s))
-                }
-                #[cfg(not(feature = "debug_slow_disk"))]
-                s
-            }
-
-            wrap(FilesystemStorageFactory::default()).boxed()
-        }),
+        default_storage_factory: Some(default_storage_factory()),
         concurrent_init_limit: Some(opts.concurrent_init_limit),
         root_span: None,
         fastresume: false,
@@ -707,10 +700,12 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         ipv4_only: opts.ipv4_only,
         client_name_and_version: None,
         choke: Default::default(),
-    };
+    }
+}
 
+fn http_api_options(opts: &Opts) -> anyhow::Result<HttpApiOptions> {
     #[allow(clippy::needless_update)]
-    let mut http_api_opts = HttpApiOptions {
+    let http_api_opts = HttpApiOptions {
         read_only: true,
         basic_auth: if let Ok(up) = std::env::var("RQBIT_HTTP_BASIC_AUTH_USERPASS") {
             let (u, p) = up
@@ -736,284 +731,376 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
 
         ..Default::default()
     };
+    Ok(http_api_opts)
+}
+
+async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result<()> {
+    let log_config = init_logging(InitLoggingOptions {
+        default_rust_log_value: Some(rust_log_value(opts.log_level.unwrap_or(LogLevel::Info))),
+        log_file: opts.log_file.as_deref(),
+        log_file_rust_log: Some(&opts.log_file_rust_log),
+        log_file_json: opts.log_file_json,
+    })?;
+
+    match librqbit::try_increase_nofile_limit() {
+        Ok(limit) => info!(limit = limit, "increased open file limit"),
+        Err(e) => warn!("failed increasing open file limit: {:#}", e),
+    };
+
+    let trackers = if let Some(f) = &opts.trackers_filename {
+        parse_trackers_file(f)
+            .await
+            .inspect_err(|e| warn!("error reading trackers file: {e:#}"))
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+
+    let sopts = session_options(&mut opts, trackers, &cancel);
+    let http_api_opts = http_api_options(&opts)?;
 
     match &opts.subcommand {
-        SubCommand::Server(server_opts) => match &server_opts.subcommand {
-            ServerSubcommand::Start(start_opts) => {
-                // If the listen port wasn't set, default to 4240
-                if let Some(l) = sopts.listen.as_mut()
-                    && l.listen_addr.port() == 0
-                {
-                    l.listen_addr.set_port(4240);
-                }
-
-                if !start_opts.disable_persistence {
-                    if let Some(p) = start_opts.persistence_location.as_ref() {
-                        if p.starts_with("postgres://") {
-                            #[cfg(feature = "postgres")]
-                            {
-                                sopts.persistence = Some(SessionPersistenceConfig::Postgres {
-                                    connection_string: p.clone(),
-                                })
-                            }
-                            #[cfg(not(feature = "postgres"))]
-                            {
-                                anyhow::bail!("rqbit was compiled without postgres support")
-                            }
-                        } else {
-                            sopts.persistence = Some(SessionPersistenceConfig::Json {
-                                folder: Some(p.into()),
-                            })
-                        }
-                    } else {
-                        sopts.persistence = Some(SessionPersistenceConfig::Json { folder: None })
-                    }
-                }
-
-                http_api_opts.read_only = false;
-                sopts.fastresume = start_opts.fastresume;
-
-                let session =
-                    Session::new_with_opts(PathBuf::from(&start_opts.output_folder), sopts)
-                        .await
-                        .context("error initializing rqbit session")?;
-                spawn_stats_printer(session.clone());
-
-                if let Some(watch_folder) = start_opts.watch_folder.as_ref() {
-                    session.watch_folder(Path::new(watch_folder));
-                }
-
-                let http_api_fut = start_http_api(
-                    cancel,
-                    session.clone(),
-                    opts.http_api_listen_addr
-                        .unwrap_or((Ipv4Addr::LOCALHOST, 3030).into()),
-                    http_api_opts,
-                    &opts,
-                    log_config,
-                )
-                .await?;
-
-                http_api_fut.await
-            }
-        },
+        SubCommand::Server(server_opts) => {
+            run_server(server_opts, &opts, sopts, http_api_opts, log_config, cancel).await
+        }
         SubCommand::Download(download_opts) => {
-            if download_opts.torrent_path.is_empty() {
-                anyhow::bail!("you must provide at least one URL to download")
-            }
-
-            // "rqbit download" is ephemeral, so disable all persistence.
-            if let Some(ref mut dht) = sopts.dht {
-                dht.persistence = None;
-            }
-            sopts.persistence = None;
-
-            let mut disable_http_api = download_opts.disable_http_api;
-
-            if download_opts.list {
-                sopts.listen = None;
-                disable_http_api = true;
-            }
-
-            if let Some(listen) = sopts.listen.as_mut() {
-                // We are creating an ephemeral download, no point in port forwarding.
-                listen.enable_upnp_port_forwarding = false;
-            }
-
-            let torrent_opts = || AddTorrentOptions {
-                only_files_regex: download_opts.only_files_matching_regex.clone(),
-                overwrite: download_opts.overwrite,
-                list_only: download_opts.list,
-                force_tracker_interval: opts.force_tracker_interval,
-                sub_folder: download_opts.sub_folder.clone(),
-                initial_peers: download_opts.initial_peers.as_ref().map(|p| &p.0).cloned(),
-                disable_trackers: opts.disable_trackers,
-                ..Default::default()
-            };
-            let session = Session::new_with_opts(
-                download_opts
-                    .output_folder
-                    .as_ref()
-                    .map(PathBuf::from)
-                    .unwrap_or_default(),
+            run_download(
+                download_opts,
+                &opts,
                 sopts,
+                http_api_opts,
+                log_config,
+                cancel,
             )
             .await
-            .context("error initializing rqbit session")?;
-
-            librqbit_spawn(
-                trace_span!("stats_printer"),
-                "stats_printer",
-                stats_printer(session.clone()),
-            );
-
-            if !disable_http_api {
-                let http_api_fut = start_http_api(
-                    cancel.clone(),
-                    session.clone(),
-                    opts.http_api_listen_addr
-                        .unwrap_or((Ipv4Addr::LOCALHOST, 0).into()),
-                    http_api_opts,
-                    &opts,
-                    log_config,
-                )
-                .await?;
-                librqbit_spawn(debug_span!("http_api"), "http_api", http_api_fut);
-            }
-
-            let mut added = false;
-            let mut handles = Vec::new();
-
-            for path in &download_opts.torrent_path {
-                let handle = match session
-                    .add_torrent(AddTorrent::from_cli_argument(path)?, Some(torrent_opts()))
-                    .await
-                {
-                    Ok(v) => match v {
-                        AddTorrentResponse::AlreadyManaged(id, handle) => {
-                            info!(
-                                "torrent {:?} is already managed, id={}",
-                                handle.info_hash(),
-                                id,
-                            );
-                            continue;
-                        }
-                        AddTorrentResponse::ListOnly(ListOnlyResponse {
-                            info_hash: _,
-                            metadata,
-                            only_files,
-                            ..
-                        }) => {
-                            for (idx, fd) in metadata.file_infos.iter().enumerate() {
-                                let included = match &only_files {
-                                    Some(files) => files.contains(&idx),
-                                    None => true,
-                                };
-                                info!(
-                                    "File {:?}, size {}{}",
-                                    fd.relative_filename,
-                                    SF::new(fd.len),
-                                    if included { "" } else { ", will skip" }
-                                )
-                            }
-                            continue;
-                        }
-                        AddTorrentResponse::Added(_, handle) => {
-                            added = true;
-                            handle
-                        }
-                    },
-                    Err(err) => {
-                        error!("error adding {:?}: {:?}", &path, err);
-                        continue;
-                    }
-                };
-
-                handles.push(handle);
-            }
-
-            if download_opts.list {
-                Ok(())
-            } else if added {
-                if download_opts.exit_on_finish {
-                    let results =
-                        futures::future::join_all(handles.iter().map(|h| h.wait_until_completed()));
-                    let results = tokio::select! {
-                        _ = cancel.cancelled() => {
-                            bail!("cancelled");
-                        },
-                        r = results => r
-                    };
-                    if results.iter().any(|r| r.is_err()) {
-                        anyhow::bail!("some downloads failed")
-                    }
-                    info!("All downloads completed, exiting");
-                    Ok(())
-                } else {
-                    // Sleep forever.
-                    cancel.cancelled().await;
-                    bail!("cancelled");
-                }
-            } else {
-                anyhow::bail!("no torrents were added")
-            }
         }
         SubCommand::Share(share_opts) => {
-            if share_opts.path.is_empty() {
-                anyhow::bail!("you must provide a path to share")
-            }
-
-            let path = PathBuf::from(&share_opts.path);
-            if !path.exists() {
-                anyhow::bail!("{path:?} does not exist")
-            }
-
-            // "rqbit share" is ephemeral, so disable all persistence.
-            if let Some(ref mut dht) = sopts.dht {
-                dht.persistence = None;
-            }
-            sopts.persistence = None;
-
-            if sopts.listen.is_none() {
-                anyhow::bail!("you disabled all listeners, can't share");
-            }
-
-            let trackers = sopts
-                .trackers
-                .iter()
-                .chain(share_opts.trackers.iter())
-                .map(|t| t.to_string())
-                .collect();
-
-            let session = Session::new_with_opts(PathBuf::new(), sopts)
-                .await
-                .context("error initializing rqbit session")?;
-
-            let http_api_fut = start_http_api(
-                cancel,
-                session.clone(),
-                opts.http_api_listen_addr
-                    .unwrap_or((Ipv6Addr::UNSPECIFIED, 0).into()),
-                http_api_opts,
-                &opts,
-                log_config,
-            )
-            .await?;
-
-            let (create_result, _) = session
-                .create_and_serve_torrent(
-                    &path,
-                    CreateTorrentOptions {
-                        name: share_opts.name.as_deref(),
-                        trackers,
-                        pad_files: share_opts.pad_files,
-                        file_attributes: share_opts.file_attributes,
-                        file_sha1: share_opts.file_sha1,
-                        include_symlinks: share_opts.include_symlinks,
-                        version: if share_opts.hybrid {
-                            TorrentVersion::Hybrid
-                        } else if share_opts.v2 {
-                            TorrentVersion::V2
-                        } else {
-                            TorrentVersion::V1
-                        },
-                        ..Default::default()
-                    },
-                )
-                .await
-                .context("error creating and sharing torrent")?;
-
-            spawn_stats_printer(session.clone());
-
-            tracing::warn!(
-                "WARNING: torrents are public, anyone can download it, even if they don't have the magnet link"
-            );
-            println!("share this magnet link: {}", create_result.as_magnet());
-
-            http_api_fut.await
+            run_share(share_opts, &opts, sopts, http_api_opts, log_config, cancel).await
         }
         SubCommand::Completions(_) => unreachable!(),
     }
+}
+
+fn configure_persistence(
+    sopts: &mut SessionOptions,
+    start_opts: &ServerStartOptions,
+) -> anyhow::Result<()> {
+    if start_opts.disable_persistence {
+        return Ok(());
+    }
+    let Some(p) = start_opts.persistence_location.as_ref() else {
+        sopts.persistence = Some(SessionPersistenceConfig::Json { folder: None });
+        return Ok(());
+    };
+    if !p.starts_with("postgres://") {
+        sopts.persistence = Some(SessionPersistenceConfig::Json {
+            folder: Some(p.into()),
+        });
+        return Ok(());
+    }
+    #[cfg(feature = "postgres")]
+    {
+        sopts.persistence = Some(SessionPersistenceConfig::Postgres {
+            connection_string: p.clone(),
+        });
+        return Ok(());
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        anyhow::bail!("rqbit was compiled without postgres support")
+    }
+}
+
+async fn run_server(
+    server_opts: &ServerOpts,
+    opts: &Opts,
+    mut sopts: SessionOptions,
+    mut http_api_opts: HttpApiOptions,
+    log_config: InitLoggingResult,
+    cancel: CancellationToken,
+) -> anyhow::Result<()> {
+    let ServerSubcommand::Start(start_opts) = &server_opts.subcommand;
+
+    // If the listen port wasn't set, default to 4240
+    if let Some(l) = sopts.listen.as_mut()
+        && l.listen_addr.port() == 0
+    {
+        l.listen_addr.set_port(4240);
+    }
+
+    configure_persistence(&mut sopts, start_opts)?;
+
+    http_api_opts.read_only = false;
+    sopts.fastresume = start_opts.fastresume;
+
+    let session = Session::new_with_opts(PathBuf::from(&start_opts.output_folder), sopts)
+        .await
+        .context("error initializing rqbit session")?;
+    spawn_stats_printer(session.clone());
+
+    if let Some(watch_folder) = start_opts.watch_folder.as_ref() {
+        session.watch_folder(Path::new(watch_folder));
+    }
+
+    let http_api_fut = start_http_api(
+        cancel,
+        session.clone(),
+        opts.http_api_listen_addr
+            .unwrap_or((Ipv4Addr::LOCALHOST, 3030).into()),
+        http_api_opts,
+        opts,
+        log_config,
+    )
+    .await?;
+
+    http_api_fut.await
+}
+
+/// The "download" and "share" subcommands are ephemeral, so they disable all persistence.
+fn disable_persistence(sopts: &mut SessionOptions) {
+    if let Some(ref mut dht) = sopts.dht {
+        dht.persistence = None;
+    }
+    sopts.persistence = None;
+}
+
+fn download_torrent_options(download_opts: &DownloadOpts, opts: &Opts) -> AddTorrentOptions {
+    AddTorrentOptions {
+        only_files_regex: download_opts.only_files_matching_regex.clone(),
+        overwrite: download_opts.overwrite,
+        list_only: download_opts.list,
+        force_tracker_interval: opts.force_tracker_interval,
+        sub_folder: download_opts.sub_folder.clone(),
+        initial_peers: download_opts.initial_peers.as_ref().map(|p| &p.0).cloned(),
+        disable_trackers: opts.disable_trackers,
+        ..Default::default()
+    }
+}
+
+fn log_list_only(response: &ListOnlyResponse) {
+    for (idx, fd) in response.metadata.file_infos.iter().enumerate() {
+        let included = match &response.only_files {
+            Some(files) => files.contains(&idx),
+            None => true,
+        };
+        info!(
+            "File {:?}, size {}{}",
+            fd.relative_filename,
+            SF::new(fd.len),
+            if included { "" } else { ", will skip" }
+        )
+    }
+}
+
+/// Add all the torrents asked for. Returns whether any was added, and the handles of those.
+async fn add_download_torrents(
+    session: &Arc<Session>,
+    download_opts: &DownloadOpts,
+    opts: &Opts,
+) -> anyhow::Result<(bool, Vec<Arc<ManagedTorrent>>)> {
+    let mut added = false;
+    let mut handles = Vec::new();
+
+    for path in &download_opts.torrent_path {
+        let response = match session
+            .add_torrent(
+                AddTorrent::from_cli_argument(path)?,
+                Some(download_torrent_options(download_opts, opts)),
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                error!("error adding {:?}: {:?}", &path, err);
+                continue;
+            }
+        };
+        match response {
+            AddTorrentResponse::AlreadyManaged(id, handle) => {
+                info!(
+                    "torrent {:?} is already managed, id={}",
+                    handle.info_hash(),
+                    id,
+                );
+            }
+            AddTorrentResponse::ListOnly(response) => log_list_only(&response),
+            AddTorrentResponse::Added(_, handle) => {
+                added = true;
+                handles.push(handle);
+            }
+        }
+    }
+    Ok((added, handles))
+}
+
+async fn wait_for_downloads(
+    download_opts: &DownloadOpts,
+    added: bool,
+    handles: &[Arc<ManagedTorrent>],
+    cancel: &CancellationToken,
+) -> anyhow::Result<()> {
+    if download_opts.list {
+        return Ok(());
+    }
+    if !added {
+        anyhow::bail!("no torrents were added")
+    }
+    if !download_opts.exit_on_finish {
+        // Sleep forever.
+        cancel.cancelled().await;
+        bail!("cancelled");
+    }
+    let results = futures::future::join_all(handles.iter().map(|h| h.wait_until_completed()));
+    let results = tokio::select! {
+        _ = cancel.cancelled() => {
+            bail!("cancelled");
+        },
+        r = results => r
+    };
+    if results.iter().any(|r| r.is_err()) {
+        anyhow::bail!("some downloads failed")
+    }
+    info!("All downloads completed, exiting");
+    Ok(())
+}
+
+async fn run_download(
+    download_opts: &DownloadOpts,
+    opts: &Opts,
+    mut sopts: SessionOptions,
+    http_api_opts: HttpApiOptions,
+    log_config: InitLoggingResult,
+    cancel: CancellationToken,
+) -> anyhow::Result<()> {
+    if download_opts.torrent_path.is_empty() {
+        anyhow::bail!("you must provide at least one URL to download")
+    }
+
+    disable_persistence(&mut sopts);
+
+    let mut disable_http_api = download_opts.disable_http_api;
+
+    if download_opts.list {
+        sopts.listen = None;
+        disable_http_api = true;
+    }
+
+    if let Some(listen) = sopts.listen.as_mut() {
+        // We are creating an ephemeral download, no point in port forwarding.
+        listen.enable_upnp_port_forwarding = false;
+    }
+
+    let session = Session::new_with_opts(
+        download_opts
+            .output_folder
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+        sopts,
+    )
+    .await
+    .context("error initializing rqbit session")?;
+
+    spawn_stats_printer(session.clone());
+
+    if !disable_http_api {
+        let http_api_fut = start_http_api(
+            cancel.clone(),
+            session.clone(),
+            opts.http_api_listen_addr
+                .unwrap_or((Ipv4Addr::LOCALHOST, 0).into()),
+            http_api_opts,
+            opts,
+            log_config,
+        )
+        .await?;
+        librqbit_spawn(debug_span!("http_api"), "http_api", http_api_fut);
+    }
+
+    let (added, handles) = add_download_torrents(&session, download_opts, opts).await?;
+    wait_for_downloads(download_opts, added, &handles, &cancel).await
+}
+
+fn share_version(share_opts: &ShareOpts) -> TorrentVersion {
+    if share_opts.hybrid {
+        TorrentVersion::Hybrid
+    } else if share_opts.v2 {
+        TorrentVersion::V2
+    } else {
+        TorrentVersion::V1
+    }
+}
+
+async fn run_share(
+    share_opts: &ShareOpts,
+    opts: &Opts,
+    mut sopts: SessionOptions,
+    http_api_opts: HttpApiOptions,
+    log_config: InitLoggingResult,
+    cancel: CancellationToken,
+) -> anyhow::Result<()> {
+    if share_opts.path.is_empty() {
+        anyhow::bail!("you must provide a path to share")
+    }
+
+    let path = PathBuf::from(&share_opts.path);
+    if !path.exists() {
+        anyhow::bail!("{path:?} does not exist")
+    }
+
+    disable_persistence(&mut sopts);
+
+    if sopts.listen.is_none() {
+        anyhow::bail!("you disabled all listeners, can't share");
+    }
+
+    let trackers = sopts
+        .trackers
+        .iter()
+        .chain(share_opts.trackers.iter())
+        .map(|t| t.to_string())
+        .collect();
+
+    let session = Session::new_with_opts(PathBuf::new(), sopts)
+        .await
+        .context("error initializing rqbit session")?;
+
+    let http_api_fut = start_http_api(
+        cancel,
+        session.clone(),
+        opts.http_api_listen_addr
+            .unwrap_or((Ipv6Addr::UNSPECIFIED, 0).into()),
+        http_api_opts,
+        opts,
+        log_config,
+    )
+    .await?;
+
+    let (create_result, _) = session
+        .create_and_serve_torrent(
+            &path,
+            CreateTorrentOptions {
+                name: share_opts.name.as_deref(),
+                trackers,
+                pad_files: share_opts.pad_files,
+                file_attributes: share_opts.file_attributes,
+                file_sha1: share_opts.file_sha1,
+                include_symlinks: share_opts.include_symlinks,
+                version: share_version(share_opts),
+                ..Default::default()
+            },
+        )
+        .await
+        .context("error creating and sharing torrent")?;
+
+    spawn_stats_printer(session.clone());
+
+    tracing::warn!(
+        "WARNING: torrents are public, anyone can download it, even if they don't have the magnet link"
+    );
+    println!("share this magnet link: {}", create_result.as_magnet());
+
+    http_api_fut.await
 }
 
 async fn start_http_api(
