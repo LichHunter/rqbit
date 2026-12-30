@@ -1,6 +1,3 @@
-// Lint baseline: nesting predates the limit; remove when refactored.
-#![expect(clippy::excessive_nesting)]
-
 use crate::state::UpnpServerStateInner;
 use anyhow::Context;
 use axum::response::IntoResponse;
@@ -196,6 +193,37 @@ pub(crate) fn subscription_into_response(
         .into_response()
 }
 
+async fn forward_system_update_ids(
+    brx: &mut tokio::sync::broadcast::Receiver<u64>,
+    state: &std::sync::Weak<UpnpServerStateInner>,
+    sid: &str,
+    url: &url::Url,
+) -> anyhow::Result<()> {
+    use crate::services::content_directory::subscription::notify_system_id_update;
+    loop {
+        let res = brx.recv().await;
+        let state = state.upgrade().context("upnp server dead")?;
+        let seq = state.content_directory_subscriptions.next_seq(sid)?;
+        match res {
+            Ok(system_update_id) => {
+                trace!(system_update_id, "notifying SystemUpdateId update");
+                if let Err(e) = notify_system_id_update(url, sid, seq, system_update_id).await {
+                    debug!(error=?e, "error updating UPNP subscription");
+                }
+            }
+            Err(RecvError::Lagged(by)) => {
+                warn!(by, "UPNP subscription lagged");
+                let seq = state.content_directory_subscriptions.next_seq(sid)?;
+                let system_update_id = state.system_update_id.load(Ordering::Relaxed);
+                if let Err(e) = notify_system_id_update(url, sid, seq, system_update_id).await {
+                    debug!(error=?e, "error updating UPNP subscription");
+                }
+            }
+            Err(RecvError::Closed) => return Ok(()),
+        }
+    }
+}
+
 impl UpnpServerStateInner {
     pub(crate) fn handle_content_directory_subscription_request(
         self: &Arc<Self>,
@@ -253,37 +281,9 @@ impl UpnpServerStateInner {
             let url = url.clone();
 
             async move {
-                use crate::services::content_directory::subscription::notify_system_id_update;
-                let system_update_id_notifier = async {
-                    loop {
-                        let res = brx.recv().await;
-                        let state = state.upgrade().context("upnp server dead")?;
-                        let seq = state.content_directory_subscriptions.next_seq(&sid)?;
-                        match res {
-                            Ok(system_update_id) => {
-                                trace!(system_update_id, "notifying SystemUpdateId update");
-                                if let Err(e) =
-                                    notify_system_id_update(&url, &sid, seq, system_update_id).await
-                                {
-                                    debug!(error=?e, "error updating UPNP subscription");
-                                }
-                            }
-                            Err(RecvError::Lagged(by)) => {
-                                warn!(by, "UPNP subscription lagged");
-                                let seq = state.content_directory_subscriptions.next_seq(&sid)?;
-                                let system_update_id =
-                                    state.system_update_id.load(Ordering::Relaxed);
-                                if let Err(e) =
-                                    notify_system_id_update(&url, &sid, seq, system_update_id).await
-                                {
-                                    debug!(error=?e, "error updating UPNP subscription");
-                                }
-                            }
-                            Err(RecvError::Closed) => return Ok(()),
-                        }
-                    }
-                }
-                .instrument(debug_span!("system-update-id-notifier"));
+                let system_update_id_notifier =
+                    forward_system_update_ids(&mut brx, &state, &sid, &url)
+                        .instrument(debug_span!("system-update-id-notifier"));
 
                 let timeout_notifier = async {
                     let mut timeout = timeout;

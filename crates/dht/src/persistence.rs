@@ -1,8 +1,5 @@
 // TODO: this now stores only the routing table, but we also need AT LEAST the same socket address...
 
-// Lint baseline: nesting predates the limit; remove when refactored.
-#![expect(clippy::excessive_nesting)]
-
 use anyhow::Context;
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -96,6 +93,58 @@ fn dump_dht(dht: &Dht, filename: &Path, tempfile_name: &Path) -> anyhow::Result<
         .with_context(|| format!("error renaming {tempfile_name:?} to {filename:?}"))
 }
 
+fn load_persisted(
+    config_filename: &Path,
+) -> anyhow::Result<Option<DhtSerialize<RoutingTable, PeerStore>>> {
+    let dht_json = match OpenOptions::new().read(true).open(config_filename) {
+        Ok(dht_json) => dht_json,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("error reading {config_filename:?}"));
+        }
+    };
+    let reader = BufReader::new(dht_json);
+    match serde_json::from_reader::<_, DhtSerialize<RoutingTable, PeerStore>>(reader) {
+        Ok(r) => {
+            info!(filename=?config_filename, "loaded DHT routing table from");
+            Ok(Some(r))
+        }
+        Err(e) => {
+            warn!(
+                filename=?config_filename,
+                "DHT: cannot deserialize routing table: {:#}",
+                e
+            );
+            Ok(None)
+        }
+    }
+}
+
+async fn dump_periodically(
+    dht: Dht,
+    config_filename: PathBuf,
+    dump_interval: Duration,
+) -> anyhow::Result<()> {
+    let tempfile_name = {
+        let file_name = format!("dht.json.tmp.{}", std::process::id());
+        let mut tmp = config_filename.clone();
+        tmp.set_file_name(file_name);
+        tmp
+    };
+
+    loop {
+        trace!("sleeping for {:?}", &dump_interval);
+        tokio::time::sleep(dump_interval).await;
+
+        match dump_dht(&dht, &config_filename, &tempfile_name) {
+            Ok(_) => trace!(filename=?config_filename, "dumped DHT"),
+            Err(e) => {
+                error!(filename=?config_filename, "error dumping DHT: {:#}", e)
+            }
+        }
+    }
+}
+
 impl PersistentDht {
     pub fn default_persistence_filename() -> anyhow::Result<PathBuf> {
         let dirs = get_configuration_directory("dht")?;
@@ -128,34 +177,7 @@ impl PersistentDht {
                     .with_context(|| format!("error creating dir {:?}", parent))?;
             }
 
-            let de = match OpenOptions::new().read(true).open(&config_filename) {
-                Ok(dht_json) => {
-                    let reader = BufReader::new(dht_json);
-                    match serde_json::from_reader::<_, DhtSerialize<RoutingTable, PeerStore>>(
-                        reader,
-                    ) {
-                        Ok(r) => {
-                            info!(filename=?config_filename, "loaded DHT routing table from");
-                            Some(r)
-                        }
-                        Err(e) => {
-                            warn!(
-                                filename=?config_filename,
-                                "DHT: cannot deserialize routing table: {:#}",
-                                e
-                            );
-                            None
-                        }
-                    }
-                }
-                Err(e) => match e.kind() {
-                    std::io::ErrorKind::NotFound => None,
-                    _ => {
-                        return Err(e)
-                            .with_context(|| format!("error reading {config_filename:?}"));
-                    }
-                },
-            };
+            let de = load_persisted(&config_filename)?;
             let (stored_port, routing_table, peer_store) = de
                 .map(|de| (Some(de.addr.port()), Some(de.table), de.peer_store))
                 .unwrap_or((None, None, None));
@@ -178,32 +200,13 @@ impl PersistentDht {
                 debug_span!("dht_persistence"),
                 "dht_persistence",
                 dht.cancellation_token().clone(),
-                {
-                    let dht = dht.clone();
-                    let dump_interval = persistence_config
+                dump_periodically(
+                    dht.clone(),
+                    config_filename,
+                    persistence_config
                         .dump_interval
-                        .unwrap_or_else(|| Duration::from_secs(60));
-                    async move {
-                        let tempfile_name = {
-                            let file_name = format!("dht.json.tmp.{}", std::process::id());
-                            let mut tmp = config_filename.clone();
-                            tmp.set_file_name(file_name);
-                            tmp
-                        };
-
-                        loop {
-                            trace!("sleeping for {:?}", &dump_interval);
-                            tokio::time::sleep(dump_interval).await;
-
-                            match dump_dht(&dht, &config_filename, &tempfile_name) {
-                                Ok(_) => trace!(filename=?config_filename, "dumped DHT"),
-                                Err(e) => {
-                                    error!(filename=?config_filename, "error dumping DHT: {:#}", e)
-                                }
-                            }
-                        }
-                    }
-                },
+                        .unwrap_or_else(|| Duration::from_secs(60)),
+                ),
             );
 
             Ok(dht)

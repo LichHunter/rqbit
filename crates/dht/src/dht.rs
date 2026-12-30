@@ -1,6 +1,3 @@
-// Lint baseline: nesting predates the limit; remove when refactored.
-#![expect(clippy::excessive_nesting)]
-
 use std::{
     cmp::Reverse,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
@@ -378,25 +375,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
             async move {
                 let this = &this;
                 // Looper adds root nodes to the queue every 60 seconds.
-                let looper = {
-                    async move {
-                        let mut iteration = 0;
-                        loop {
-                            trace!("iteration {}", iteration);
-                            let sleep = match this.get_peers_root(is_v4) {
-                                Ok(0) => Duration::from_secs(1),
-                                Ok(n) if n < 8 => REQUERY_INTERVAL / 8 * (n as u32),
-                                Ok(_) => REQUERY_INTERVAL,
-                                Err(e) => {
-                                    error!("dht: error in get_peers_root(): {e:#}");
-                                    return Err::<(), crate::Error>(e);
-                                }
-                            };
-                            tokio::time::sleep(sleep).await;
-                            iteration += 1;
-                        }
-                    }
-                };
+                let looper = this.requery_root_forever(is_v4);
                 tokio::pin!(looper);
 
                 let mut futs = FuturesUnordered::new();
@@ -418,6 +397,24 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                 }
             },
         )
+    }
+
+    async fn requery_root_forever(&self, is_v4: bool) -> crate::Result<()> {
+        let mut iteration = 0;
+        loop {
+            trace!("iteration {}", iteration);
+            let sleep = match self.get_peers_root(is_v4) {
+                Ok(0) => Duration::from_secs(1),
+                Ok(n) if n < 8 => REQUERY_INTERVAL / 8 * (n as u32),
+                Ok(_) => REQUERY_INTERVAL,
+                Err(e) => {
+                    error!("dht: error in get_peers_root(): {e:#}");
+                    return Err(e);
+                }
+            };
+            tokio::time::sleep(sleep).await;
+            iteration += 1;
+        }
     }
 
     fn get_peers_root(&self, is_v4: bool) -> crate::Result<usize> {
@@ -829,7 +826,6 @@ impl DhtState {
         CompactNodeInfo::new_from_iter(it)
     }
 
-    #[expect(clippy::too_many_lines)]
     fn on_received_message(
         self: &Arc<Self>,
         msg: Message<ByteBufOwned>,
@@ -839,66 +835,64 @@ impl DhtState {
             return Err(Error::AddressFamily);
         }
         match &msg.kind {
-            // If it's a response to a request we made, find the request task, notify it with the response,
-            // and let it handle it.
             MessageKind::Error(_) | MessageKind::Response(_) => {
-                let tid = msg
-                    .get_our_transaction_id()
-                    .ok_or(Error::BadTransactionId)?;
-                let request = match self
-                    .inflight_by_transaction_id
-                    .remove(&(tid, addr))
-                    .map(|(_, v)| v)
-                {
-                    Some(req) => req,
-                    None => {
-                        trace!(?msg, "outstanding request not found");
-                        return Err(Error::RequestNotFound);
-                    }
-                };
-
-                // BEP 42: responses from non-compliant nodes are still delivered, so the
-                // lookup can use their nodes/peers, but the node is not admitted to the
-                // routing table, not marked as responded, and its token must not be used
-                // (see `compliant` in ResponseOrError). Its `ip` field is also ignored:
-                // our own node ID is derived from the observed address, and the transition
-                // rule only asks us not to block non-compliant nodes, not to trust them.
-                let compliant = match &msg.kind {
-                    MessageKind::Response(response) => {
-                        crate::node_id::is_valid(response.id, addr.ip())
-                    }
-                    _ => true,
-                };
-                if let MessageKind::Response(response) = &msg.kind
-                    && compliant
-                {
-                    self.observe_external_address(msg.ip);
-                    let mut table = self.get_table_for_addr(addr).write();
-                    table.add_node(response.id, addr);
-                    table.mark_response(&response.id, now());
-                }
-                let response_or_error = match msg.kind {
-                    MessageKind::Error(e) => ResponseOrError::Error(e),
-                    MessageKind::Response(response) => ResponseOrError::Response {
-                        response,
-                        compliant,
-                    },
-                    _ => unreachable!(),
-                };
-                match request.done.send(Ok(response_or_error)) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        debug!(
-                            "received response, but the receiver task is closed: {:?}",
-                            e
-                        );
-                    }
-                }
-                return Ok(());
+                self.on_received_response(msg, addr)
             }
-            _ => {}
+            _ => self.on_received_query(msg, addr),
+        }
+    }
+
+    // If it's a response to a request we made, find the request task, notify it with the response,
+    // and let it handle it.
+    fn on_received_response(
+        &self,
+        msg: Message<ByteBufOwned>,
+        addr: SocketAddr,
+    ) -> crate::Result<()> {
+        let tid = msg
+            .get_our_transaction_id()
+            .ok_or(Error::BadTransactionId)?;
+        let Some((_, request)) = self.inflight_by_transaction_id.remove(&(tid, addr)) else {
+            trace!(?msg, "outstanding request not found");
+            return Err(Error::RequestNotFound);
         };
 
+        // BEP 42: responses from non-compliant nodes are still delivered, so the
+        // lookup can use their nodes/peers, but the node is not admitted to the
+        // routing table, not marked as responded, and its token must not be used
+        // (see `compliant` in ResponseOrError). Its `ip` field is also ignored:
+        // our own node ID is derived from the observed address, and the transition
+        // rule only asks us not to block non-compliant nodes, not to trust them.
+        let compliant = match &msg.kind {
+            MessageKind::Response(response) => crate::node_id::is_valid(response.id, addr.ip()),
+            _ => true,
+        };
+        if let MessageKind::Response(response) = &msg.kind
+            && compliant
+        {
+            self.observe_external_address(msg.ip);
+            let mut table = self.get_table_for_addr(addr).write();
+            table.add_node(response.id, addr);
+            table.mark_response(&response.id, now());
+        }
+        let response_or_error = match msg.kind {
+            MessageKind::Error(e) => ResponseOrError::Error(e),
+            MessageKind::Response(response) => ResponseOrError::Response {
+                response,
+                compliant,
+            },
+            _ => unreachable!(),
+        };
+        if let Err(e) = request.done.send(Ok(response_or_error)) {
+            debug!(
+                "received response, but the receiver task is closed: {:?}",
+                e
+            );
+        }
+        Ok(())
+    }
+
+    fn on_received_query(&self, msg: Message<ByteBufOwned>, addr: SocketAddr) -> crate::Result<()> {
         if self.read_only {
             return Ok(());
         }
@@ -931,66 +925,38 @@ impl DhtState {
 
         trace!("received query from {addr}: {msg:?}");
 
+        let tid = msg.transaction_id;
         match &msg.kind {
-            // Otherwise, respond to a query.
             MessageKind::PingRequest(req) => {
-                let message = Message {
-                    read_only: false,
-                    transaction_id: msg.transaction_id,
-                    version: None,
-                    ip: Some(addr),
-                    kind: MessageKind::Response(bprotocol::Response {
+                self.mark_last_query_if(compliant, addr, &req.id);
+                self.send_query_response(
+                    tid,
+                    addr,
+                    bprotocol::Response {
                         id: self.node_id(),
                         ..Default::default()
-                    }),
-                };
-                if compliant {
-                    self.get_table_for_addr(addr)
-                        .write()
-                        .mark_last_query(&req.id, now());
-                }
-                self.worker_sender
-                    .send(WorkerSendRequest {
-                        our_tid: None,
-                        message,
-                        addr,
-                    })
-                    .ok()
-                    .ok_or(Error::DhtDead)?;
-                Ok(())
+                    },
+                )
             }
             MessageKind::AnnouncePeer(ann) => {
-                if compliant {
-                    self.get_table_for_addr(addr)
-                        .write()
-                        .mark_last_query(&ann.id, now());
-                }
+                self.mark_last_query_if(compliant, addr, &ann.id);
                 let stored = self.peer_store.store_peer(ann, addr);
                 trace!("{addr}: stored_peer={stored:?}, announce={ann:?}");
-                return match stored {
-                    Ok(()) => {
-                        let message = Message {
-                            read_only: false,
-                            transaction_id: msg.transaction_id,
-                            version: None,
-                            ip: Some(addr),
-                            kind: MessageKind::Response(bprotocol::Response {
-                                id: self.node_id(),
-                                ..Default::default()
-                            }),
-                        };
-                        self.send_message(message, addr)
-                    }
-                    Err(StorePeerError::BadToken) => {
-                        self.send_error(msg.transaction_id, addr, 203, "Bad Token")
-                    }
+                match stored {
+                    Ok(()) => self.send_query_response(
+                        tid,
+                        addr,
+                        bprotocol::Response {
+                            id: self.node_id(),
+                            ..Default::default()
+                        },
+                    ),
+                    Err(StorePeerError::BadToken) => self.send_error(tid, addr, 203, "Bad Token"),
                     Err(StorePeerError::InvalidPort) => {
-                        self.send_error(msg.transaction_id, addr, 203, "Protocol Error")
+                        self.send_error(tid, addr, 203, "Protocol Error")
                     }
-                    Err(StorePeerError::Full) => {
-                        self.send_error(msg.transaction_id, addr, 202, "Server Error")
-                    }
-                };
+                    Err(StorePeerError::Full) => self.send_error(tid, addr, 202, "Server Error"),
+                }
             }
             MessageKind::GetPeersRequest(req) => {
                 let want = req
@@ -998,17 +964,11 @@ impl DhtState {
                     .unwrap_or(if addr.is_ipv6() { Want::V6 } else { Want::V4 });
                 let (nodes, nodes6) = self.generate_compact_nodes_both(req.info_hash, want);
                 let compact_peer_info = self.peer_store.get_for_info_hash(req.info_hash, want);
-                if compliant {
-                    self.get_table_for_addr(addr)
-                        .write()
-                        .mark_last_query(&req.id, now());
-                }
-                let message = Message {
-                    read_only: false,
-                    transaction_id: msg.transaction_id,
-                    version: None,
-                    ip: Some(addr),
-                    kind: MessageKind::Response(bprotocol::Response {
+                self.mark_last_query_if(compliant, addr, &req.id);
+                self.send_query_response(
+                    tid,
+                    addr,
+                    bprotocol::Response {
                         id: self.node_id(),
                         nodes,
                         nodes6,
@@ -1017,52 +977,52 @@ impl DhtState {
                         token: Some(ByteBufOwned::from(
                             &self.peer_store.gen_token_for(addr.ip())[..],
                         )),
-                    }),
-                };
-                self.worker_sender
-                    .send(WorkerSendRequest {
-                        our_tid: None,
-                        message,
-                        addr,
-                    })
-                    .ok()
-                    .ok_or(Error::DhtDead)?;
-                Ok(())
+                    },
+                )
             }
             MessageKind::FindNodeRequest(req) => {
                 let want = req
                     .want
                     .unwrap_or(if addr.is_ipv6() { Want::V6 } else { Want::V4 });
                 let (nodes, nodes6) = self.generate_compact_nodes_both(req.target, want);
-                if compliant {
-                    self.get_table_for_addr(addr)
-                        .write()
-                        .mark_last_query(&req.id, now());
-                }
-                let message = Message {
-                    read_only: false,
-                    transaction_id: msg.transaction_id,
-                    version: None,
-                    ip: Some(addr),
-                    kind: MessageKind::Response(bprotocol::Response {
+                self.mark_last_query_if(compliant, addr, &req.id);
+                self.send_query_response(
+                    tid,
+                    addr,
+                    bprotocol::Response {
                         id: self.node_id(),
                         nodes,
                         nodes6,
                         ..Default::default()
-                    }),
-                };
-                self.worker_sender
-                    .send(WorkerSendRequest {
-                        our_tid: None,
-                        message,
-                        addr,
-                    })
-                    .ok()
-                    .ok_or(Error::DhtDead)?;
-                Ok(())
+                    },
+                )
             }
             _ => unreachable!(),
         }
+    }
+
+    fn mark_last_query_if(&self, compliant: bool, addr: SocketAddr, id: &Id20) {
+        if compliant {
+            self.get_table_for_addr(addr)
+                .write()
+                .mark_last_query(id, now());
+        }
+    }
+
+    fn send_query_response(
+        &self,
+        transaction_id: ByteBufOwned,
+        addr: SocketAddr,
+        response: bprotocol::Response<ByteBufOwned>,
+    ) -> crate::Result<()> {
+        let message = Message {
+            read_only: false,
+            transaction_id,
+            version: None,
+            ip: Some(addr),
+            kind: MessageKind::Response(response),
+        };
+        self.send_message(message, addr)
     }
 
     fn send_message(&self, message: Message<ByteBufOwned>, addr: SocketAddr) -> crate::Result<()> {
