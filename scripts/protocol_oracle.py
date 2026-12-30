@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 EXPECTED_VERSION = "2.1.2"
 CONTROL_LIMIT = 4096
 POLL_INTERVAL = 0.05
+IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
 
 
 class OracleError(Exception):
@@ -31,7 +32,17 @@ def parse_timeout(value):
     return seconds
 
 
-def parse_peer(value):
+def parse_port(port_text):
+    if not port_text.isascii() or not port_text.isdecimal():
+        raise argparse.ArgumentTypeError("peer must be HOST:PORT")
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("peer port must be between 1 and 65535")
+    return port
+
+
+def parse_ipv4_peer(value):
+    """A numeric IPv4 loopback HOST:PORT. Used for trackers and DHT bootstrap nodes."""
     host, separator, port_text = value.rpartition(":")
     if not separator or not host or not port_text.isascii() or not port_text.isdecimal():
         raise argparse.ArgumentTypeError("peer must be HOST:PORT")
@@ -43,10 +54,33 @@ def parse_peer(value):
         ) from error
     if not address.is_loopback:
         raise argparse.ArgumentTypeError("peer HOST must be an IPv4 loopback address")
-    port = int(port_text)
-    if not 1 <= port <= 65535:
-        raise argparse.ArgumentTypeError("peer port must be between 1 and 65535")
-    return str(address), port
+    return str(address), parse_port(port_text)
+
+
+def parse_peer(value):
+    """An explicit peer: a numeric IPv4 loopback HOST:PORT, or exactly [::1]:PORT.
+
+    No DNS, no scope ids, no IPv4-mapped IPv6 and no other IPv6 address.
+    """
+    if not value.startswith("["):
+        return parse_ipv4_peer(value)
+    host, separator, port_text = value.rpartition("]:")
+    host = host[1:]
+    if not separator or not host or not port_text.isascii() or not port_text.isdecimal():
+        raise argparse.ArgumentTypeError("peer must be [IPV6]:PORT")
+    try:
+        address = ipaddress.IPv6Address(host)
+    except ipaddress.AddressValueError as error:
+        raise argparse.ArgumentTypeError(
+            "peer HOST must be the numeric IPv6 loopback address ::1; DNS is not allowed"
+        ) from error
+    if "%" in host or address != IPV6_LOOPBACK:
+        raise argparse.ArgumentTypeError("peer HOST must be the IPv6 loopback address ::1")
+    return str(address), parse_port(port_text)
+
+
+def peer_is_ipv6(peer):
+    return ":" in peer[0]
 
 
 def parse_hex_hash(length):
@@ -91,7 +125,7 @@ def validate_local_tracker(value):
             raise ValueError("only HTTP and UDP trackers are supported")
         if parsed.username is not None or parsed.password is not None or parsed.fragment:
             raise ValueError("tracker credentials and fragments are not allowed")
-        parse_peer(parsed.netloc)
+        parse_ipv4_peer(parsed.netloc)
     except (ValueError, argparse.ArgumentTypeError) as error:
         raise OracleError(
             f"tracker must be an HTTP/UDP numeric IPv4 loopback URL with an explicit "
@@ -196,6 +230,7 @@ def run_make(lt, arguments):
         or arguments.dht_bootstrap
         or arguments.info_hash_v1 is not None
         or arguments.info_hash_v2 is not None
+        or arguments.ipv6
     ):
         raise OracleError(
             "--make-torrent requires only --root, --torrent-version and --piece-length"
@@ -305,6 +340,7 @@ def run_scrape_only(lt, session, handle, parameters, arguments, deadline, fatal_
                 "ready": True,
                 "port": port,
                 "version": EXPECTED_VERSION,
+                "address_family": "ipv4",
                 "private": parameters.ti.priv(),
                 "info_hash_v1": identity(parameters.ti.info_hashes())[0],
                 "info_hash_v2": identity(parameters.ti.info_hashes())[1],
@@ -336,6 +372,19 @@ def run(arguments, deadline):
         raise OracleError("--torrent-version and --piece-length require --make-torrent")
     if arguments.mode is None:
         raise OracleError("--mode is required unless --make-torrent is used")
+    # One loopback family per run: IPv6 when asked for or when any explicit peer is [::1].
+    ipv6 = arguments.ipv6 or any(peer_is_ipv6(peer) for peer in arguments.peer)
+    if ipv6 and not all(peer_is_ipv6(peer) for peer in arguments.peer):
+        raise OracleError("--ipv6 and IPv6 peers cannot be mixed with IPv4 peers")
+    if ipv6 and (
+        arguments.transport != "tcp"
+        or arguments.allow_local_trackers
+        or arguments.dht_bootstrap
+        or arguments.scrape_only
+    ):
+        raise OracleError(
+            "IPv6 loopback (--ipv6 or a [::1] peer) requires TCP and no local trackers, DHT bootstrap or scraping"
+        )
     metadata_mode = arguments.info_hash_v1 is not None or arguments.info_hash_v2 is not None
     if metadata_mode and arguments.torrent is not None:
         raise OracleError("--info-hash-v1/--info-hash-v2 cannot be combined with --torrent")
@@ -473,8 +522,8 @@ def run(arguments, deadline):
 
     categories = lt.alert.category_t
     settings = {
-        "listen_interfaces": "127.0.0.1:0",
-        "outgoing_interfaces": "127.0.0.1",
+        "listen_interfaces": "[::1]:0" if ipv6 else "127.0.0.1:0",
+        "outgoing_interfaces": "::1" if ipv6 else "127.0.0.1",
         "listen_system_port_fallback": False,
         "enable_dht": False,
         "dht_bootstrap_nodes": "",
@@ -603,6 +652,7 @@ def run(arguments, deadline):
                         "ready": True,
                         "port": port,
                         "version": EXPECTED_VERSION,
+                        "address_family": "ipv6" if ipv6 else "ipv4",
                         "private": None if metadata_mode else parameters.ti.priv(),
                         "info_hash_v1": requested_identity[0],
                         "info_hash_v2": requested_identity[1],
@@ -716,7 +766,19 @@ def main():
     parser.add_argument("--torrent-version", choices=("v2", "hybrid"))
     parser.add_argument("--piece-length", type=parse_piece_length, metavar="BYTES")
     parser.add_argument("--transport", choices=("tcp", "utp"), default="tcp")
-    parser.add_argument("--peer", type=parse_peer, action="append", default=[], metavar="HOST:PORT")
+    parser.add_argument(
+        "--peer",
+        type=parse_peer,
+        action="append",
+        default=[],
+        metavar="HOST:PORT",
+        help="explicit peer: a numeric IPv4 loopback HOST:PORT or exactly [::1]:PORT (then the oracle listens on [::1]; one family per run); no DNS",
+    )
+    parser.add_argument(
+        "--ipv6",
+        action="store_true",
+        help="listen on the IPv6 loopback [::1] instead of 127.0.0.1 (implied by [::1] peers); TCP only, no local trackers, DHT bootstrap or scraping",
+    )
     parser.add_argument("--only-files", type=parse_only_files, metavar="INDEX[,INDEX...]")
     parser.add_argument(
         "--defer-completion-recheck",
@@ -746,7 +808,7 @@ def main():
     parser.add_argument(
         "--dht-bootstrap",
         action="append",
-        type=parse_peer,
+        type=parse_ipv4_peer,
         default=[],
         metavar="IP:PORT",
         help="opt in to DHT-only TCP discovery through numeric IPv4 loopback bootstrap nodes; repeat for multiple roots; cannot be combined with peers or trackers",

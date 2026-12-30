@@ -67,6 +67,8 @@ struct OracleOptions {
     scrape_only: bool,
     superseed_leecher: bool,
     dht_bootstrap: Vec<SocketAddr>,
+    /// Listen on the IPv6 loopback `[::1]` instead of `127.0.0.1` (`--ipv6`).
+    ipv6: bool,
 }
 
 impl Oracle {
@@ -145,6 +147,12 @@ impl Oracle {
         let python = std::env::var_os("RQBIT_ORACLE_PYTHON")
             .context("set RQBIT_ORACLE_PYTHON to the pinned protocol-oracle.nix interpreter")?;
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/protocol_oracle.py");
+        // The oracle listens on `[::1]` when asked, or when any explicit peer is on it.
+        let ipv6 = options.ipv6
+            || peer
+                .iter()
+                .chain(&options.additional_peers)
+                .any(SocketAddr::is_ipv6);
         let mut command = Command::new(python);
         command
             .arg(script)
@@ -197,6 +205,9 @@ impl Oracle {
         for bootstrap in &options.dht_bootstrap {
             command.arg("--dht-bootstrap").arg(bootstrap.to_string());
         }
+        if ipv6 {
+            command.arg("--ipv6");
+        }
 
         let mut child = command
             .spawn()
@@ -207,7 +218,11 @@ impl Oracle {
             child,
             input,
             output,
-            address: ([127, 0, 0, 1], 0).into(),
+            address: if ipv6 {
+                (std::net::Ipv6Addr::LOCALHOST, 0).into()
+            } else {
+                ([127, 0, 0, 1], 0).into()
+            },
             private: false,
             trackers: Vec::new(),
             info_hashes: (None, None),
@@ -235,6 +250,10 @@ impl Oracle {
                 "oracle redundant-connection policy differs from requested scope: {ready}"
             );
         }
+        ensure!(
+            ready["address_family"] == if ipv6 { "ipv6" } else { "ipv4" },
+            "oracle listens on another address family than requested: {ready}"
+        );
         let port = ready["port"].as_u64().context("missing oracle port")?;
         oracle.address.set_port(u16::try_from(port)?);
         ensure!(
@@ -693,6 +712,7 @@ async fn libtorrent_oracle_rejects_non_loopback_tracker_urls() -> Result<()> {
         "http://localhost:12345/announce",
         "http://192.0.2.1:12345/announce",
         "udp://[::1]:12345/announce",
+        "http://[::1]:12345/announce",
         "http://127.0.0.1/announce",
         "http://127.0.0.1:0/announce",
         "http://127.0.0.1:65536/announce",
