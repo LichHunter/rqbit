@@ -31,11 +31,14 @@ use crate::{
 
 /// Fetch the info dict of the torrent `expected` (a magnet's identity) from one peer (BEP 9).
 ///
-/// The peer is dialed with `expected.primary()`. The assembled bytes must verify against every
+/// The peer is dialed with `dial_id`: the id of the swarm it was found in (one of the magnet's
+/// protocol ids). The assembled bytes must verify against every
 /// hash the magnet has, see [`InfoHashes::verify_info_bytes`]; on a mismatch this peer's
 /// metadata is an error (and the caller tries other peers).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_metainfo_from_peer(
     addr: SocketAddr,
+    dial_id: Id20,
     peer_id: Id20,
     expected: InfoHashes,
     peer_connection_options: Option<PeerConnectionOptions>,
@@ -43,7 +46,7 @@ pub(crate) async fn read_metainfo_from_peer(
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
 ) -> anyhow::Result<FetchedInfo> {
-    let info_hash = expected.primary();
+    let info_hash = dial_id;
     let (result_tx, result_rx) = tokio::sync::oneshot::channel::<FetchedInfo>();
     let (writer_tx, writer_rx) = tokio::sync::mpsc::unbounded_channel::<WriterRequest>();
     let handler = Handler {

@@ -302,6 +302,10 @@ pub(crate) struct LivePeerState {
     /// hash messages.
     pub supports_v2: bool,
 
+    /// The connection is a BEP 52 v2 one: its handshake settled on the torrent's truncated v2
+    /// hash, directly or by an upgrade. Hash messages flow only on these.
+    pub protocol_v2: bool,
+
     /// Our choking state towards this peer.
     pub choke: Box<UploadChoke>,
 }
@@ -352,6 +356,7 @@ impl LivePeerState {
             supports_holepunch: false,
             upload_only: false,
             supports_v2: false,
+            protocol_v2: false,
             choke: Box::new(UploadChoke {
                 slot: None,
                 last_unchoked_seq: 0,

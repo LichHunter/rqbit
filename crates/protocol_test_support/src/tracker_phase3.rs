@@ -111,6 +111,8 @@ pub enum UdpReply {
 
 struct TrackerState {
     peers: Vec<SocketAddr>,
+    /// Peers returned for one info hash instead of `peers`.
+    peers_by_hash: BTreeMap<[u8; 20], Vec<SocketAddr>>,
     stats: BTreeMap<[u8; 20], ScrapeStats>,
     interval: u32,
     announce_body: Option<Vec<u8>>,
@@ -127,6 +129,7 @@ impl TrackerState {
         validate_peers(&peers)?;
         return Ok(Self {
             peers,
+            peers_by_hash: BTreeMap::new(),
             stats: BTreeMap::new(),
             interval: 1,
             announce_body: None,
@@ -137,6 +140,10 @@ impl TrackerState {
             announces: Vec::new(),
             scrapes: Vec::new(),
         });
+    }
+
+    fn peers_for(&self, hash: &[u8; 20]) -> &[SocketAddr] {
+        return self.peers_by_hash.get(hash).unwrap_or(&self.peers);
     }
 
     fn stats(&self, hash: &[u8; 20]) -> ScrapeStats {
@@ -239,6 +246,18 @@ macro_rules! tracker_methods {
         pub fn set_peers(&self, peers: Vec<SocketAddr>) -> Result<()> {
             validate_peers(&peers)?;
             self.state.lock().unwrap().peers = peers;
+            return Ok(());
+        }
+
+        /// The peers to answer announces for `hash` with, instead of the default ones.
+        pub fn set_peers_for_hash(&self, hash: [u8; 20], peers: Vec<SocketAddr>) -> Result<()> {
+            validate_peers(&peers)?;
+            let mut state = self.state.lock().unwrap();
+            ensure!(
+                state.peers_by_hash.contains_key(&hash) || state.peers_by_hash.len() < 16,
+                "per-hash peers limit exceeded"
+            );
+            state.peers_by_hash.insert(hash, peers);
             return Ok(());
         }
 
@@ -396,9 +415,9 @@ fn announce_body(state: &TrackerState, hash: &[u8; 20]) -> Vec<u8> {
     bstring(&mut output, b"interval");
     binteger(&mut output, state.interval);
     bstring(&mut output, b"peers");
-    bstring(&mut output, &compact_peers(&state.peers, false));
+    bstring(&mut output, &compact_peers(state.peers_for(hash), false));
     bstring(&mut output, b"peers6");
-    bstring(&mut output, &compact_peers(&state.peers, true));
+    bstring(&mut output, &compact_peers(state.peers_for(hash), true));
     output.push(b'e');
     return output;
 }
@@ -813,6 +832,9 @@ fn parse_udp_announce(
 
 struct UdpConnections {
     issued: HashMap<SocketAddr, (u64, Instant)>,
+    /// Connection IDs that a later connect of the same source displaced from `issued`. A client
+    /// may hold several (one per announcer sharing its socket) until they expire.
+    retired: HashMap<(SocketAddr, u64), Instant>,
     next: u64,
 }
 
@@ -839,8 +861,11 @@ impl UdpConnections {
             );
             self.issued
                 .retain(|_, (_, issued)| issued.elapsed() < Duration::from_secs(60));
+            self.retired
+                .retain(|_, issued| issued.elapsed() < Duration::from_secs(60));
             ensure!(
-                self.issued.contains_key(&source) || self.issued.len() < 128,
+                (self.issued.contains_key(&source) || self.issued.len() < 128)
+                    && self.retired.len() < 128,
                 "UDP connection cache full"
             );
             self.next = self
@@ -848,7 +873,9 @@ impl UdpConnections {
                 .checked_add(1)
                 .context("UDP connection ID overflow")?;
             let id = self.next;
-            self.issued.insert(source, (id, Instant::now()));
+            if let Some((previous, issued)) = self.issued.insert(source, (id, Instant::now())) {
+                self.retired.insert((source, previous), issued);
+            }
             reply.extend_from_slice(&id.to_be_bytes());
             return Ok((RequestKind::Connect, reply));
         }
@@ -856,10 +883,15 @@ impl UdpConnections {
             .issued
             .get(&source)
             .context("unknown UDP connection source")?;
-        ensure!(
-            *id == read_u64(raw, 0)? && issued.elapsed() < Duration::from_secs(60),
-            "invalid or expired UDP connection ID"
-        );
+        let given = read_u64(raw, 0)?;
+        let valid = if *id == given {
+            issued.elapsed() < Duration::from_secs(60)
+        } else {
+            self.retired
+                .get(&(source, given))
+                .is_some_and(|issued| issued.elapsed() < Duration::from_secs(60))
+        };
+        ensure!(valid, "invalid or expired UDP connection ID");
         match action {
             1 => {
                 let observation =
@@ -868,7 +900,10 @@ impl UdpConnections {
                 reply.extend_from_slice(&state.interval.to_be_bytes());
                 reply.extend_from_slice(&stats.incomplete.to_be_bytes());
                 reply.extend_from_slice(&stats.complete.to_be_bytes());
-                reply.extend_from_slice(&compact_peers(&state.peers, source.is_ipv6()));
+                reply.extend_from_slice(&compact_peers(
+                    state.peers_for(&observation.info_hash),
+                    source.is_ipv6(),
+                ));
                 state.announces.push(observation);
                 return Ok((RequestKind::Announce, reply));
             }
@@ -904,6 +939,7 @@ async fn serve_udp(socket: UdpSocket, state: Arc<Mutex<TrackerState>>) -> Result
     let mut packet = vec![0; MAX_REPLY_BYTES + 1];
     let mut connections = UdpConnections {
         issued: HashMap::new(),
+        retired: HashMap::new(),
         next: 0x5033000000000000,
     };
     loop {
@@ -1699,6 +1735,7 @@ mod tests {
     fn udp_decoder_rejects_invalid_actions_sizes_and_scrape_duplicates() -> Result<()> {
         let mut connections = UdpConnections {
             issued: HashMap::new(),
+            retired: HashMap::new(),
             next: 0,
         };
         let mut state = TrackerState::new(Vec::new())?;
@@ -2067,6 +2104,7 @@ mod tests {
         let mut state = TrackerState::new(Vec::new())?;
         let mut connections = UdpConnections {
             issued: HashMap::new(),
+            retired: HashMap::new(),
             next: 0,
         };
         let mut connect = 0x41727101980u64.to_be_bytes().to_vec();

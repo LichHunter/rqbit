@@ -357,11 +357,9 @@ async fn namespace_case() -> Result<()> {
     return Ok(());
 }
 
-#[tokio::test]
-async fn lsd_multicast_batches_and_filters_in_unprivileged_namespace() -> Result<()> {
-    if std::env::var_os(CHILD_ENV).is_some() {
-        return namespace_case().await;
-    }
+/// Run the test `name` again in an isolated loopback-only network namespace, with
+/// [`CHILD_ENV`] set.
+async fn run_in_namespace(name: &str) -> Result<()> {
     let probe = Command::new("unshare")
         .args(["--user", "--map-root-user", "--net", "true"])
         .stdin(Stdio::null())
@@ -385,11 +383,7 @@ async fn lsd_multicast_batches_and_filters_in_unprivileged_namespace() -> Result
         .arg("ip link set lo up multicast on && ip route add 239.0.0.0/8 dev lo && exec \"$@\"")
         .arg("rqbit-phase4-lsd")
         .arg(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "lsd_multicast_batches_and_filters_in_unprivileged_namespace",
-            "--nocapture",
-        ])
+        .args(["--exact", name, "--nocapture"])
         .env(CHILD_ENV, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
@@ -402,4 +396,96 @@ async fn lsd_multicast_batches_and_filters_in_unprivileged_namespace() -> Result
         .context("isolated LSD test timed out")??;
     ensure!(status.success(), "isolated LSD test failed: {status}");
     return Ok(());
+}
+
+#[tokio::test]
+async fn lsd_multicast_batches_and_filters_in_unprivileged_namespace() -> Result<()> {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return namespace_case().await;
+    }
+    return run_in_namespace("lsd_multicast_batches_and_filters_in_unprivileged_namespace").await;
+}
+
+/// Wait until the multicast announces of the session, `port` in them, have carried every hash in
+/// `hashes` (a hybrid's two ids may share a packet, or not).
+async fn wait_for_session_announces(
+    observer: &UdpSocket,
+    mut hashes: Vec<Id20>,
+    port: u16,
+) -> Result<()> {
+    let expected_port = format!("Port: {port}\r\n");
+    let mut buffer = [0; 2048];
+    while !hashes.is_empty() {
+        let (size, _) = observer.recv_from(&mut buffer).await?;
+        let message = std::str::from_utf8(&buffer[..size])?;
+        if message.contains(&expected_port) {
+            hashes.retain(|hash| !message.contains(&format!("Infohash: {}\r\n", hash.as_string())));
+        }
+    }
+    return Ok(());
+}
+
+/// BEP 52: a hybrid torrent is announced over LSD under both of its ids, the v1 hash and the
+/// truncated v2 hash.
+async fn hybrid_announce_case() -> Result<()> {
+    let observer = observer()?;
+    let data = TempDir::new()?;
+    let dir = data.path().join("hybrid");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("a.bin"), vec![7u8; 40_000])?;
+    std::fs::write(dir.join("b.bin"), vec![9u8; 20_000])?;
+    let created = librqbit::create_torrent(
+        &dir,
+        librqbit::CreateTorrentOptions {
+            name: Some("hybrid"),
+            piece_length: Some(32768),
+            version: librqbit_core::info_hash::TorrentVersion::Hybrid,
+            ..Default::default()
+        },
+        &librqbit::spawn_utils::BlockingSpawner::new(1),
+    )
+    .await?;
+    let hashes = created.info_hashes();
+    let (v1, v2) = (
+        hashes.v1().context("no v1 hash")?,
+        hashes.v2_truncated().context("no v2 hash")?,
+    );
+    ensure!(v1 != v2);
+    let session = lsd_session(data.path()).await?;
+    let _guard = session.cancellation_token().clone().drop_guard();
+    let handle = session
+        .add_torrent(
+            AddTorrent::from_bytes(created.as_bytes()?),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                disable_trackers: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("no handle")?;
+    ensure!(handle.info_hash() == v1);
+    timeout(
+        Duration::from_secs(3),
+        wait_for_session_announces(
+            &observer,
+            vec![v1, v2],
+            session.announce_port().context("no announce port")?,
+        ),
+    )
+    .await
+    .context("a hybrid's ids were not both announced over LSD")??;
+    timeout(Duration::from_secs(2), session.stop())
+        .await
+        .context("LSD session shutdown timed out")?;
+    return Ok(());
+}
+
+#[tokio::test]
+async fn lsd_announces_both_ids_of_a_hybrid_in_unprivileged_namespace() -> Result<()> {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return hybrid_announce_case().await;
+    }
+    return run_in_namespace("lsd_announces_both_ids_of_a_hybrid_in_unprivileged_namespace").await;
 }

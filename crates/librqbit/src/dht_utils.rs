@@ -1,4 +1,4 @@
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use anyhow::Context;
 use buffers::ByteBufOwned;
@@ -7,7 +7,7 @@ use tracing::{Instrument, debug, debug_span};
 
 use crate::{
     peer_connection::PeerConnectionOptions, peer_info_reader, spawn_utils::BlockingSpawner,
-    stream_connect::StreamConnector,
+    stream_connect::StreamConnector, type_aliases::SwarmPeer,
 };
 use librqbit_core::{hash_id::Id20, info_hash::InfoHashes};
 
@@ -20,15 +20,16 @@ pub enum ReadMetainfoResult<Rx> {
         /// The identity the info dict has.
         info_hashes: InfoHashes,
         rx: Rx,
-        seen: HashSet<SocketAddr>,
+        /// The peers dialled, and the swarm (protocol id) each was first found in.
+        seen: HashMap<SocketAddr, Id20>,
     },
     ChannelClosed {
         #[allow(dead_code)]
-        seen: HashSet<SocketAddr>,
+        seen: HashMap<SocketAddr, Id20>,
     },
 }
 
-pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unpin>(
+pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SwarmPeer> + Unpin>(
     peer_id: Id20,
     expected: InfoHashes,
     initial_addrs: Vec<SocketAddr>,
@@ -37,12 +38,14 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
 ) -> ReadMetainfoResult<A> {
-    let mut seen = HashSet::<SocketAddr>::new();
+    let mut seen = HashMap::<SocketAddr, Id20>::new();
     let mut addrs = addrs_stream;
 
     let semaphore = tokio::sync::Semaphore::new(128);
 
-    let read_info_guarded = |addr| {
+    // A peer found in the swarm of one of the magnet's ids (a magnet with both `btih` and
+    // `btmh` has two) is dialled with that id.
+    let read_info_guarded = |addr, dial_id| {
         let semaphore = &semaphore;
         let connector = connector.clone();
         let client_name_and_version = client_name_and_version.clone();
@@ -50,6 +53,7 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
             let token = semaphore.acquire().await?;
             let ret = peer_info_reader::read_metainfo_from_peer(
                 addr,
+                dial_id,
                 peer_id,
                 expected,
                 peer_connection_options,
@@ -70,8 +74,8 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
     let mut unordered = FuturesUnordered::new();
 
     for a in initial_addrs {
-        seen.insert(a);
-        unordered.push(read_info_guarded(a));
+        seen.insert(a, expected.primary());
+        unordered.push(read_info_guarded(a, expected.primary()));
     }
 
     let mut addrs_completed = false;
@@ -94,9 +98,10 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
 
             next_addr = addrs.next(), if !addrs_completed => {
                 match next_addr {
-                    Some(addr) => {
-                        if seen.insert(addr) {
-                            unordered.push(read_info_guarded(addr));
+                    Some(peer) => {
+                        if let std::collections::hash_map::Entry::Vacant(entry) = seen.entry(peer.addr) {
+                            entry.insert(peer.swarm);
+                            unordered.push(read_info_guarded(peer.addr, peer.swarm));
                         }
                         continue;
                     },
@@ -137,7 +142,10 @@ mod tests {
         let info_hash = Id20::from_str("cab507494d02ebb1178b38f2e9d7be299c86b862").unwrap();
         let dht = DhtBuilder::new().await.unwrap();
 
-        let peer_rx = dht.get_peers(info_hash, None);
+        let peer_rx = dht.get_peers(info_hash, None).map(move |addr| SwarmPeer {
+            addr,
+            swarm: info_hash,
+        });
         let peer_id = generate_peer_id(b"-xx1234-");
         match read_metainfo_from_peer_receiver(
             peer_id,

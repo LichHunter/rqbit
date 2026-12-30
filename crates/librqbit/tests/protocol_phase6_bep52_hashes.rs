@@ -764,8 +764,11 @@ enum Mode {
     Lie,
     /// Turn every `hashes` message into a `hash reject`.
     Reject,
-    /// Say, in the handshake, that the peer speaks v2.
+    /// A v1 connection to a seeder that says, in its handshake, that it speaks v2: the offer
+    /// of an upgrade never reaches it, and its answer has the v2 bit set.
     ClaimV2,
+    /// A v1 connection: the offer of an upgrade never reaches the seeder.
+    StayV1,
 }
 
 #[derive(Default)]
@@ -850,6 +853,12 @@ impl Proxy {
         let (mut server_read, mut server_write) = server.into_split();
         let mut greeting = [0u8; 68];
         client_read.read_exact(&mut greeting).await?;
+        if matches!(mode, Mode::ClaimV2 | Mode::StayV1) {
+            greeting[20..28]
+                .iter_mut()
+                .zip(V2_BIT)
+                .for_each(|(b, bit)| *b &= !bit);
+        }
         server_write.write_all(&greeting).await?;
         let mut reply = [0u8; 68];
         server_read.read_exact(&mut reply).await?;
@@ -1122,11 +1131,12 @@ async fn a_hash_reject_leads_to_a_retry_with_another_peer() -> Result<()> {
     return Ok(());
 }
 
-/// A hybrid torrent only asks the peers that said they speak v2. The ones that did not may drop
-/// the connection over a message they do not know.
+/// A hybrid torrent asks for hashes only on v2 connections: the v2 bit a peer sets is not enough,
+/// as a peer on a v1 connection may drop us over a message it does not know.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hybrid_asks_only_v2_peers_and_is_fully_verified_afterwards() -> Result<()> {
-    for claims_v2 in [false, true] {
+async fn hybrid_asks_only_on_v2_connections_and_is_fully_verified_afterwards() -> Result<()> {
+    for mode in [Mode::Honest, Mode::ClaimV2, Mode::StayV1] {
+        let upgraded = mode == Mode::Honest;
         let seed_root = TempDir::new()?;
         let download_root = TempDir::new()?;
         let full = create(seed_root.path(), TorrentVersion::Hybrid).await?;
@@ -1134,11 +1144,7 @@ async fn hybrid_asks_only_v2_peers_and_is_fully_verified_afterwards() -> Result<
         let (seeder, _seed) = seed(seed_root.path(), full).await?;
         let proxy = Proxy::start(
             seeder.listen_addr().context("no listener")?,
-            if claims_v2 {
-                Mode::ClaimV2
-            } else {
-                Mode::Honest
-            },
+            mode,
             None,
             None,
         )
@@ -1147,8 +1153,9 @@ async fn hybrid_asks_only_v2_peers_and_is_fully_verified_afterwards() -> Result<
             LocalSession::new(download_root.path(), ListenerMode::TcpOnly, false).await?;
         let handle = add(&downloader, stripped, vec![proxy.address], false).await?;
         ensure!(handle.version() == TorrentVersion::Hybrid);
-        if claims_v2 {
-            // The bit is exposed per peer, while the connection is there.
+        if mode == Mode::ClaimV2 {
+            // The bit is exposed per peer, while the connection is there: and it is not a v2
+            // connection.
             wait_until("the v2 bit of the peer", || {
                 let Some(live) = handle.live() else {
                     return false;
@@ -1158,10 +1165,21 @@ async fn hybrid_asks_only_v2_peers_and_is_fully_verified_afterwards() -> Result<
             })
             .await?;
         }
-        // It downloads over v1 either way.
+        if upgraded {
+            // The seeder answered the offer with the truncated v2 hash.
+            wait_until("the connection to be upgraded", || {
+                let Some(live) = handle.live() else {
+                    return false;
+                };
+                let peers = live.per_peer_stats_snapshot(Default::default());
+                return peers.peers.values().any(|p| p.protocol_v2 == Some(true));
+            })
+            .await?;
+        }
+        // It downloads either way.
         completed(&handle).await?;
         verify_dataset(download_root.path())?;
-        if claims_v2 {
+        if upgraded {
             wait_until("v2 verification", || {
                 handle.stats().v2_verified == Some(true)
             })
@@ -1172,13 +1190,19 @@ async fn hybrid_asks_only_v2_peers_and_is_fully_verified_afterwards() -> Result<
             sleep(Duration::from_secs(2)).await;
             ensure!(
                 proxy.observed.count_from_client(ID_HASH_REQUEST) == 0,
-                "asked a peer without the v2 bit for hashes"
+                "{mode:?}: asked a peer on a v1 connection for hashes"
             );
             ensure!(handle.stats().v2_verified == Some(false));
             ensure!(missing_layers(&handle) == Some(2));
             let live = handle.live().context("not live")?;
             let peers = live.per_peer_stats_snapshot(Default::default());
-            ensure!(peers.peers.values().all(|p| p.supports_v2 == Some(false)));
+            ensure!(peers.peers.values().all(|p| p.protocol_v2 == Some(false)));
+            ensure!(
+                peers
+                    .peers
+                    .values()
+                    .all(|p| p.supports_v2 == Some(mode == Mode::ClaimV2))
+            );
         }
     }
     return Ok(());
@@ -1186,8 +1210,8 @@ async fn hybrid_asks_only_v2_peers_and_is_fully_verified_afterwards() -> Result<
 
 /// A hybrid `.torrent` that contradicts itself: the SHA-1 hashes of v1 are over content `a`, the
 /// merkle tree of v2 over content `b`.
-fn inconsistent_hybrid(name: &str, a: &[u8], b: &[u8]) -> (Vec<u8>, [u8; 20]) {
-    use sha1w::ISha1;
+fn inconsistent_hybrid(name: &str, a: &[u8], b: &[u8]) -> (Vec<u8>, [u8; 20], [u8; 20]) {
+    use sha1w::{ISha1, ISha256};
     fn sha1(bytes: &[u8]) -> [u8; 20] {
         let mut digest = sha1w::Sha1::new();
         digest.update(bytes);
@@ -1224,12 +1248,21 @@ fn inconsistent_hybrid(name: &str, a: &[u8], b: &[u8]) -> (Vec<u8>, [u8; 20]) {
     torrent.extend_from_slice(format!("{}:", layer.len()).as_bytes());
     torrent.extend_from_slice(&layer);
     torrent.extend_from_slice(b"ee");
-    return (torrent, sha1(&info));
+    // The truncated v2 hash, the id of the v2 swarm and of upgraded connections.
+    let mut digest = sha1w::Sha256::new();
+    digest.update(&info);
+    let v2: [u8; 32] = digest.finish();
+    return (torrent, sha1(&info), v2[..20].try_into().unwrap());
 }
 
 /// A peer that holds the whole of `data`'s tree (pieces of 16 KiB) and answers hash requests
-/// from it. It says it speaks v2.
-async fn layer_server(info_hash: [u8; 20], data: Vec<u8>) -> Result<(SocketAddr, JoinHandle<()>)> {
+/// from it. It speaks v2: it upgrades a connection that offers it (the v1 hash with the v2 bit)
+/// to the truncated v2 hash `v2_id`.
+async fn layer_server(
+    info_hash: [u8; 20],
+    v2_id: [u8; 20],
+    data: Vec<u8>,
+) -> Result<(SocketAddr, JoinHandle<()>)> {
     let leaves = merkle::leaves_from_data(&data);
     let layer = merkle::piece_layer_from_leaves(&leaves, 16384)?;
     let tree = Arc::new(merkle::LayerTree::new(&layer, 16384)?);
@@ -1247,8 +1280,13 @@ async fn layer_server(info_hash: [u8; 20], data: Vec<u8>) -> Result<(SocketAddr,
                 let _: Result<()> = async {
                     let mut greeting = [0u8; 68];
                     socket.read_exact(&mut greeting).await?;
+                    let upgrade = greeting[28..48] == info_hash && greeting[27] & V2_BIT[7] != 0;
                     socket
-                        .write_all(&handshake(info_hash, [9; 20], V2_BIT))
+                        .write_all(&handshake(
+                            if upgrade { v2_id } else { info_hash },
+                            [9; 20],
+                            V2_BIT,
+                        ))
                         .await?;
                     let mut bitfield = vec![0u8; pieces.div_ceil(8)];
                     for piece in 0..pieces {
@@ -1293,9 +1331,9 @@ async fn layer_server(info_hash: [u8; 20], data: Vec<u8>) -> Result<(SocketAddr,
 async fn hybrid_pieces_already_had_are_rechecked_when_the_layers_arrive() -> Result<()> {
     let a: Vec<u8> = (0..3 * 16384 / 2).map(|i| (i % 251) as u8).collect();
     let b: Vec<u8> = (0..3 * 16384 / 2).map(|i| (i * 3 % 249) as u8).collect();
-    let (torrent, info_hash) = inconsistent_hybrid("liar.bin", &a, &b);
+    let (torrent, info_hash, v2_id) = inconsistent_hybrid("liar.bin", &a, &b);
     let stripped = strip_layers(&torrent)?;
-    let (address, server) = layer_server(info_hash, b.clone()).await?;
+    let (address, server) = layer_server(info_hash, v2_id, b.clone()).await?;
 
     // The data is `a`: every piece passes v1, so the torrent starts complete.
     let root = TempDir::new()?;
@@ -1331,7 +1369,7 @@ async fn a_complete_hybrid_without_layers_becomes_fully_verified() -> Result<()>
     let (seeder, _seed) = seed(root.path(), full).await?;
     let proxy = Proxy::start(
         seeder.listen_addr().context("no listener")?,
-        Mode::ClaimV2,
+        Mode::Honest,
         None,
         None,
     )
