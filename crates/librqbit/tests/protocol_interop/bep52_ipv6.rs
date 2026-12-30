@@ -227,8 +227,8 @@ async fn rejected(
 async fn oracle_accepts_only_the_ipv6_loopback_and_only_where_it_is_proven() -> Result<()> {
     let python = std::env::var_os("RQBIT_ORACLE_PYTHON")
         .context("set RQBIT_ORACLE_PYTHON to the pinned protocol-oracle.nix interpreter")?;
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/protocol_oracle.py");
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/protocol_oracle.py");
     let directory = TempDir::new()?;
     let fixture = TorrentFixture::single_file("ipv6-args.bin", 0x1606, 16384, 16384)?;
     fixture.write_seed(directory.path())?;

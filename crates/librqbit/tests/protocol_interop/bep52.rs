@@ -620,9 +620,7 @@ enum Proxy {
 impl Proxy {
     async fn start(transport: Transport, target: SocketAddr, client: WireSource) -> Result<Self> {
         return Ok(match transport {
-            Transport::Tcp | Transport::TcpV6 => {
-                Self::Tcp(LinkProxy::start(target, client).await?)
-            }
+            Transport::Tcp | Transport::TcpV6 => Self::Tcp(LinkProxy::start(target, client).await?),
             Transport::Utp => Self::Utp(UtpProxy::start(target, client).await?),
         });
     }

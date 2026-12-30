@@ -7,7 +7,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -81,14 +81,26 @@ fn bytes_value<'a>(
 
 impl RecordingDhtRoot {
     pub async fn start() -> Result<Self> {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        return Self::start_on(Ipv4Addr::LOCALHOST.into()).await;
+    }
+
+    /// A node on `address` (a loopback address of either family).
+    pub async fn start_on(address: IpAddr) -> Result<Self> {
+        anyhow::ensure!(address.is_loopback(), "the fixture node is loopback only");
+        let socket = UdpSocket::bind((address, 0)).await?;
         let address = socket.local_addr()?;
         let state: Arc<Mutex<State>> = Arc::default();
         let task = tokio::spawn({
             let state = state.clone();
             async move {
-                // The node id is arbitrary: nodes on the loopback are exempt from BEP 42.
-                let own_id = [0x5a; 20];
+                // IPv4 loopback nodes are exempt from BEP 42, so any id will do. IPv6 has no such
+                // exemption, so the id of a node on `::1` has to be the one BEP 42 derives from
+                // its address.
+                let own_id = if address.is_ipv6() {
+                    dht::node_id::generate(address.ip(), [0x5a; 20]).0
+                } else {
+                    [0x5a; 20]
+                };
                 let mut buffer = vec![0u8; 8192];
                 loop {
                     let Ok((length, from)) = socket.recv_from(&mut buffer).await else {
@@ -268,10 +280,11 @@ fn handle(
             if let Some(known) = known.filter(|known| !known.is_empty()) {
                 let mut values = b"l".to_vec();
                 for peer in known {
-                    let SocketAddr::V4(peer) = peer else {
-                        continue;
+                    // 6 bytes for an IPv4 peer and 18 for an IPv6 one (BEP 32).
+                    let mut compact = match peer.ip() {
+                        IpAddr::V4(ip) => ip.octets().to_vec(),
+                        IpAddr::V6(ip) => ip.octets().to_vec(),
                     };
-                    let mut compact = peer.ip().octets().to_vec();
                     compact.extend_from_slice(&peer.port().to_be_bytes());
                     write_bytes(&mut values, &compact);
                 }
