@@ -883,24 +883,29 @@ async fn simultaneous_open(seed_id: u8, downloader_id: u8) -> Result<HolepunchSt
     completed(&handle).await?;
     torrent.verify(&std::fs::read(download_root.path().join(&torrent.name))?)?;
     let supplied = suppliers(&handle)?;
+    let seed_stats = stats(&seed_handle)?;
+    let downloader_stats = stats(&handle)?;
+    // Everything needed to explain a failure below: dial counts and holepunch stats of both
+    // sides, and who supplied the payload.
+    let state = format!(
+        "seed {seed_id:#x} dials {:?} {seed_stats:?}; downloader {downloader_id:#x} dials {:?} \
+         {downloader_stats:?}; suppliers {supplied:?}",
+        dials(&seed),
+        dials(&downloader),
+    );
     ensure!(
         supplied == vec![(seed.address()?.to_string(), torrent.content.len() as u64)],
-        "all payload must come from the seed: {supplied:?}"
+        "all payload must come from the seed: {state}"
     );
     // Neither side made a TCP dial: every connection between them is uTP.
     ensure!(
         dials(&seed).0 == 0 && dials(&downloader).0 == 0,
-        "TCP dial made"
+        "TCP dial made: {state}"
     );
-    let seed_stats = stats(&seed_handle)?;
-    let downloader_stats = stats(&handle)?;
     // A connect that arrives after the other side's dial already connected
     // is ignored as a duplicate, so at least one side dialed.
     let accepted = seed_stats.connects_accepted + downloader_stats.connects_accepted;
-    ensure!(
-        (1..=2).contains(&accepted),
-        "{seed_stats:?} {downloader_stats:?}"
-    );
+    ensure!((1..=2).contains(&accepted), "{state}");
     // The side with the smaller peer ID is the only one that may give up its dial.
     let (larger, smaller) = if seed_id > downloader_id {
         (seed_stats, downloader_stats)
@@ -909,7 +914,7 @@ async fn simultaneous_open(seed_id: u8, downloader_id: u8) -> Result<HolepunchSt
     };
     ensure!(
         larger.dials_preempted == 0,
-        "larger ID gave up its dial: {larger:?}"
+        "larger ID gave up its dial: {state}"
     );
     return Ok(smaller);
 }

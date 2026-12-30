@@ -99,8 +99,12 @@
     > No IPv6 holepunch scenarios, and no independent-client transfer through a holepunched connection (interop stops at the uTP SYN).
   - [x] [P1] No duplicate-connection resolution by peer ID *(tags: peers bug, progress: 100, id: i-ku8mpiba, created: 2026-12-30T17:11:44Z, updated: 2026-12-30T21:35:56Z)*
     > Fixed in 466d0598. The remote peer ID and the direction are stored on the live peer state. When a handshake completes and a live connection to the same peer ID exists in the opposite direction, the connection opened by the greater peer ID survives and the other gets a clean Disconnect (no retry). Same-direction duplicates are deliberately left alone, since the older one may be dead. Tests use a raw remote that accepts our dial and also dials us, for the remote ID greater and lower than ours; without the fix neither socket is closed. The full librqbit suite passed (534). Not covered: a handshake race between the two directions on both ends at once, which the symmetric rule should settle but is not tested.
-  - [ ] [P1] BEP 55: intermittent simultaneous-open loss *(tags: bep55 flake, id: i-cn0vzwbz, created: 2026-12-30T17:11:44Z, updated: 2026-12-30T17:11:44Z)*
-    > `simultaneous_open_keeps_one_connection_for_both_peer_id_orders` failed once in ~35 runs (about 1 in 200 dial crossings; seed ID 0x20 vs downloader 0x30): both holepunch dials were lost and the transfer completed only through a later TCP retry. Not reproduced in 20 traced repetitions (`RQBIT_HOLEPUNCH_TRACE=1`); the race is not yet identified.
+  - [ ] [P1] BEP 55: intermittent simultaneous-open loss *(tags: bep55 flake, id: i-cn0vzwbz, created: 2026-12-30T17:11:44Z, updated: 2026-12-30T21:52:40Z)*
+    > `simultaneous_open_keeps_one_connection_for_both_peer_id_orders` failed once in ~35 runs (about 1 in 200 dial crossings; seed ID 0x20 vs downloader 0x30): both holepunch dials were lost and the transfer completed only through a later TCP retry (so the `TCP dial made` assertion).
+    > 
+    > Two attempts to reproduce, neither succeeded: 20 traced repetitions (`RQBIT_HOLEPUNCH_TRACE=1`), then 24 concurrent traced runs pinned to two cores (144 more crossings, all passed). Ruled out: the shared-ephemeral-port bug fixed in f7935308 (see i-r46bx78f). The listener binds UDP on the TCP port it was given, so uTP sockets of different nodes never share a port, and nothing else here binds UDP on a random port. Also not the duplicate-connection resolution added in 466d0598: it only compares connections with different addresses, and a uTP crossing has the same address on both.
+    > 
+    > What changed: the assertions in `simultaneous_open` now print the dial counts and holepunch stats of both sides and the payload suppliers, so the next natural failure shows which dial was lost and on which side without a rerun. Next step when it recurs: keep that message, then run with `RQBIT_HOLEPUNCH_TRACE=1` around the failing round. Left open.
   - [ ] [P3] BEP 47: symlinks and `h` attribute not applied on Windows *(tags: bep47 windows, priority: P3, id: i-86fe04qv, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > Untested platform; both are logged no-ops.
   - [ ] [P3] BEP 47: `sha1` hint is unused *(tags: bep47, priority: P3, id: i-l32753ac, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
@@ -125,10 +129,10 @@
     > Magnet `so` counts only data files, but API `only_files` and file lists for v2-only torrents include the virtual gap pads. Consider hiding virtual pads from the API's user-facing indices. libtorrent's file indexes also include pads; interop selection resolves files by path.
   - [ ] [P3] BEP 52: live peer transiently reports `protocol_v2=false` *(tags: bep52, priority: P3, id: i-sgec6ot3, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > Reported briefly before the handshake is processed; tests judge the settled state.
-  - [ ] [P1] Flake: `protocol_phase4_dht::metainfo_nodes_bootstraps_empty_dht_and_transfers_without_other_discovery` *(tags: flake tests, id: i-r46bx78f, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
-    > Failed once ("routing_table_size == 0 (1 vs 0)"; the node learns a peer before the precondition check); passed on rerun.
-  - [ ] [P1] Flake: `tracker_comms_udp::phase3_tests::local_default_dualstack_client_accepts_ipv4_response` *(tags: flake tests, id: i-ftkpwfeh, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
-    > Failed once in a combined run, passed alone. Pre-existing.
+  - [x] [P1] Flake: `protocol_phase4_dht::metainfo_nodes_bootstraps_empty_dht_and_transfers_without_other_discovery` *(tags: flake tests, progress: 100, id: i-r46bx78f, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T21:50:56Z)*
+    > Fixed in f7935308. Root cause: the DHT socket is bound with SO_REUSEADDR by librqbit-dualstack-sockets, and with that option bind(0) can return a port another such socket already holds (11 of 900 binds on IPv4 loopback; the kernel then delivers each datagram to only one of the two sockets). In this test file all nodes share 127.0.0.1, so another test's node could reach this downloader and be admitted to its table (`routing_table_size == 0 (1 vs 0)`, the failure in the original report), or keep a node's port occupied (`DHT socket ... was not released`, a second symptom of the same cause, seen once in 12 CPU-starved runs). The port is now chosen with a plain UDP socket, which is never given a port in use (`librqbit_core::udp_port::exclusive_udp_addr`, used by the DHT node and the UDP tracker client). The precondition is unchanged. Evidence: a unit test binds 600 SO_REUSEADDR sockets through the helper and finds no shared port (12 and 8 shared without it); the test file passed 36 of 36 concurrent runs pinned to two cores, against 1 failure in 12 before. The original `1 vs 0` failure was not itself reproduced; the second symptom was, and the mechanism is demonstrated.
+  - [ ] [P1] Flake: `tracker_comms_udp::phase3_tests::local_default_dualstack_client_accepts_ipv4_response` *(tags: flake tests, id: i-ftkpwfeh, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T21:50:56Z)*
+    > Not reproduced in 20 concurrent runs of the tracker_comms lib suite (--test-threads=64), before the fix below. Probable cause, not confirmed: this test's client binds [::]:0 with SO_REUSEADDR, so it could share its port with another socket in the process (13 of 900 dual-stack binds do) and lose its reply to it. f7935308 makes UdpTrackerClient pick an exclusive ephemeral port (see i-r46bx78f), which removes that mechanism. Leave open until it has gone a while without recurring; if it fails again, capture the failure message first, since the cause is then not this.
   - [ ] [P3] MSE/PE (protocol encryption) is not implemented *(tags: feature mse, priority: P3, id: i-mcol5sl3, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > No Message Stream Encryption for v1 or v2; libtorrent falls back to plaintext with it. Work: DH key exchange, RC4 stream on TCP and uTP, required/preferred/off policy, matching incoming SKEY hashes against every 20-byte protocol id of a hybrid. Not a BEP; mainly useful against ISP throttling.
 - [x] [P2] Pay down the clippy clarity baseline *(tags: lint refactor, priority: P2, progress: 100, id: i-rpxzn1dd, created: 2026-12-30T17:19:55Z, updated: 2026-12-30T19:45:02Z)*
@@ -144,6 +148,10 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-30T21:52:40.576Z | i-cn0vzwbz | item_edited | body |
+| 2026-12-30T21:50:56.406Z | i-ftkpwfeh | item_edited | body |
+| 2026-12-30T21:50:56.376Z | i-r46bx78f | item_edited | body |
+| 2026-12-30T21:50:56.376Z | i-r46bx78f | status_changed | open → done |
 | 2026-12-30T21:35:56.230Z | i-ku8mpiba | item_edited | body |
 | 2026-12-30T21:35:56.230Z | i-ku8mpiba | status_changed | open → done |
 | 2026-12-30T21:35:56.165Z | i-7cwxarw7 | item_edited | body |
@@ -228,4 +236,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-30T21:35:56Z | checksum: sha256:fcc8766cbe84377dfdf34fcd3b132a2f1e910279a373b279e8300180a3cd45da | entries: 59 | history: 81 -->
+<!-- saved: 2026-12-30T21:52:40Z | checksum: sha256:ea8b39d4562bd12a6a913ef62ed56530411b693fa01f4614db3381f0a7e8d145 | entries: 59 | history: 85 -->
