@@ -686,6 +686,13 @@ impl Tracker {
         };
     }
 
+    fn set_interval(&self, seconds: u32) -> Result<()> {
+        return match self {
+            Self::Http(tracker) => tracker.set_interval(seconds),
+            Self::Udp(tracker) => tracker.set_interval(seconds),
+        };
+    }
+
     fn set_peers_for_hash(&self, hash: [u8; 20], peers: Vec<SocketAddr>) -> Result<()> {
         return match self {
             Self::Http(tracker) => tracker.set_peers_for_hash(hash, peers),
@@ -1174,4 +1181,380 @@ async fn private_hybrid_is_not_announced_to_the_dht_under_either_id() -> Result<
 fn the_v2_bit_is_the_one_of_the_spec() {
     // 0x10 of the last reserved byte, the 4th most significant bit.
     assert_eq!(V2_BIT[7], 0x10);
+}
+
+// -------------------------------------------------------------------------------------------
+// Slice 8a: v2-only through trackers, private hybrids
+// -------------------------------------------------------------------------------------------
+
+/// The ids a torrent is announced under.
+fn swarm_ids(created: &Created) -> Vec<[u8; 20]> {
+    return created
+        .info_hashes
+        .protocol_ids()
+        .into_iter()
+        .map(|id| id.0)
+        .collect();
+}
+
+/// A seeder and a downloader of `version` through a tracker (HTTP or UDP) that gives every id
+/// the seeder, with a short interval: the whole lifecycle is announced under every id, and
+/// nothing under any other. A v2-only torrent has one id (the truncated v2 hash), a hybrid two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lifecycle_is_announced_under_every_id_of_v2_and_hybrid_torrents() -> Result<()> {
+    for version in [TorrentVersion::V2, TorrentVersion::Hybrid] {
+        for udp in [false, true] {
+            let seed_root = TempDir::new()?;
+            let download_root = TempDir::new()?;
+            let tracker = Tracker::bind(udp).await?;
+            tracker.set_interval(1)?;
+            let created =
+                create_with(seed_root.path(), version, &FILES, vec![tracker.url()]).await?;
+            let ids = swarm_ids(&created);
+            ensure!(ids.len() == if version == TorrentVersion::V2 { 1 } else { 2 });
+            let (seeder, _seed) = seed(seed_root.path(), created.torrent.clone()).await?;
+            let address = seeder.listen_addr().context("no listener")?;
+            for id in &ids {
+                tracker.set_peers_for_hash(*id, vec![address])?;
+            }
+
+            let downloader =
+                LocalSession::new(download_root.path(), ListenerMode::TcpOnly, true).await?;
+            let handle = add(
+                &downloader,
+                created.torrent.clone(),
+                Vec::new(),
+                false,
+                true,
+            )
+            .await?;
+            completed(&handle).await?;
+            verify_dataset(download_root.path(), &FILES)?;
+            let context = format!("{version:?}, udp={udp}");
+            wait_until("completed and periodic announces under every id", || {
+                return ids.iter().all(|id| {
+                    let events = tracker.events_for(*id);
+                    return events.contains(&AnnounceEvent::Completed)
+                        && events.contains(&AnnounceEvent::None);
+                });
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "{context}: {:?}",
+                    ids.iter()
+                        .map(|id| tracker.events_for(*id))
+                        .collect::<Vec<_>>()
+                )
+            })?;
+            downloader.shutdown().await?;
+            wait_until("`stopped` under every id", || {
+                return ids
+                    .iter()
+                    .all(|id| tracker.events_for(*id).contains(&AnnounceEvent::Stopped));
+            })
+            .await?;
+
+            let port = downloader.listen_addr().context("no listener")?.port();
+            let mut completed_stats = Vec::new();
+            for id in &ids {
+                let events: Vec<AnnounceEvent> = tracker
+                    .announces_for(*id)
+                    .into_iter()
+                    .filter(|announce| announce.port == port)
+                    .map(|announce| announce.event)
+                    .collect();
+                let count = |event| events.iter().filter(|e| **e == event).count();
+                ensure!(
+                    events.first() == Some(&AnnounceEvent::Started),
+                    "{context}: {events:?}"
+                );
+                ensure!(
+                    events.last() == Some(&AnnounceEvent::Stopped),
+                    "{context}: {events:?}"
+                );
+                ensure!(count(AnnounceEvent::Started) == 1, "{context}: {events:?}");
+                ensure!(
+                    count(AnnounceEvent::Completed) == 1,
+                    "{context}: {events:?}"
+                );
+                ensure!(count(AnnounceEvent::Stopped) == 1, "{context}: {events:?}");
+                ensure!(count(AnnounceEvent::None) >= 1, "{context}: {events:?}");
+                let done = tracker
+                    .announces_for(*id)
+                    .into_iter()
+                    .find(|announce| {
+                        announce.port == port && announce.event == AnnounceEvent::Completed
+                    })
+                    .context("no completed announce")?;
+                completed_stats.push((done.left, done.downloaded));
+            }
+            ensure!(
+                completed_stats
+                    .iter()
+                    .all(|stats| *stats == completed_stats[0]),
+                "{context}"
+            );
+            ensure!(
+                completed_stats[0].0 == 0 && completed_stats[0].1 > 0,
+                "{context}"
+            );
+            // Nothing is announced under any other id, by anybody.
+            ensure!(
+                tracker
+                    .announces()
+                    .iter()
+                    .all(|a| ids.contains(&a.info_hash)),
+                "{context}: an announce under another id"
+            );
+            tracker.shutdown().await?;
+        }
+    }
+    return Ok(());
+}
+
+/// A session with a DHT node on `bootstrap`, trackers on, and no local discovery.
+async fn tracker_and_dht_session(root: &Path, bootstrap: SocketAddr) -> Result<Arc<Session>> {
+    // The port is reserved by binding and releasing it, so another process may take it in
+    // between: try again a few times.
+    let mut attempt = 1;
+    loop {
+        match try_tracker_and_dht_session(root, bootstrap).await {
+            Err(error) if attempt < 5 => {
+                eprintln!("session, attempt {attempt}: {error:#}");
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+async fn try_tracker_and_dht_session(root: &Path, bootstrap: SocketAddr) -> Result<Arc<Session>> {
+    let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let listen_addr = reservation.local_addr()?;
+    drop(reservation);
+    return timeout(
+        DEADLINE,
+        Session::new_with_opts(
+            root.to_owned(),
+            SessionOptions {
+                dht: None,
+                dht_nodes: Some(vec![DhtNodeConfig {
+                    listen_addr: SocketAddr::new(LOCALHOST, 0),
+                    bootstrap_addrs: vec![bootstrap.to_string()],
+                    read_only: false,
+                    node_id: None,
+                }]),
+                persistence: None,
+                disable_trackers: false,
+                disable_local_service_discovery: true,
+                ipv4_only: true,
+                listen: Some(ListenerOptions {
+                    mode: ListenerMode::TcpOnly,
+                    listen_addr,
+                    announce_port: Some(listen_addr.port()),
+                    ipv4_only: true,
+                    enable_upnp_port_forwarding: false,
+                    ..Default::default()
+                }),
+                connect: Some(ConnectionOptions {
+                    enable_tcp: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .context("session initialization timed out")?;
+}
+
+/// The names in the `m` dictionary of the extended handshake `address` answers a dial on `hash`
+/// with.
+async fn extension_names(address: SocketAddr, hash: [u8; 20]) -> Result<Vec<String>> {
+    let mut stream = TcpStream::connect(address).await?;
+    stream
+        .write_all(&handshake(hash, [7; 20], EXTENDED_BIT))
+        .await?;
+    let mut reply = [0u8; 68];
+    timeout(DEADLINE, stream.read_exact(&mut reply)).await??;
+    return timeout(DEADLINE, async {
+        loop {
+            let mut length = [0u8; 4];
+            stream.read_exact(&mut length).await?;
+            let mut frame = vec![0u8; u32::from_be_bytes(length) as usize];
+            stream.read_exact(&mut frame).await?;
+            if frame.starts_with(&[20, 0]) {
+                let decoded = bencode::dyn_from_bytes::<buffers::ByteBuf>(&frame[2..])
+                    .map_err(|error| anyhow::anyhow!("bad extended handshake: {error}"))?;
+                let bencode::BencodeValue::Dict(dict) = decoded else {
+                    anyhow::bail!("not a dictionary");
+                };
+                let Some(bencode::BencodeValue::Dict(names)) = dict.get(&buffers::ByteBuf(b"m"))
+                else {
+                    anyhow::bail!("no `m`");
+                };
+                let mut names: Vec<String> = names
+                    .keys()
+                    .map(|name| return String::from_utf8_lossy(name.0).into_owned())
+                    .collect();
+                names.sort();
+                return Ok(names);
+            }
+        }
+    })
+    .await
+    .context("no extended handshake")?;
+}
+
+/// Peers are found through the tracker alone. A hybrid, public or private, is announced under both
+/// ids by both sides (that its peers of the v2 swarm are dialled on the v2 id, private or not, is
+/// `peers_of_the_v2_swarm_are_dialled_with_the_truncated_v2_hash`). A private one is not searched for or
+/// announced on the DHT (the public one is: that is the control), does not dial a peer that
+/// did not come from its tracker, and does not advertise `ut_pex` (the public one does).
+async fn tracker_only_discovery(udp: bool, private: bool) -> Result<()> {
+    let seed_root = TempDir::new()?;
+    let download_root = TempDir::new()?;
+    let tracker = Tracker::bind(udp).await?;
+    tracker.set_interval(1)?;
+    let dht = common::dht_root::RecordingDhtRoot::start().await?;
+    let created = if private {
+        create_private_hybrid(seed_root.path(), vec![tracker.url()]).await?
+    } else {
+        create_with(
+            seed_root.path(),
+            TorrentVersion::Hybrid,
+            &SMALL_FILES,
+            vec![tracker.url()],
+        )
+        .await?
+    };
+    let ids = swarm_ids(&created);
+    let (v1, v2) = (created.v1(), created.v2_id());
+    ensure!(ids.len() == 2);
+    let seeder = tracker_and_dht_session(seed_root.path(), dht.address()).await?;
+    let seed = add(&seeder, created.torrent.clone(), Vec::new(), true, true).await?;
+    completed(&seed).await?;
+    ensure!(seed.with_metadata(|m| m.private)? == private);
+    let seeder_address = seeder.listen_addr().context("no listener")?;
+    for id in &ids {
+        tracker.set_peers_for_hash(*id, vec![seeder_address])?;
+    }
+    let canary = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+
+    let downloader = tracker_and_dht_session(download_root.path(), dht.address()).await?;
+    let handle = add(
+        &downloader,
+        created.torrent.clone(),
+        vec![canary.local_addr()?],
+        false,
+        true,
+    )
+    .await?;
+    completed(&handle).await?;
+    verify_dataset(download_root.path(), &SMALL_FILES)?;
+    ensure!(handle.stats().v2_verified == Some(true));
+
+    // Both sides announced both ids, the downloader with the whole lifecycle.
+    let seeder_port = seeder_address.port();
+    let port = downloader.listen_addr().context("no listener")?.port();
+    wait_until("both sides' announces under both ids", || {
+        return [seeder_port, port].iter().all(|port| {
+            return ids.iter().all(|id| {
+                return tracker
+                    .announces_for(*id)
+                    .iter()
+                    .any(|announce| announce.port == *port);
+            });
+        }) && ids.iter().all(|id| {
+            return tracker.events_for(*id).contains(&AnnounceEvent::Completed);
+        });
+    })
+    .await?;
+    downloader.stop().await;
+    wait_until("`stopped` under both ids", || {
+        return ids.iter().all(|id| {
+            return tracker
+                .announces_for(*id)
+                .iter()
+                .any(|a| a.port == port && a.event == AnnounceEvent::Stopped);
+        });
+    })
+    .await?;
+    for id in &ids {
+        let events: Vec<AnnounceEvent> = tracker
+            .announces_for(*id)
+            .into_iter()
+            .filter(|a| a.port == port)
+            .map(|a| a.event)
+            .collect();
+        ensure!(
+            events.first() == Some(&AnnounceEvent::Started),
+            "{events:?}"
+        );
+        ensure!(events.last() == Some(&AnnounceEvent::Stopped), "{events:?}");
+        ensure!(
+            events
+                .iter()
+                .filter(|e| **e == AnnounceEvent::Completed)
+                .count()
+                == 1,
+            "{events:?}"
+        );
+    }
+
+    // The DHT: untouched by a private torrent, used for a public one.
+    let names = extension_names(seeder_address, v2).await?;
+    if private {
+        sleep(Duration::from_secs(1)).await;
+        ensure!(
+            dht.touched().is_empty(),
+            "a private torrent reached the DHT: {:?}",
+            dht.queries()
+        );
+        ensure!(
+            !names.iter().any(|name| name == "ut_pex"),
+            "a private torrent advertises ut_pex: {names:?}"
+        );
+        ensure!(
+            timeout(Duration::from_millis(250), canary.accept())
+                .await
+                .is_err(),
+            "a private torrent dialled a peer that did not come from its tracker"
+        );
+    } else {
+        dht.wait_for("both ids to be searched and announced", DEADLINE, |dht| {
+            let wanted: std::collections::BTreeSet<[u8; 20]> = [v1, v2].into_iter().collect();
+            return wanted.is_subset(&dht.searched(None))
+                && dht.announced(Some(seeder_port)) == wanted;
+        })
+        .await?;
+        ensure!(
+            names.iter().any(|name| name == "ut_pex"),
+            "a public torrent does not advertise ut_pex: {names:?}"
+        );
+    }
+    seeder.stop().await;
+    tracker.shutdown().await?;
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_hybrid_through_an_http_tracker_also_uses_the_dht() -> Result<()> {
+    return tracker_only_discovery(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_hybrid_through_a_udp_tracker_also_uses_the_dht() -> Result<()> {
+    return tracker_only_discovery(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_hybrid_through_an_http_tracker_uses_nothing_else() -> Result<()> {
+    return tracker_only_discovery(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_hybrid_through_a_udp_tracker_uses_nothing_else() -> Result<()> {
+    return tracker_only_discovery(true, true).await;
 }

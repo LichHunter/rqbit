@@ -830,11 +830,10 @@ No other rqbit bug was found. Two fixture and observation notes:
 ### Not proven
 
 - That libtorrent honours rqbit's allowed-fast set for a request made while
-  choked on an upgraded connection. libtorrent does not verify a peer's set, and
-  the transfers finish by normal unchoking. What is proven is that both sides
-  derive their sets from the connection's hash.
-- uTP, DHT-only and UDP-tracker v2 or hybrid interop, private hybrids, and
-  clients other than libtorrent (all out of scope of 7b).
+  choked on an upgraded connection (closed by slice 8a below). libtorrent does
+  not verify a peer's set, and the 7b transfers finish by normal unchoking.
+- uTP, DHT-only and UDP-tracker v2 or hybrid interop, private hybrids (out of
+  scope of 7b; closed by slice 8a below), and clients other than libtorrent.
 
 ### Recorded runs (2026-12-30)
 
@@ -852,3 +851,170 @@ Oracle: libtorrent 2.1.2 from `nix-build scripts/protocol-oracle.nix`.
 | librqbit lib and tests, without interop | 461 passed, 5 ignored | `20261230-MJSH0M` |
 | `librqbit-protocol-test-support` | 76 passed | `20261230-8VD5PX` |
 | Clippy, protocol test targets | no new warnings in touched files (13 existing in the librqbit lib) | `20261230-Z78W74` |
+
+## BEP 52 slice 8a: the gaps 7b left open
+
+Same pinned oracle, same `interop` job (`protocol_interop`: 70 tests before, 111
+now) and the `linux` job (`protocol_linux`). Every scenario is hermetic
+(loopback, ephemeral ports, local fixtures).
+
+### What the harness gained
+
+- **`UtpProxy`** (`tests/protocol_interop/utp_proxy.rs`): a UDP relay that
+  forwards every datagram unchanged and keeps a copy, then rebuilds each uTP
+  connection's byte stream per direction (data packets by sequence number,
+  retransmissions dropped) and parses the BitTorrent handshake and messages from
+  it into the same `RecordedWire` the TCP proxy fills. All the handshake, hash
+  message and AllowedFast evidence of the TCP scenarios is available over uTP.
+- **`RecordingDhtRoot`** (`tests/common/dht_root.rs`): a bootstrap DHT node that
+  answers `ping`, `find_node`, `get_peers` and `announce_peer` and records every
+  query (sender, hash, port, token validity). The rqbit DHT node can only say
+  whether one given hash is stored, not which hashes were announced.
+- **Oracle**: the metadata-from-peers mode (`--info-hash-v1/--info-hash-v2`)
+  now also accepts `--transport utp` (it was TCP only). Nothing else in the
+  oracle changed; its isolation checks are as strict as before (the rejection
+  test swaps its one `--transport utp` case for `--superseed-leecher`, which is
+  still rejected). DHT readiness needed no extension: the existing
+  `--dht-bootstrap` mode works for v2 and hybrid torrents unchanged.
+
+### Scenarios (41 new interop tests, 3 new namespace tests, 5 new rqbit-only swarm tests)
+
+| Gap | Tests (module of `protocol_interop` / file) |
+| --- | --- |
+| 1. v2 over uTP | `bep52::utp`: 12 transfers (v2 and hybrid, torrent made by rqbit and by libtorrent, both directions, both dial directions), 4 Fast ones (AllowedFast set of the connection's id), `btmh` magnet over uTP (v2, hybrid) and a v1 magnet of a hybrid, libtorrent by hashes from rqbit over uTP (v2, hybrid by both and by v2) |
+| 2. v2 over DHT only | `bep52::dht`: rqbit finds libtorrent by a `btmh` magnet (v2, hybrid) and by a v1 magnet (hybrid), libtorrent finds rqbit (v2, hybrid) |
+| 3. v2 over a UDP tracker | `bep52::trackers`: UDP and HTTP, v2-only and hybrid, both directions (8 tests); rqbit to rqbit: `lifecycle_is_announced_under_every_id_of_v2_and_hybrid_torrents` (HTTP and UDP) |
+| 4. Private hybrids | `bep52::trackers`: HTTP and UDP, both directions (4 tests); rqbit to rqbit: 4 `*_through_*_tracker_*` tests in `protocol_phase6_bep52_swarms` (2 public controls, 2 private) |
+| 5. Local discovery only | `protocol_linux`: `v2_only_magnet_is_found_through_local_discovery_alone`, `hybrid_btmh_magnet_is_found_through_local_discovery_alone`, `private_hybrid_is_not_multicast_over_local_discovery_under_either_id` |
+| 6. libtorrent and the allowed-fast set | `bep52::allowed_fast`: hybrid (upgraded connection) and v2-only |
+
+What each proves:
+
+1. **uTP.** Every 7b transfer runs again with uTP on both sides and no TCP. The
+   wire evidence is the same as over TCP: a v2-only link on the truncated v2
+   hash on both sides, a hybrid link dialled with the v1 hash and the v2 bit and
+   answered with the v2 hash, no hash messages when both have the layers, hash
+   requests answered by libtorrent for a magnet.
+2. **DHT.** Nothing but a local DHT node connects the two clients. libtorrent
+   announces exactly the torrent's ids: the truncated v2 hash for a v2-only
+   torrent, and that plus the v1 hash for a hybrid. rqbit announces exactly the
+   same ids. rqbit searches for the id of its magnet (and, once it has the
+   identity, the other id of a hybrid); libtorrent as a downloader searches for
+   every id of the torrent.
+3. **Trackers.** The tracker hands out a recording proxy in front of the other
+   side. Under every id, rqbit announces `started` first, periodically (the
+   tracker asks for one second), `completed` once as a downloader, and `stopped`
+   last; the same stats under both ids; nothing under any other id. libtorrent
+   announces `started` under every id and `completed` as a downloader, and over
+   HTTP `stopped` last.
+4. **Private hybrids.** Peers come from the tracker alone. Both sides announce
+   both ids. rqbit's DHT node (bootstrapped from the recording root) neither
+   searches for nor announces either id, while it announces both ids for a
+   public torrent in the same session (the positive control). A canary initial
+   peer is never contacted. On the wire rqbit's extended handshake has no
+   `ut_pex` and it sends no PEX message to libtorrent; for the public control it
+   does advertise `ut_pex`. The LSD part is the namespace test of gap 5: a
+   private hybrid is multicast under neither id while a public hybrid in the
+   same session is multicast under both.
+5. **Local discovery.** Two sessions with LSD on the loopback device and no DHT,
+   no trackers and no peers. The downloader holds a `btmh` magnet only and
+   multicasts the truncated v2 hash alone (the magnet cannot resolve before a
+   seed exists); the seed is created afterwards and multicasts its ids (v2 only,
+   or v1 and v2); the magnet resolves and downloads through that announce. The
+   identity, `v2_verified` and the bytes are checked.
+6. **Allowed fast.** rqbit seeds with one upload slot (`ChokeConfig`
+   `upload_slots = 1`, no rotation), held by a raw interested peer, so
+   libtorrent is never unchoked (no Unchoke frame to it is recorded). On a
+   64-piece torrent rqbit advertises its 10-piece set (the BEP 6 set of the
+   connection's v2 id, also on the upgraded hybrid connection). libtorrent says
+   it is interested and requests, as 2 blocks each, exactly the 10 pieces of
+   that set and no other; rqbit serves every request with the right bytes, and
+   rejects none.
+
+### rqbit bug found
+
+**An unpause during the initial check was lost.** Reported by a Tora test run:
+a torrent added from a `.torrent` with complete data, `paused: true` and
+`overwrite: true`, then `session.unpause(&handle)`, never completed. Cause: a
+torrent added paused runs its initial check and stays paused, and every
+`ManagedTorrent::start` that found the torrent still initializing spawned its
+own check task. The task of the paused start (the first one) finished first,
+moved the torrent to Paused and returned; the task of the unpause then found
+the state no longer initializing and quit. Nothing was left to make the torrent
+live, although `is_paused()` was false. Fix
+(`crates/librqbit/src/torrent_state/mod.rs`): one check runs per
+initialization, a `start` during it only records its request (peers and paused
+flag) and the check applies the latest request when it ends. It is a race: an
+unpause after the check ended always worked, which is why it only showed when
+the unpause came right after the add. Regression:
+`protocol_phase8_pause` (v1, v2 and hybrid, unpaused right after the add; the
+same three after the check as controls). The three race tests fail before the
+fix (`20261230-ZPW4ES`) and pass after it (`20261230-W7GZGH`).
+
+### libtorrent behaviour recorded, not bugs
+
+- libtorrent sends `get_peers` for random targets (routing table refresh), so
+  what it searched for is checked to include the torrent's ids, while what it
+  announced is checked to be exactly them.
+- libtorrent holds to its own announce interval whatever the tracker asks for
+  (a tracker interval of one second), so its periodic announces are not
+  observable; rqbit's are. Its `completed` and (over HTTP) `stopped` are.
+- Over UDP libtorrent does not get its `stopped` announce out before the
+  oracle process exits (observed for every UDP scenario), unlike over HTTP.
+  rqbit's `stopped` is observed over both.
+- A libtorrent downloader that finishes pauses and rechecks the torrent in the
+  oracle (the completion recheck), so its announces read `started`,
+  `completed`, `stopped`, `started`. That is the oracle's doing.
+- When the tracker gives both clients the same address (a proxy), libtorrent
+  opens a connection per swarm of a hybrid to it and closes the redundant ones at
+  once, some before rqbit processed their handshake. Those connections never
+  settle on a protocol in the peer snapshots, so the tracker scenarios judge
+  every link on the wire and use the snapshots only as far as a peer settled.
+- rqbit's `create_torrent` of a directory holding one file makes a single-file
+  torrent; a test dataset must have two files for the multi-file layout.
+
+### Not proven
+
+- Clients other than libtorrent (no automatable independent v2 client exists:
+  qBittorrent and Deluge use libtorrent, Transmission has no BEP 52).
+- libtorrent's periodic announces and its `stopped` over UDP (see above).
+- IPv6, encrypted (MSE) links and holepunching for v2 and hybrid.
+
+### Recorded runs (2026-12-30)
+
+| Check | Result | Loglense run |
+| --- | --- | --- |
+| uTP tests, first run | 22 passed | `20261230-YV1HBG` |
+| DHT tests | 5 passed | `20261230-YZ0025` |
+| UDP and HTTP tracker tests | 12 passed | `20261230-0WSD4D` (UDP), `20261230-SHEJ2S` (HTTP) |
+| Allowed-fast tests | 2 passed | `20261230-TG8MVY` |
+| `protocol_linux` (namespace job, 5 tests with the 3 new), final tree | passed | `20261230-51WPBE` (earlier `20261230-NFPECP`) |
+| Full interop job, first run with everything | 111 passed | `20261230-BZ7KEE` |
+| Full interop job, 4 consecutive runs | 111 passed each | `20261230-492Y02` |
+| Full interop job, 5 consecutive runs, final tree | 111 passed each, no flake | `20261230-7B8X3F` |
+| Full interop job, 5 consecutive runs, before the last harness fixes | 111 passed each | `20261230-7CEDJ4` |
+| Full job, then 4 rounds of 4 concurrent `bep52` runs (CPU contention), final tree | 111 passed, then 16 runs of 76 passed | `20261230-V4SWXX` |
+| librqbit lib and tests, without interop, final tree | passed (472 passed, 5 ignored on the earlier run `20261230-612PD2`) | `20261230-YSD4YT` |
+| `protocol_phase8_pause` before the fix | 3 failed (race tests), 3 passed | `20261230-ZPW4ES` |
+| `protocol_phase8_pause` after the fix | 6 passed | `20261230-W7GZGH` |
+| Clippy, protocol test targets, final tree | no warnings in the touched test files (13 existing in the librqbit lib, 10 in librqbit-dht, unchanged) | `20261230-51WPBE` |
+
+Flakes met under contention and fixed in the harness (not rqbit bugs): the
+oracle reported a downloader ready before libtorrent's initial check ended, and
+libtorrent drops peers that connect meanwhile (the oracle now waits for the
+check); a reserved-then-released listener port taken by another concurrent
+process (sessions retry); `PeerWatch` started after the other side had
+connected in short transfers (now started before); libtorrent's shutdown with
+a UDP tracker takes up to its 5 s tracker timeout (tracker scenarios allow 20
+s). One flake in a test slice 8a did not touch was seen once on the normal
+suite and not on its rerun:
+`metainfo_nodes_bootstraps_empty_dht_and_transfers_without_other_discovery`
+(`protocol_phase4_dht`), "Condition failed: node.stats().routing_table_size == 0
+(1 vs 0)", run `20261230-WQG9E9`; suspected cause: the node learns a peer
+before the test's precondition check.
+
+One flake during development, fixed: a private-hybrid tracker scenario finished
+before the peer snapshots caught a settled peer (3 tiny files), so the
+snapshot assertion saw no peer. Such scenarios now accept an empty snapshot
+(links are judged on the wire) but still fail on a peer that regressed or did
+not settle on v2.
