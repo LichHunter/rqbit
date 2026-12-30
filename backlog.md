@@ -34,8 +34,8 @@
     > Current keepalive is useless: rqbit sends keep-alives every 120 s but drops a peer after 10 s without a message, so mutually idle rqbit peers (e.g. an idle relay) disconnect every 10 s. `keep_alive_interval` is also never passed to torrent peer connections (only connect and read/write timeouts are). Found by the BEP 55 NAT test, which raises the read timeout to work around it. Pre-existing.
   - [ ] [P1] Stop reopening files *(tags: storage, id: i-tmfvd532, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
     > Even on Windows there should be no need to reopen them.
-- [ ] [P2] In-code TODO / FIXME comments *(tags: code-todo, priority: P2, id: i-ce4aclzm, created: 2026-12-30T17:08:00Z, updated: 2026-12-30T17:08:00Z)*
-  > Collected with `rg 'TODO|FIXME|XXX|HACK'` plus `todo!()`/`unimplemented!()`. Line numbers are as of 2026-12-30 and will drift.
+- [ ] [P2] In-code TODO / FIXME comments *(tags: code-todo, priority: P2, id: i-ce4aclzm, created: 2026-12-30T17:08:00Z, updated: 2026-12-30T19:45:02Z)*
+  > Collected with `rg 'TODO|FIXME|XXX|HACK'` plus `todo!()`/`unimplemented!()`. File paths and line numbers are as of 2026-12-30, before the module splits: `session.rs`, `peer_connection.rs`, `torrent_state/live/mod.rs` and the tracker client moved code into sub-modules, so re-run the search for current locations.
   - [ ] [P1] Replace polling in torrent_state/mod.rs ("this polling is horrible") *(tags: code-todo refactor, id: i-nz91tapr, created: 2026-12-30T17:08:27Z, updated: 2026-12-30T17:08:27Z)*
     > `crates/librqbit/src/torrent_state/mod.rs:813` and `:837`.
   - [ ] [P1] Remove `.expect("TODO")` on metadata.load_full() *(tags: code-todo robustness, id: i-shqrix2h, created: 2026-12-30T17:08:27Z, updated: 2026-12-30T17:08:27Z)*
@@ -131,29 +131,24 @@
     > Failed once in a combined run, passed alone. Pre-existing.
   - [ ] [P3] MSE/PE (protocol encryption) is not implemented *(tags: feature mse, priority: P3, id: i-mcol5sl3, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > No Message Stream Encryption for v1 or v2; libtorrent falls back to plaintext with it. Work: DH key exchange, RC4 stream on TCP and uTP, required/preferred/off policy, matching incoming SKEY hashes against every 20-byte protocol id of a hybrid. Not a BEP; mainly useful against ISP throttling.
-- [ ] [P2] Pay down the clippy clarity baseline *(tags: lint refactor, priority: P2, id: i-rpxzn1dd, created: 2026-12-30T17:19:55Z, updated: 2026-12-30T17:19:55Z)*
-  > Find every baselined site with `rg 'expect\(clippy::(too_many_lines|excessive_nesting)\)'`. Delete the attribute when the code is fixed; the build warns about an unfulfilled `expect` if you forget.
+- [x] [P2] Pay down the clippy clarity baseline *(tags: lint refactor, priority: P2, progress: 100, id: i-rpxzn1dd, created: 2026-12-30T17:19:55Z, updated: 2026-12-30T19:45:02Z)*
+  > Done. All 27 `#[expect(clippy::too_many_lines)]` and 11 `#![expect(clippy::excessive_nesting)]` baselines are removed; `rg 'expect\(clippy::(too_many_lines|excessive_nesting)\)' crates` finds nothing. The five largest files were split into modules: `torrent_state/live/mod.rs` (3816 to 599 lines), `session.rs` (2867 to 302), `create_torrent_file.rs` (1987 to 162), `tracker_comms/src/client.rs` (1884 to 164) and `peer_connection.rs` (1821 to 240).
   > 
-  > **Functions over 100 lines (27)**
-  > - `session.rs`: `new_with_opts` (380), `add_torrent` (146), `add_torrent_internal` (265)
-  > - `torrent_state/live/mod.rs`: `new`, `on_received_message` (194), `on_peer_died_inner`, `task_peer_chunk_requester`, `on_received_piece` (197), nested `write_to_disk`
-  > - `torrent_state/mod.rs`: `start` and nested `_start`
-  > - `rqbit/src/main.rs`: `async_main` (380)
-  > - `peer_connection.rs`: `manage_peer` (294)
-  > - `create_torrent_file.rs`: `create_torrent_raw` (229)
-  > - `dht.rs`: `on_received_message` (210); `peer_binary_protocol/lib.rs`: `serialize`, `deserialize` (175)
-  > - `tracker_comms`: `client.rs` `announce_route_inner`, `tracker_comms.rs` `run` (171), `tracker_comms_udp.rs` `request_with_timing`
-  > - `librqbit_core`: `magnet.rs` `parse`, `torrent_metainfo_v2.rs` `validate_v2_info` (168)
-  > - `torrent_state/initializing.rs`: `check`
-  > 
-  > **Files with nesting deeper than 6 (11):** `magnet.rs`, `dht/dht.rs`, `dht/persistence.rs`, `upnp-serve/subscriptions.rs`, `tracker_comms/client.rs`, `tracker_comms/tracker_comms.rs`, `create_torrent_file.rs`, `peer_connection.rs`, `session.rs`, `torrent_state/live/hashes.rs`, `torrent_state/mod.rs`.
-  > 
-  > Test targets are exempt from both lints by design (see the hooks in `devenv.nix`).
+  > Still over 1,500 lines and not split: `tracker_comms/src/tracker_comms_udp.rs`, `dht/src/dht.rs`, `tracker_comms/src/dns.rs`, `librqbit_core/src/torrent_metainfo.rs`, plus test files.
+- [ ] [P1] Flake: `protocol_phase1_pex::pex_only_discovery_reaches_a_seed_and_verifies_content` *(tags: flake tests, id: i-nxq9j1nf, created: 2026-12-30T19:45:02Z, updated: 2026-12-30T19:45:02Z)*
+  > Fails with "PEX did not discover the seed" after its 10 s wait. On 2026-12-30 it failed on every run of the refactored tree and of the commits before the `librqbit` refactors, and also once on code identical to `bcb3ae05`, though that same code passed twice earlier. It looks load- or timing-dependent rather than caused by the module splits, but the cause is not found. Run with `cargo test -p librqbit --features librqbit/protocol-linux-tests --test protocol_phase1_pex`.
+- [ ] [P1] Flake: `client::peer_host_tests::hostname_dict_peers_are_capped_per_response` *(tags: flake tests, id: i-xjz78dig, created: 2026-12-30T19:45:02Z, updated: 2026-12-30T19:45:02Z)*
+  > Failed once in the full-workspace run: `host18.example.` appears twice in the DNS fixture's query log (probably a resolver retry under load). Passes alone and in the crate's own run.
 
 <!-- SECTION: HISTORY -->
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-30T19:45:02.535Z | i-ce4aclzm | item_edited | body |
+| 2026-12-30T19:45:02.470Z | i-xjz78dig | item_created | Flake: `client::peer_host_tests::hostname_dict_peers_are_capped_per_response` |
+| 2026-12-30T19:45:02.416Z | i-nxq9j1nf | item_created | Flake: `protocol_phase1_pex::pex_only_discovery_reaches_a_seed_and_verifies_content` |
+| 2026-12-30T19:45:02.396Z | i-rpxzn1dd | item_edited | body |
+| 2026-12-30T19:45:02.396Z | i-rpxzn1dd | status_changed | open → done |
 | 2026-12-30T17:20:01.731Z | i-88tw28uj | item_edited | body |
 | 2026-12-30T17:20:01.706Z | i-b18bdoim | item_edited | body |
 | 2026-12-30T17:19:55.961Z | i-rpxzn1dd | item_created | Pay down the clippy clarity baseline |
@@ -221,4 +216,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-30T17:20:01Z | checksum: sha256:44ca0a1a55bf30a7d6d222d5e3328426c59ddfc58f3db91d88ffdce24c8f5326 | entries: 57 | history: 64 -->
+<!-- saved: 2026-12-30T19:45:02Z | checksum: sha256:ff4a0aa8d6aa6fbaca21ed3bc084e731435cc5260e29db43dfde63f7e0465226 | entries: 59 | history: 69 -->
