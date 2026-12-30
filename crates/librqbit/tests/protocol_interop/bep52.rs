@@ -408,8 +408,9 @@ struct LinkProxy {
 
 impl LinkProxy {
     async fn start(target: SocketAddr, client: WireSource) -> Result<Self> {
-        ensure!(target.is_ipv4() && target.ip().is_loopback());
-        let listener = TcpListener::bind((LOCALHOST, 0)).await?;
+        ensure!(target.ip().is_loopback());
+        // The relay is on the loopback of the target's family.
+        let listener = TcpListener::bind((target.ip(), 0)).await?;
         let address = listener.local_addr()?;
         let links: Arc<Mutex<Vec<Arc<Mutex<RecordedWire>>>>> = Arc::default();
         let started = Instant::now();
@@ -571,19 +572,40 @@ fn link_answered_v2(link: &RecordedWire, v2: [u8; 20]) -> Result<bool> {
 enum Transport {
     Tcp,
     Utp,
+    /// TCP over the IPv6 loopback `[::1]` (slice 9b): rqbit, the relay and libtorrent all use it.
+    TcpV6,
 }
 
 impl Transport {
     fn mode(self) -> ListenerMode {
         return match self {
-            Self::Tcp => ListenerMode::TcpOnly,
+            Self::Tcp | Self::TcpV6 => ListenerMode::TcpOnly,
             Self::Utp => ListenerMode::UtpOnly,
         };
     }
 
+    fn ipv6(self) -> bool {
+        return self == Self::TcpV6;
+    }
+
+    /// Where an rqbit session of this transport listens.
+    fn listen_addr(self) -> SocketAddr {
+        return if self.ipv6() {
+            (std::net::Ipv6Addr::LOCALHOST, 0).into()
+        } else {
+            (LOCALHOST, 0).into()
+        };
+    }
+
+    /// An rqbit session of this transport.
+    async fn session(self, root: &Path, trackers: bool) -> Result<LocalSession> {
+        return LocalSession::new_listening_on(root, self.mode(), trackers, self.listen_addr())
+            .await;
+    }
+
     fn oracle_name(self) -> &'static str {
         return match self {
-            Self::Tcp => "tcp",
+            Self::Tcp | Self::TcpV6 => "tcp",
             Self::Utp => "utp",
         };
     }
@@ -598,7 +620,9 @@ enum Proxy {
 impl Proxy {
     async fn start(transport: Transport, target: SocketAddr, client: WireSource) -> Result<Self> {
         return Ok(match transport {
-            Transport::Tcp => Self::Tcp(LinkProxy::start(target, client).await?),
+            Transport::Tcp | Transport::TcpV6 => {
+                Self::Tcp(LinkProxy::start(target, client).await?)
+            }
             Transport::Utp => Self::Utp(UtpProxy::start(target, client).await?),
         });
     }
@@ -655,7 +679,7 @@ async fn transfer(case: Case) -> Result<Outcome> {
     } else {
         "download"
     };
-    let session = LocalSession::new(rqbit_root, case.transport.mode(), false).await?;
+    let session = case.transport.session(rqbit_root, false).await?;
     let torrent = || return AddTorrent::from_bytes(made.bytes.clone());
     let options = |peers: Option<Vec<SocketAddr>>| {
         return AddTorrentOptions {
@@ -670,6 +694,7 @@ async fn transfer(case: Case) -> Result<Outcome> {
     let oracle_options = || {
         return OracleOptions {
             plaintext: true,
+            ipv6: case.transport.ipv6(),
             ..Default::default()
         };
     };
@@ -1033,6 +1058,7 @@ async fn rqbit_resolves_from_libtorrent(
         None,
         OracleOptions {
             plaintext: true,
+            ipv6: transport.ipv6(),
             ..Default::default()
         },
     )
@@ -1050,7 +1076,7 @@ async fn rqbit_resolves_from_libtorrent(
             hashes.v1().context("no v1 hash")?.as_string()
         ),
     };
-    let session = LocalSession::new(&download_root, transport.mode(), false).await?;
+    let session = transport.session(&download_root, false).await?;
     let handle = add(
         &session,
         AddTorrent::from_url(uri),
@@ -1130,7 +1156,7 @@ async fn libtorrent_resolves_from_rqbit(
     let seed_root = root.path().join("seed");
     let download_root = root.path().join("download");
     let made = make(&seed_root, version, Maker::Rqbit, Vec::new()).await?;
-    let session = LocalSession::new(&seed_root, transport.mode(), false).await?;
+    let session = transport.session(&seed_root, false).await?;
     let seeded = add(
         &session,
         AddTorrent::from_bytes(made.bytes.clone()),
@@ -1161,6 +1187,7 @@ async fn libtorrent_resolves_from_rqbit(
         link.address(),
         OracleOptions {
             plaintext: true,
+            ipv6: transport.ipv6(),
             info_hash_v1: v1.clone(),
             info_hash_v2: v2.clone(),
             ..Default::default()
@@ -2000,6 +2027,8 @@ async fn oracle_v2_modes_reject_unsafe_and_incompatible_arguments() -> Result<()
 mod allowed_fast;
 #[path = "bep52_dht.rs"]
 mod dht;
+#[path = "bep52_ipv6.rs"]
+mod ipv6;
 #[path = "bep52_trackers.rs"]
 mod trackers;
 #[path = "bep52_utp.rs"]

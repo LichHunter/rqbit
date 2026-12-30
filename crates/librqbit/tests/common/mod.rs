@@ -35,11 +35,11 @@ impl LocalSession {
                     persistence: None,
                     disable_trackers: !trackers,
                     disable_local_service_discovery: true,
-                    ipv4_only: true,
+                    ipv4_only: listen_addr.is_ipv4(),
                     listen: Some(ListenerOptions {
                         mode,
                         listen_addr,
-                        ipv4_only: true,
+                        ipv4_only: listen_addr.is_ipv4(),
                         enable_upnp_port_forwarding: false,
                         ..Default::default()
                     }),
