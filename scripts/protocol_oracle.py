@@ -8,6 +8,7 @@ import select
 import sys
 import threading
 import time
+import warnings
 from urllib.parse import urlsplit
 
 
@@ -46,6 +47,30 @@ def parse_peer(value):
     if not 1 <= port <= 65535:
         raise argparse.ArgumentTypeError("peer port must be between 1 and 65535")
     return str(address), port
+
+
+def parse_hex_hash(length):
+    def parse(value):
+        if len(value) != length or not value.isascii() or any(
+            character not in "0123456789abcdef" for character in value
+        ):
+            raise argparse.ArgumentTypeError(
+                f"info hash must be {length} lowercase hexadecimal characters"
+            )
+        return value
+
+    return parse
+
+
+def parse_piece_length(value):
+    if not value.isascii() or not value.isdecimal():
+        raise argparse.ArgumentTypeError("piece length must be a decimal integer")
+    length = int(value)
+    if not 16384 <= length <= 16 * 1024 * 1024 or length & (length - 1):
+        raise argparse.ArgumentTypeError(
+            "piece length must be a power of two between 16384 and 16777216"
+        )
+    return length
 
 
 def parse_only_files(value):
@@ -133,6 +158,85 @@ def expire(timeout):
         os._exit(1)
 
 
+def identity(hashes):
+    """The v1 and v2 info hashes of a libtorrent info_hash_t as (hex or None, hex or None)."""
+    return (
+        str(hashes.v1) if hashes.has_v1() else None,
+        str(hashes.v2) if hashes.has_v2() else None,
+    )
+
+
+def file_list(lt, info):
+    """libtorrent's own view of the file layout, padding entries included."""
+    layout = info.layout()
+    return [
+        {
+            "index": index,
+            "path": layout.file_path(index),
+            "size": layout.file_size(index),
+            "pad": bool(layout.file_flags(index) & lt.file_storage.flag_pad_file),
+        }
+        for index in range(layout.num_files())
+    ]
+
+
+def run_make(lt, arguments):
+    """Create a v2-only or hybrid .torrent with lt.create_torrent; no session is started."""
+    if (
+        arguments.torrent is not None
+        or arguments.mode is not None
+        or arguments.transport != "tcp"
+        or arguments.peer
+        or arguments.only_files is not None
+        or arguments.defer_completion_recheck
+        or arguments.superseed_leecher
+        or arguments.plaintext
+        or arguments.allow_local_trackers
+        or arguments.scrape_only
+        or arguments.dht_bootstrap
+        or arguments.info_hash_v1 is not None
+        or arguments.info_hash_v2 is not None
+    ):
+        raise OracleError(
+            "--make-torrent requires only --root, --torrent-version and --piece-length"
+        )
+    if arguments.torrent_version is None or arguments.piece_length is None:
+        raise OracleError("--make-torrent requires --torrent-version and --piece-length")
+    content = arguments.root.resolve(strict=True)
+    if not (content.is_dir() or content.is_file()) or content.is_symlink():
+        raise OracleError(f"--root must be an existing file or directory: {content}")
+    output = arguments.make_torrent.absolute()
+    if not output.parent.is_dir() or output.exists() or output.is_symlink():
+        raise OracleError(f"--make-torrent output must be a new file in an existing directory: {output}")
+    storage = lt.file_storage()
+    flags = lt.create_torrent.v2_only if arguments.torrent_version == "v2" else 0
+    with warnings.catch_warnings():
+        # The pinned 2.1.2 bindings only offer the deprecated file_storage constructors.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        lt.add_files(storage, str(content))
+        creator = lt.create_torrent(storage, piece_size=arguments.piece_length, flags=flags)
+    lt.set_piece_hashes(creator, str(content.parent))
+    encoded = lt.bencode(creator.generate())
+    info = lt.torrent_info(lt.bdecode(encoded))
+    hashes = info.info_hashes()
+    if arguments.torrent_version == "v2" and (hashes.has_v1() or not hashes.has_v2()):
+        raise OracleError("libtorrent did not create a v2-only torrent")
+    if arguments.torrent_version == "hybrid" and not (hashes.has_v1() and hashes.has_v2()):
+        raise OracleError("libtorrent did not create a hybrid torrent")
+    with open(output, "xb") as file:
+        file.write(encoded)
+    v1, v2 = identity(hashes)
+    emit({
+        "made": True,
+        "path": str(output),
+        "version": arguments.torrent_version,
+        "piece_length": info.piece_length(),
+        "files": file_list(lt, info),
+        "info_hash_v1": v1,
+        "info_hash_v2": v2,
+    })
+
+
 def run_scrape_only(lt, session, handle, parameters, arguments, deadline, fatal_alerts):
     control = ControlInput()
     tracker_url = parameters.trackers[0]
@@ -202,6 +306,10 @@ def run_scrape_only(lt, session, handle, parameters, arguments, deadline, fatal_
                 "port": port,
                 "version": EXPECTED_VERSION,
                 "private": parameters.ti.priv(),
+                "info_hash_v1": identity(parameters.ti.info_hashes())[0],
+                "info_hash_v2": identity(parameters.ti.info_hashes())[1],
+                "metadata_from_peers": False,
+                "files": file_list(lt, parameters.ti),
                 "trackers": [tracker["url"] for tracker in handle.trackers()],
                 "scrape_only": True,
                 "paused": True,
@@ -221,16 +329,60 @@ def run(arguments, deadline):
     if binding_version not in (EXPECTED_VERSION, f"{EXPECTED_VERSION}.0"):
         raise OracleError(f"expected libtorrent {EXPECTED_VERSION}, found {binding_version}")
 
-    torrent_path = arguments.torrent.resolve(strict=True)
+    if arguments.make_torrent is not None:
+        run_make(lt, arguments)
+        return
+    if arguments.torrent_version is not None or arguments.piece_length is not None:
+        raise OracleError("--torrent-version and --piece-length require --make-torrent")
+    if arguments.mode is None:
+        raise OracleError("--mode is required unless --make-torrent is used")
+    metadata_mode = arguments.info_hash_v1 is not None or arguments.info_hash_v2 is not None
+    if metadata_mode and arguments.torrent is not None:
+        raise OracleError("--info-hash-v1/--info-hash-v2 cannot be combined with --torrent")
+    if not metadata_mode and arguments.torrent is None:
+        raise OracleError("--torrent is required unless --info-hash-v1/--info-hash-v2 or --make-torrent is used")
+    if metadata_mode and (
+        arguments.mode != "download"
+        or arguments.transport != "tcp"
+        or not arguments.peer
+        or arguments.allow_local_trackers
+        or arguments.scrape_only
+        or arguments.superseed_leecher
+        or arguments.dht_bootstrap
+        or arguments.only_files is not None
+        or arguments.defer_completion_recheck
+    ):
+        raise OracleError("--info-hash-v1/--info-hash-v2 require download/TCP/explicit peers without trackers, DHT, scraping, superseeding, file selection or deferred verification")
+
     root = arguments.root.resolve()
     if arguments.mode == "download":
         root.mkdir(parents=True, exist_ok=True)
     if not root.is_dir():
         raise OracleError(f"content root is not an existing directory: {root}")
 
-    parameters = lt.load_torrent_file(str(torrent_path))
-    if parameters.ti is None:
-        raise OracleError("--torrent must contain torrent metadata, not a magnet URI")
+    if metadata_mode:
+        torrent_path = None
+        parameters = lt.add_torrent_params()
+        if arguments.info_hash_v1 is not None and arguments.info_hash_v2 is not None:
+            parameters.info_hashes = lt.info_hash_t(
+                lt.sha1_hash(bytes.fromhex(arguments.info_hash_v1)),
+                lt.sha256_hash(bytes.fromhex(arguments.info_hash_v2)),
+            )
+        elif arguments.info_hash_v1 is not None:
+            parameters.info_hashes = lt.info_hash_t(
+                lt.sha1_hash(bytes.fromhex(arguments.info_hash_v1))
+            )
+        else:
+            parameters.info_hashes = lt.info_hash_t(
+                lt.sha256_hash(bytes.fromhex(arguments.info_hash_v2))
+            )
+        requested_identity = identity(parameters.info_hashes)
+    else:
+        torrent_path = arguments.torrent.resolve(strict=True)
+        parameters = lt.load_torrent_file(str(torrent_path))
+        if parameters.ti is None:
+            raise OracleError("--torrent must contain torrent metadata, not a magnet URI")
+        requested_identity = identity(parameters.ti.info_hashes())
     parameters.save_path = str(root)
     priorities = None
     if arguments.only_files is not None:
@@ -392,6 +544,7 @@ def run(arguments, deadline):
         completion_recheck_started = False
         finished_reported = False
         dht_bootstrapped = False
+        metadata_reported = not metadata_mode
         port = 0
         while True:
             remaining = deadline - time.monotonic()
@@ -434,7 +587,7 @@ def run(arguments, deadline):
             if (
                 not ready
                 and can_be_ready
-                and status.has_metadata
+                and (status.has_metadata or metadata_mode)
                 and session.is_listening()
                 and port
                 and (
@@ -446,7 +599,11 @@ def run(arguments, deadline):
                         "ready": True,
                         "port": port,
                         "version": EXPECTED_VERSION,
-                        "private": parameters.ti.priv(),
+                        "private": None if metadata_mode else parameters.ti.priv(),
+                        "info_hash_v1": requested_identity[0],
+                        "info_hash_v2": requested_identity[1],
+                        "metadata_from_peers": metadata_mode,
+                        "files": None if metadata_mode else file_list(lt, parameters.ti),
                         "trackers": [tracker["url"] for tracker in handle.trackers()],
                         "only_files": arguments.only_files,
                         "total_wanted": status.total_wanted,
@@ -476,8 +633,29 @@ def run(arguments, deadline):
                 ready = True
                 for peer in peers:
                     handle.connect_peer(peer)
-            if arguments.mode == "download" and ready and verified_content and not completed:
+            if metadata_mode and ready and not metadata_reported and status.has_metadata:
+                info = handle.torrent_file()
+                v1, v2 = identity(info.info_hashes())
+                emit({
+                    "metadata": True,
+                    "info_hash_v1": v1,
+                    "info_hash_v2": v2,
+                    "files": file_list(lt, info),
+                    "total_size": info.total_size(),
+                    "private": info.priv(),
+                })
+                metadata_reported = True
+            if (
+                arguments.mode == "download"
+                and ready
+                and metadata_reported
+                and verified_content
+                and not completed
+            ):
+                v1, v2 = identity(handle.torrent_file().info_hashes())
                 completion = {
+                    "info_hash_v1": v1,
+                    "info_hash_v2": v2,
                     "finished": bool(status.is_finished),
                     "seeding": bool(status.is_seeding),
                     "total_wanted": status.total_wanted,
@@ -510,9 +688,29 @@ def main():
     parser = argparse.ArgumentParser(
         description="Bounded loopback libtorrent protocol oracle", allow_abbrev=False
     )
-    parser.add_argument("--torrent", type=Path, required=True, metavar="PATH")
+    parser.add_argument("--torrent", type=Path, metavar="PATH")
     parser.add_argument("--root", type=Path, required=True, metavar="PATH")
-    parser.add_argument("--mode", choices=("seed", "download"), required=True)
+    parser.add_argument("--mode", choices=("seed", "download"))
+    parser.add_argument(
+        "--info-hash-v1",
+        type=parse_hex_hash(40),
+        metavar="HEX40",
+        help="metadata-from-peers download: add by this SHA-1 info hash alone, without --torrent; requires download/TCP/explicit peers and no trackers, DHT, scraping, superseeding, selection or deferred verification",
+    )
+    parser.add_argument(
+        "--info-hash-v2",
+        type=parse_hex_hash(64),
+        metavar="HEX64",
+        help="metadata-from-peers download: add by this SHA-256 info hash (alone or with --info-hash-v1) without --torrent; same restrictions as --info-hash-v1",
+    )
+    parser.add_argument(
+        "--make-torrent",
+        type=Path,
+        metavar="OUTPUT",
+        help="create a v2-only or hybrid .torrent for the file or directory --root with lt.create_torrent and exit, without a session; requires --torrent-version and --piece-length and no other option",
+    )
+    parser.add_argument("--torrent-version", choices=("v2", "hybrid"))
+    parser.add_argument("--piece-length", type=parse_piece_length, metavar="BYTES")
     parser.add_argument("--transport", choices=("tcp", "utp"), default="tcp")
     parser.add_argument("--peer", type=parse_peer, action="append", default=[], metavar="HOST:PORT")
     parser.add_argument("--only-files", type=parse_only_files, metavar="INDEX[,INDEX...]")

@@ -735,3 +735,120 @@ Not covered yet, and not claimed:
   first.
 - **IPv6 holepunch scenarios** and an independent-client transfer through a
   holepunched connection.
+
+## BEP 52: v2 and hybrid interoperability (slice 7b)
+
+Slices 1-6 built v2 and hybrid support and tested it between rqbit peers and
+scripted peers. This slice runs it against the pinned libtorrent 2.1.2 oracle,
+over TCP, with torrents made by rqbit and by libtorrent. The tests are the
+`bep52` module of `crates/librqbit/tests/protocol_interop.rs`
+(`tests/protocol_interop/bep52.rs`) and run with the same `interop` job.
+
+### What the oracle gained
+
+- **Identity.** Every readiness message (also the scrape-only one) reports
+  `info_hash_v1`, `info_hash_v2` (hex or null) and `files` (libtorrent's own
+  layout), so each test compares libtorrent's identity with the maker's and
+  rqbit's.
+- **Metadata from peers.** `--info-hash-v1 HEX40` and/or `--info-hash-v2 HEX64`
+  replace `--torrent`: libtorrent is added by hashes only and has to resolve
+  the metadata, and for v2 the piece layers, from rqbit. It then emits a
+  `metadata` event with the identity it derived from what it received. The mode
+  is download, TCP, explicit loopback peers, no trackers, DHT, scraping,
+  superseeding, selection or deferred verification.
+- **`--make-torrent OUTPUT`** with `--torrent-version v2|hybrid` and
+  `--piece-length` writes a torrent with `lt.create_torrent`, without a session
+  or a listener, and reports its identity and file layout. It accepts no other
+  option and refuses to overwrite.
+- `oracle_v2_modes_reject_unsafe_and_incompatible_arguments` checks 24
+  rejected argument combinations, none of which touches a peer canary. All
+  existing loopback and isolation checks are unchanged.
+
+### Scenarios (35 tests, all passing)
+
+| Scenario | Tests |
+| --- | --- |
+| 1. Transfer from a `.torrent`, v2-only and hybrid, torrent made by rqbit and by libtorrent, both directions, and both dial directions | 12 `v2_*`/`hybrid_*` transfer tests |
+| 2. Metadata and layers from peers: rqbit from a `btmh` magnet (v2-only, hybrid) and from a v1 magnet of a hybrid; libtorrent by hashes (v2 hash, both, v1 hash) | 3 + 4 |
+| 3. Hybrid upgrade, in both dial directions | the 4 hybrid transfer tests with libtorrent- and rqbit-made torrents, and the Fast ones |
+| 4. Selection of two files, v2-only and hybrid, both directions | 4 |
+| 5. Restart from persistence, then a fresh libtorrent by hashes | 2 |
+| 6. Dual swarm through a local HTTP tracker, both roles | 2 |
+| 7. Fast on v2-only and upgraded hybrid connections, plus a v1 control | 6 + 1 |
+| 8. v1 regression | the 35 existing tests, unchanged |
+
+Every transfer goes through a recording loopback proxy (one record per
+connection), so the evidence is on the wire:
+
+- both identities agree between rqbit, libtorrent and the maker;
+- a v2-only link uses the truncated v2 hash on both sides; a hybrid link is
+  dialled with the v1 hash and the v2 bit and answered with the truncated v2
+  hash, whoever dials;
+- rqbit reports `v2_verified = true` and no missing layers, and its peers settle
+  on `protocol_v2 = true`;
+- from a `.torrent` with layers no hash message crosses; from a magnet, rqbit
+  sends hash requests that libtorrent answers (and the reverse), on v2
+  connections only. For a v1 magnet of a hybrid the metadata comes over a v1
+  connection and the layers over a second, upgraded one.
+
+### rqbit bugs found
+
+1. **Allowed-fast set on upgraded connections.** rqbit made the BEP 6 set from
+   the torrent's primary id (v1 for a hybrid) even on a v2 connection.
+   libtorrent hashes the id of the connection: v1 on a v1 connection, the
+   truncated v2 hash on a v2 or upgraded one. This was the open question of
+   `rqbit-bep-todo.md`. Fix: `on_handshake` in
+   `crates/librqbit/src/torrent_state/live/mod.rs` uses the truncated v2 hash
+   when the connection is v2. Regression (hermetic, scripted dialler):
+   `allowed_fast_set_is_made_from_the_hash_of_the_connection` in
+   `protocol_phase6_bep52_swarms`, which failed before the fix. Interop
+   evidence: the six `*_fast_*` tests.
+
+No other rqbit bug was found. Two fixture and observation notes:
+
+- The Phase 3 HTTP tracker fixture rejected libtorrent's announces:
+  libtorrent sends `key` as eight hexadecimal digits, the fixture only accepted
+  decimal. It now accepts both (unit test
+  `http_announce_key_is_decimal_or_the_hexadecimal_libtorrent_sends`).
+- A live peer exists a moment before its handshake is processed and shows
+  `protocol_v2 = false` until then. Harmless (nothing is sent in that window),
+  so the tests judge the state a peer settles in and that it never goes from v2
+  back to not v2, not every sample.
+
+### libtorrent behaviour recorded, not bugs
+
+- libtorrent keeps padding entries in its file layout even for v2-only torrents,
+  whose metainfo has none, so its file indexes differ from a naive count. The
+  selection tests resolve indexes by path from the oracle's own file list.
+- libtorrent computes the allowed-fast set from the whole IPv4 address, without
+  BEP 6's `0xffffff00` mask, and sends 5 pieces in no particular order (rqbit
+  sends 10, masked). A peer cannot check the other's set, so this does not break
+  interoperability. The tests compare libtorrent's set with its own algorithm
+  and rqbit's with BEP 6.
+- libtorrent announces a hybrid under both hashes, each as its own HTTP announce.
+
+### Not proven
+
+- That libtorrent honours rqbit's allowed-fast set for a request made while
+  choked on an upgraded connection. libtorrent does not verify a peer's set, and
+  the transfers finish by normal unchoking. What is proven is that both sides
+  derive their sets from the connection's hash.
+- uTP, DHT-only and UDP-tracker v2 or hybrid interop, private hybrids, and
+  clients other than libtorrent (all out of scope of 7b).
+
+### Recorded runs (2026-12-30)
+
+Oracle: libtorrent 2.1.2 from `nix-build scripts/protocol-oracle.nix`.
+
+| Check | Result | Loglense run |
+| --- | --- | --- |
+| Baseline, before any change | 35 passed | `20261230-JWZVTN` |
+| First full run with the 35 new tests | 70 passed | `20261230-276HXZ` |
+| Full interop job, 5 consecutive runs, final tree | 70 passed each, no flake | `20261230-FGB8CJ` |
+| Earlier 5 consecutive runs | 70 passed each | `20261230-NQD4ZF` |
+| `bep52` module, 4 concurrent runs (CPU contention) | 35 passed each | `20261230-J2YSTC` |
+| Regression test before the rqbit fix | failed as intended | `20261230-R8YS4Y` |
+| `protocol_phase6_bep52_swarms` after the fix | passed | `20261230-D0SVWT` |
+| librqbit lib and tests, without interop | 461 passed, 5 ignored | `20261230-MJSH0M` |
+| `librqbit-protocol-test-support` | 76 passed | `20261230-8VD5PX` |
+| Clippy, protocol test targets | no new warnings in touched files (13 existing in the librqbit lib) | `20261230-Z78W74` |

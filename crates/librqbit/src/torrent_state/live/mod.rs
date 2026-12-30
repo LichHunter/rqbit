@@ -2325,9 +2325,16 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             flow.protocol_v2
         };
         self.state.set_peer_live(self.addr, handshake, ckind);
+        // BEP 6 hashes the info hash of the connection, as libtorrent does: on a v2 connection
+        // (a v2-only torrent, or a hybrid reached by its truncated v2 hash or upgraded) that is
+        // the truncated v2 hash, otherwise the torrent's primary id.
+        let fast_id = match self.state.shared.info_hashes.v2_truncated() {
+            Some(v2_id) if protocol_v2 => v2_id,
+            _ => self.state.shared.info_hash,
+        };
         let advertised: Vec<u32> = if fast && !self.state.shared.options.super_seeding {
             peer_binary_protocol::allowed_fast_set(
-                self.state.shared.info_hash,
+                fast_id,
                 self.addr.ip(),
                 self.state.lengths.total_pieces(),
                 10,

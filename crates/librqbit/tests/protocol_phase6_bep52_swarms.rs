@@ -54,6 +54,7 @@ const NAME: &str = "swarmset";
 const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 const ID_HAVE_NONE: u8 = 15;
+const ID_ALLOWED_FAST: u8 = 17;
 const ID_HASH_REQUEST: u8 = 21;
 
 /// The v2 bit of the handshake: `0x10` of the last reserved byte.
@@ -513,6 +514,76 @@ async fn incoming_on_a_seeding_hybrid_answers_with_the_id_it_upgrades_to() -> Re
     }
     // Another torrent's hash is not answered.
     ensure!(dial(address, [0xcd; 20], true).await?.is_none());
+    return Ok(());
+}
+
+/// Dial a Fast-capable `address` with `hash` and `bit`, and return the hash it answers with and
+/// the pieces it sends as `AllowedFast`.
+async fn dial_for_allowed_fast(
+    address: SocketAddr,
+    hash: [u8; 20],
+    bit: bool,
+) -> Result<([u8; 20], Vec<u32>)> {
+    let mut stream = TcpStream::connect(address).await?;
+    let mut reserved = EXTENDED_BIT;
+    for (byte, fast) in reserved.iter_mut().zip(FAST_BIT) {
+        *byte |= fast;
+    }
+    if bit {
+        reserved[7] |= V2_BIT[7];
+    }
+    stream
+        .write_all(&handshake(hash, [7; 20], reserved))
+        .await?;
+    stream.write_all(&wire_message(ID_HAVE_NONE, &[])).await?;
+    let mut reply = [0u8; 68];
+    timeout(DEADLINE, stream.read_exact(&mut reply)).await??;
+    let mut allowed = Vec::new();
+    timeout(DEADLINE, async {
+        // The seeder sends its whole set right after the handshake.
+        while allowed.len() < 10 {
+            let mut length = [0u8; 4];
+            stream.read_exact(&mut length).await?;
+            let mut frame = vec![0u8; u32::from_be_bytes(length) as usize];
+            stream.read_exact(&mut frame).await?;
+            if frame.first() == Some(&ID_ALLOWED_FAST) {
+                allowed.push(u32::from_be_bytes(frame[1..5].try_into()?));
+            }
+        }
+        return anyhow::Ok(());
+    })
+    .await
+    .context("the AllowedFast set did not arrive")??;
+    return Ok((reply[28..48].try_into()?, allowed));
+}
+
+/// BEP 6: the allowed-fast set is made from the info hash the connection runs on. libtorrent 2.1.2
+/// does the same (probed in `protocol_interop`): the v1 hash on a v1 connection, the truncated v2
+/// hash on a v2 one, whether dialled directly or reached by an upgrade.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allowed_fast_set_is_made_from_the_hash_of_the_connection() -> Result<()> {
+    let root = TempDir::new()?;
+    let created = create(root.path(), TorrentVersion::Hybrid).await?;
+    let (seeder, handle) = seed(root.path(), created.torrent.clone()).await?;
+    let address = seeder.listen_addr().context("no listener")?;
+    let (v1, v2) = (created.v1(), created.v2_id());
+    let pieces = handle.with_metadata(|m| m.lengths.total_pieces())?;
+    let expected = |hash: [u8; 20]| {
+        return peer_binary_protocol::allowed_fast_set(Id20::new(hash), LOCALHOST, pieces, 10);
+    };
+    ensure!(
+        expected(v1) != expected(v2),
+        "the fixture cannot tell the two ids apart"
+    );
+    for (sent, bit, answered) in [(v1, false, v1), (v1, true, v2), (v2, false, v2)] {
+        let (answer, allowed) = dial_for_allowed_fast(address, sent, bit).await?;
+        ensure!(answer == answered, "sent {sent:?} with the bit {bit}");
+        ensure!(
+            allowed == expected(answered),
+            "sent {sent:?} with the bit {bit}: got {allowed:?}, the connection's id gives {:?}",
+            expected(answered)
+        );
+    }
     return Ok(());
 }
 

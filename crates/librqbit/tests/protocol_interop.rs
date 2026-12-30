@@ -1,5 +1,7 @@
 #![allow(clippy::needless_return)]
 
+#[path = "protocol_interop/bep52.rs"]
+mod bep52;
 mod common;
 
 use std::{
@@ -45,10 +47,16 @@ struct Oracle {
     address: SocketAddr,
     private: bool,
     trackers: Vec<String>,
+    /// The hex v1 and v2 info hashes the oracle reported in its readiness message.
+    info_hashes: (Option<String>, Option<String>),
+    /// The whole readiness message, for the fields only some modes have (`files`).
+    ready: Value,
 }
 
 #[derive(Default)]
 struct OracleOptions {
+    info_hash_v1: Option<String>,
+    info_hash_v2: Option<String>,
     allow_local_trackers: bool,
     plaintext: bool,
     only_files: Option<Vec<usize>>,
@@ -100,14 +108,34 @@ impl Oracle {
         peer: Option<SocketAddr>,
         options: OracleOptions,
     ) -> Result<Self> {
+        return Self::start_source(Some(torrent), root, mode, transport, peer, options).await;
+    }
+
+    /// A metadata-from-peers download: the oracle is given info hashes only (set in `options`)
+    /// and has to fetch the metadata, and for v2 the piece layers, from its peers.
+    async fn start_by_hashes(
+        root: &Path,
+        peer: SocketAddr,
+        options: OracleOptions,
+    ) -> Result<Self> {
+        ensure!(options.info_hash_v1.is_some() || options.info_hash_v2.is_some());
+        return Self::start_source(None, root, "download", "tcp", Some(peer), options).await;
+    }
+
+    async fn start_source(
+        torrent: Option<&Path>,
+        root: &Path,
+        mode: &str,
+        transport: &str,
+        peer: Option<SocketAddr>,
+        options: OracleOptions,
+    ) -> Result<Self> {
         let python = std::env::var_os("RQBIT_ORACLE_PYTHON")
             .context("set RQBIT_ORACLE_PYTHON to the pinned protocol-oracle.nix interpreter")?;
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/protocol_oracle.py");
         let mut command = Command::new(python);
         command
             .arg(script)
-            .arg("--torrent")
-            .arg(torrent)
             .arg("--root")
             .arg(root)
             .args(["--mode", mode, "--transport", transport, "--timeout", "45"])
@@ -115,6 +143,15 @@ impl Oracle {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
+        if let Some(torrent) = torrent {
+            command.arg("--torrent").arg(torrent);
+        }
+        if let Some(hash) = &options.info_hash_v1 {
+            command.arg("--info-hash-v1").arg(hash);
+        }
+        if let Some(hash) = &options.info_hash_v2 {
+            command.arg("--info-hash-v2").arg(hash);
+        }
         if let Some(peer) = peer {
             command.arg("--peer").arg(peer.to_string());
         }
@@ -160,8 +197,11 @@ impl Oracle {
             address: ([127, 0, 0, 1], 0).into(),
             private: false,
             trackers: Vec::new(),
+            info_hashes: (None, None),
+            ready: Value::Null,
         };
         let ready = oracle.message().await?;
+        oracle.ready = ready.clone();
         ensure!(
             ready["ready"] == true,
             "oracle did not become ready: {ready}"
@@ -188,9 +228,32 @@ impl Oracle {
             oracle.address.port() != 0,
             "oracle did not bind an ephemeral port"
         );
-        oracle.private = ready["private"]
-            .as_bool()
-            .context("missing oracle private-torrent status")?;
+        let metadata_from_peers = options.info_hash_v1.is_some() || options.info_hash_v2.is_some();
+        ensure!(
+            ready["metadata_from_peers"] == metadata_from_peers,
+            "oracle metadata-from-peers mode differs from the request: {ready}"
+        );
+        if metadata_from_peers {
+            // There is no metadata yet, so no private flag either.
+            ensure!(
+                ready["private"].is_null(),
+                "unexpected private flag: {ready}"
+            );
+        } else {
+            oracle.private = ready["private"]
+                .as_bool()
+                .context("missing oracle private-torrent status")?;
+        }
+        for (key, slot) in [
+            ("info_hash_v1", &mut oracle.info_hashes.0),
+            ("info_hash_v2", &mut oracle.info_hashes.1),
+        ] {
+            *slot = match &ready[key] {
+                Value::Null => None,
+                Value::String(hash) => Some(hash.clone()),
+                other => anyhow::bail!("oracle reported an invalid {key}: {other}"),
+            };
+        }
         oracle.trackers = serde_json::from_value(ready["trackers"].clone())
             .context("missing oracle tracker configuration")?;
         if !options.dht_bootstrap.is_empty() {
