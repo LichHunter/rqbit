@@ -78,7 +78,6 @@ async fn h_api_root(parts: Parts) -> impl IntoResponse {
 pub fn make_api_router(state: ApiState) -> Router {
     let mut api_router = Router::new()
         .route("/", get(h_api_root))
-        .route("/stream_logs", get(logging::h_stream_logs))
         .route("/rust_log", post(logging::h_set_rust_log))
         .route("/dht/stats", get(dht::h_dht_stats))
         .route("/dht/table", get(dht::h_dht_table))
@@ -106,6 +105,12 @@ pub fn make_api_router(state: ApiState) -> Router {
             get(streaming::h_torrent_stream_file),
         )
         .route("/torrents/limits", get(configure::h_get_session_ratelimits));
+
+    // Log streaming exists only when the tracing subscriber utils are compiled in.
+    #[cfg(feature = "tracing-subscriber-utils")]
+    {
+        api_router = api_router.route("/stream_logs", get(logging::h_stream_logs));
+    }
 
     if !state.opts.read_only {
         api_router = api_router
