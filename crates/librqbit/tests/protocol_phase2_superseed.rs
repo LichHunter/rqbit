@@ -948,6 +948,49 @@ async fn run_initial_known(fast: bool) -> Result<()> {
     return Ok(());
 }
 
+/// A peer connects already holding a piece that another peer was granted, because that
+/// peer relayed it before the new connection opened. Its initial bitfield is the only
+/// evidence of the redistribution (it never sends a HAVE for the piece), so the owner
+/// must still be given its next piece instead of waiting on the old grant forever.
+async fn late_known_piece_transfer(seed: &Seed, fast: bool) -> Result<()> {
+    let mut owner = RawLeecher::connect(seed, 131, fast, true).await?;
+    ensure!(
+        owner.next_advertisement().await? == 0,
+        "owner was not granted the first piece"
+    );
+    let mut late = RawLeecher::connect_with_options(
+        seed,
+        132,
+        fast,
+        true,
+        LeecherConnectOptions {
+            known_pieces: vec![0],
+            ..Default::default()
+        },
+    )
+    .await?;
+    ensure!(
+        late.next_advertisement().await? == 1,
+        "late peer was not granted a piece it lacks"
+    );
+    ensure!(
+        owner.next_advertisement().await? == 2,
+        "owner kept its grant for a piece the late peer already had"
+    );
+    owner.fetch(&seed.fixture, 0).await?;
+    owner.fetch(&seed.fixture, 2).await?;
+    return Ok(());
+}
+
+async fn run_late_known_piece(fast: bool) -> Result<()> {
+    let seed = Seed::new(4, true, fast).await?;
+    let result = timeout(SCENARIO_DEADLINE, late_known_piece_transfer(&seed, fast))
+        .await
+        .context("late known piece scenario exceeded its deadline")
+        .and_then(|result| result);
+    return seed.finish(result).await;
+}
+
 async fn wait_for_no_connected_peers(seed: &Seed) -> Result<()> {
     let live = seed
         .handle
@@ -1376,6 +1419,16 @@ async fn legacy_superseed_excludes_initial_bitfield_and_first_have_knowledge() -
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fast_superseed_excludes_initial_nonempty_bitfield_knowledge() -> Result<()> {
     return run_initial_known(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_superseed_initial_bitfield_with_an_owned_piece_advances_the_owner() -> Result<()> {
+    return run_late_known_piece(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_superseed_initial_bitfield_with_an_owned_piece_advances_the_owner() -> Result<()> {
+    return run_late_known_piece(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

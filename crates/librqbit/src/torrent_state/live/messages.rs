@@ -134,19 +134,32 @@ impl PeerHandler {
     }
 
     fn send_superseed_first_have(&self, fast: bool) -> anyhow::Result<()> {
-        let piece = self.state.superseed.lock().as_mut().and_then(|state| {
-            if fast {
-                return state.peer_connected_filtered(self.addr, |address, piece| {
-                    return self.state.superseed_peer_has_piece(address, piece);
-                });
+        let has_piece = |address, piece| self.state.superseed_peer_has_piece(address, piece);
+        let (piece, advertisements) = {
+            let mut superseed = self.state.superseed.lock();
+            match superseed.as_mut() {
+                None => (None, Vec::new()),
+                // Fast: the first message is the only availability message, and this is
+                // where the connection is registered.
+                Some(state) if fast => {
+                    let piece = state.peer_connected_filtered(self.addr, has_piece);
+                    (piece, state.initial_bitfield_filtered(self.addr, has_piece))
+                }
+                // Otherwise the connection was registered at the handshake, and its
+                // bitfield may show pieces other peers still hold grants for.
+                Some(state) => {
+                    let advertisements = state.initial_bitfield_filtered(self.addr, has_piece);
+                    (
+                        state.initial_availability_filtered(self.addr, has_piece),
+                        advertisements,
+                    )
+                }
             }
-            return state.initial_availability_filtered(self.addr, |address, piece| {
-                return self.state.superseed_peer_has_piece(address, piece);
-            });
-        });
+        };
         if let Some(piece) = piece {
             self.tx.send(WriterRequest::Message(Message::Have(piece)))?;
         }
+        self.state.send_superseed_advertisements(advertisements);
         Ok(())
     }
 

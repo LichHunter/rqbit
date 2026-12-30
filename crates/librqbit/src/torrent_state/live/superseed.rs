@@ -99,8 +99,65 @@ impl SuperseedState {
             return Vec::new();
         }
 
-        if state.reveals > 1 && witness_generation >= state.first_reveal_generation {
+        return self
+            .redistribute(owner, piece, witness_generation, &has_piece)
+            .into_iter()
+            .collect();
+    }
+
+    /// Credits the pieces in the first availability message of `peer` (a bitfield or
+    /// HaveAll), exactly as if it had announced each with a Have: a piece it already
+    /// had when it connected, while another peer still holds the grant for it, was
+    /// redistributed, so that peer moves on to its next piece. Without this the grant
+    /// is never cleared, because a peer's initial availability never produces a Have.
+    pub(super) fn initial_bitfield_filtered(
+        &mut self,
+        peer: SocketAddr,
+        has_piece: impl Fn(SocketAddr, u32) -> bool,
+    ) -> Vec<(SocketAddr, u32)> {
+        let Some(witness_generation) = self
+            .peers
+            .get(&peer)
+            .map(|state| state.connected_generation)
+        else {
             return Vec::new();
+        };
+
+        let mut advertisements = Vec::new();
+        for piece in 0..self.pieces.len() {
+            let piece = u32::try_from(piece).expect("piece count is bounded by u32");
+            let Some(owner) = self.pieces[piece as usize].owner else {
+                continue;
+            };
+            if owner == peer || !has_piece(peer, piece) {
+                continue;
+            }
+            advertisements.extend(self.redistribute(owner, piece, witness_generation, &has_piece));
+        }
+        // A grant made earlier in this pass can be redistributed later in it (the peer
+        // has that piece too). Only announce the grants that are still current.
+        advertisements.retain(|(owner, piece)| {
+            return self
+                .peers
+                .get(owner)
+                .is_some_and(|state| state.advertised == Some(*piece));
+        });
+        return advertisements;
+    }
+
+    /// Another peer, connected as of `witness_generation`, has `piece`, which `owner`
+    /// was granted. That proves the piece was redistributed (so `owner` is given its
+    /// next piece) unless the witness could have received it from this seed itself.
+    fn redistribute(
+        &mut self,
+        owner: SocketAddr,
+        piece: u32,
+        witness_generation: u64,
+        has_piece: &impl Fn(SocketAddr, u32) -> bool,
+    ) -> Option<(SocketAddr, u32)> {
+        let state = &mut self.pieces[piece as usize];
+        if state.reveals > 1 && witness_generation >= state.first_reveal_generation {
+            return None;
         }
 
         state.redistributed = true;
@@ -112,9 +169,8 @@ impl SuperseedState {
             .advertised = None;
 
         return self
-            .assign_piece(owner, &has_piece)
-            .map(|next_piece| vec![(owner, next_piece)])
-            .unwrap_or_default();
+            .assign_piece(owner, has_piece)
+            .map(|next_piece| (owner, next_piece));
     }
 
     pub(super) fn peer_disconnected_filtered(
@@ -944,5 +1000,158 @@ mod tests {
         assert!(state.pieces.iter().all(|piece| piece.reveals > 1));
         assert!(state.pieces.iter().all(|piece| !piece.redistributed));
         assert!(state.peers.is_empty());
+    }
+
+    #[test]
+    fn an_initial_bitfield_with_an_owned_piece_redistributes_it() {
+        let mut state = SuperseedState::new(3);
+        let owner = peer(10001);
+        let late = peer(10002);
+        let known = BTreeSet::from([(late, 0)]);
+        let has_piece = |address, piece| known.contains(&(address, piece));
+
+        // `late` was granted piece 1 on connect, before its bitfield arrived. The
+        // bitfield shows it already has piece 0 from somebody else.
+        assert_eq!(state.peer_connected(owner), Some(0));
+        assert_eq!(state.peer_connected(late), Some(1));
+        assert_eq!(
+            state.initial_bitfield_filtered(late, has_piece),
+            vec![(owner, 2)]
+        );
+        assert!(state.pieces[0].redistributed);
+        assert_eq!(state.pieces[0].owner, None);
+        assert_eq!(state.advertised_piece(owner), Some(2));
+        assert_eq!(state.initial_availability_filtered(late, has_piece), None);
+        assert_eq!(state.advertised_piece(late), Some(1));
+        assert_invariants(&state, 3, 2);
+    }
+
+    #[test]
+    fn an_initial_bitfield_matches_the_same_pieces_announced_with_have() {
+        let known = BTreeSet::from([(peer(10002), 0)]);
+        let has_piece = |address, piece| known.contains(&(address, piece));
+
+        let mut by_bitfield = SuperseedState::new(3);
+        let mut by_have = SuperseedState::new(3);
+        for state in [&mut by_bitfield, &mut by_have] {
+            assert_eq!(state.peer_connected(peer(10001)), Some(0));
+            assert_eq!(state.peer_connected(peer(10002)), Some(1));
+        }
+
+        assert_eq!(
+            by_bitfield.initial_bitfield_filtered(peer(10002), has_piece),
+            by_have.peer_have_filtered(peer(10002), 0, has_piece)
+        );
+        for piece in 0..3 {
+            assert_eq!(
+                by_bitfield.pieces[piece].redistributed,
+                by_have.pieces[piece].redistributed
+            );
+            assert_eq!(by_bitfield.pieces[piece].owner, by_have.pieces[piece].owner);
+        }
+    }
+
+    #[test]
+    fn an_initial_bitfield_does_not_credit_the_owners_own_piece() {
+        let mut state = SuperseedState::new(2);
+        let owner = peer(10001);
+        let other = peer(10002);
+        let known = BTreeSet::from([(owner, 0)]);
+        let has_piece = |address, piece| known.contains(&(address, piece));
+
+        assert_eq!(state.peer_connected(owner), Some(0));
+        assert_eq!(state.peer_connected(other), Some(1));
+        assert!(state.initial_bitfield_filtered(owner, has_piece).is_empty());
+        assert!(!state.pieces[0].redistributed);
+        assert_eq!(state.pieces[0].owner, Some(owner));
+        assert_eq!(state.advertised_piece(other), Some(1));
+        assert_invariants(&state, 2, 2);
+    }
+
+    #[test]
+    fn an_initial_bitfield_from_a_late_witness_is_ambiguous_after_a_retry() {
+        let mut state = SuperseedState::new(1);
+        let original = peer(10001);
+        let replacement = peer(10002);
+        let late_witness = peer(10003);
+        let has_piece = |address, _| address == late_witness;
+
+        assert_eq!(state.peer_connected(original), Some(0));
+        assert_eq!(state.peer_connected(replacement), None);
+        assert_eq!(state.peer_disconnected(original), vec![(replacement, 0)]);
+        assert_eq!(state.peer_connected(late_witness), None);
+
+        // The late witness may have been given piece 0 by this seed itself.
+        assert!(
+            state
+                .initial_bitfield_filtered(late_witness, has_piece)
+                .is_empty()
+        );
+        assert!(!state.pieces[0].redistributed);
+        assert_eq!(state.advertised_piece(replacement), Some(0));
+        assert_invariants(&state, 1, 2);
+    }
+
+    #[test]
+    fn a_fast_peer_with_everything_redistributes_every_owned_piece() {
+        let mut state = SuperseedState::new(3);
+        let first = peer(10001);
+        let second = peer(10002);
+        let seed_like = peer(10003);
+        let has_piece = |address, _| address == seed_like;
+
+        assert_eq!(state.peer_connected(first), Some(0));
+        assert_eq!(state.peer_connected(second), Some(1));
+        // HaveAll: registered without a grant, then credited for every owned piece. The
+        // grant `first` is given for piece 2 along the way is redistributed too, so
+        // nothing is left to announce.
+        assert_eq!(state.peer_connected_filtered(seed_like, has_piece), None);
+        assert!(
+            state
+                .initial_bitfield_filtered(seed_like, has_piece)
+                .is_empty()
+        );
+        assert!(state.pieces.iter().all(|piece| piece.redistributed));
+        assert_eq!(state.advertised_piece(first), None);
+        assert_eq!(state.advertised_piece(second), None);
+        assert_invariants(&state, 3, 3);
+    }
+
+    #[test]
+    fn a_fast_peer_with_some_pieces_moves_each_owner_to_one_new_piece() {
+        let mut state = SuperseedState::new(5);
+        let first = peer(10001);
+        let second = peer(10002);
+        let late = peer(10003);
+        let known = BTreeSet::from([(late, 0), (late, 1)]);
+        let has_piece = |address, piece| known.contains(&(address, piece));
+
+        assert_eq!(state.peer_connected(first), Some(0));
+        assert_eq!(state.peer_connected(second), Some(1));
+        assert_eq!(state.peer_connected_filtered(late, has_piece), Some(2));
+        assert_eq!(
+            state.initial_bitfield_filtered(late, has_piece),
+            vec![(first, 3), (second, 4)]
+        );
+        assert_eq!(state.advertised_piece(first), Some(3));
+        assert_eq!(state.advertised_piece(second), Some(4));
+        assert_eq!(state.advertised_piece(late), Some(2));
+        assert_invariants(&state, 5, 3);
+    }
+
+    #[test]
+    fn an_initial_bitfield_from_an_unknown_peer_changes_nothing() {
+        let mut state = SuperseedState::new(2);
+        let owner = peer(10001);
+
+        assert_eq!(state.peer_connected(owner), Some(0));
+        assert!(
+            state
+                .initial_bitfield_filtered(peer(10002), |_, _| true)
+                .is_empty()
+        );
+        assert_eq!(state.advertised_piece(owner), Some(0));
+        assert!(!state.pieces[0].redistributed);
+        assert_invariants(&state, 2, 1);
     }
 }
