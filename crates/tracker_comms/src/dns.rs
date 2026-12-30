@@ -13,8 +13,9 @@ use hickory_proto::{
     rr::{DNSClass, Name, RData, RecordType},
     serialize::binary::{BinDecodable, BinDecoder},
 };
-use librqbit_dualstack_sockets::{BindDevice, BindOpts, ConnectOpts, UdpSocket, tcp_connect};
+use librqbit_dualstack_sockets::{BindDevice, ConnectOpts, tcp_connect};
 use parking_lot::Mutex;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Instant, timeout};
 use url::{Host, Position, Url};
@@ -312,29 +313,41 @@ impl TrackerDnsResolver {
         };
     }
 
+    /// Binds a fresh ephemeral UDP socket of the server's address family for
+    /// one exchange.
+    ///
+    /// This must not set `SO_REUSEADDR`, which `UdpSocket::bind_udp` does on
+    /// Unix: Linux then lets two such sockets bind the same ephemeral port, and
+    /// a reply is delivered to only one of them. The other lookup never sees
+    /// its answer, waits out `QUERY_TIMEOUT` and needlessly repeats the query
+    /// without EDNS.
+    fn bind_query_socket(&self, server: SocketAddr) -> anyhow::Result<tokio::net::UdpSocket> {
+        let (domain, local): (Domain, IpAddr) = if server.is_ipv4() {
+            (Domain::IPV4, Ipv4Addr::UNSPECIFIED.into())
+        } else {
+            (Domain::IPV6, Ipv6Addr::UNSPECIFIED.into())
+        };
+        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        if server.is_ipv6() {
+            socket.set_only_v6(true)?;
+        }
+        if let Some(device) = &self.inner.bind_device {
+            device.bind_sref(&socket, server.is_ipv6())?;
+        }
+        socket.bind(&SocketAddr::new(local, 0).into())?;
+        socket.set_nonblocking(true)?;
+        return Ok(tokio::net::UdpSocket::from_std(socket.into())?);
+    }
+
     async fn exchange_udp(
         &self,
         server: SocketAddr,
         request: &Message,
         packet: &[u8],
     ) -> anyhow::Result<Message> {
-        let local = SocketAddr::new(
-            if server.is_ipv4() {
-                Ipv4Addr::UNSPECIFIED.into()
-            } else {
-                Ipv6Addr::UNSPECIFIED.into()
-            },
-            0,
-        );
-        let socket = UdpSocket::bind_udp(
-            local,
-            BindOpts {
-                request_dualstack: false,
-                device: self.inner.bind_device.as_ref(),
-                ..Default::default()
-            },
-        )
-        .context("binding DNS socket")?;
+        let socket = self
+            .bind_query_socket(server)
+            .context("binding DNS socket")?;
         let written = socket.send_to(packet, server).await?;
         ensure!(written == packet.len(), "short DNS query send");
         let mut buffer = [0u8; MAX_PACKET + 1];
@@ -762,6 +775,23 @@ mod tests {
             preference_urls(&udp, &[txt(&["BITTORRENT TCP:80"])]).unwrap()[0].as_str(),
             "http://tracker.example/announce?passkey=%2f"
         );
+    }
+
+    /// Regression: with `SO_REUSEADDR` Linux hands out the same ephemeral port
+    /// to different sockets (about 2% of 900 binds), so one lookup's reply is
+    /// delivered to another lookup's socket and dropped, forcing a retry.
+    #[tokio::test]
+    async fn query_sockets_never_share_an_ephemeral_port() {
+        let resolver = TrackerDnsResolver::with_name_servers(Vec::new(), None, false).unwrap();
+        let server: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let sockets: Vec<_> = (0..600)
+            .map(|_| resolver.bind_query_socket(server).unwrap())
+            .collect();
+        let ports: HashSet<u16> = sockets
+            .iter()
+            .map(|socket| socket.local_addr().unwrap().port())
+            .collect();
+        assert_eq!(ports.len(), sockets.len());
     }
 
     #[test]

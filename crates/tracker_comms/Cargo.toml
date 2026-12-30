@@ -28,6 +28,7 @@ url.workspace = true
 parking_lot.workspace = true
 tokio-util.workspace = true
 librqbit-dualstack-sockets.workspace = true
+socket2.workspace = true
 backon.workspace = true
 itertools.workspace = true
 serde_with.workspace = true
