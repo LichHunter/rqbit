@@ -569,15 +569,12 @@ impl UdpTrackerClient {
             .await;
     }
 
-    #[expect(clippy::too_many_lines)]
-    async fn request_with_timing(
+    fn check_request(
         &self,
         addr: SocketAddr,
-        mut request: Request,
+        request: &Request,
         options: &[u8],
-        timing: RetryTiming,
-    ) -> anyhow::Result<Response> {
-        let addr = normalize_addr(addr);
+    ) -> anyhow::Result<()> {
         if addr.is_ipv6() != self.state.sock.bind_addr().is_ipv6()
             && !self.state.sock.is_dualstack()
         {
@@ -587,6 +584,49 @@ impl UdpTrackerClient {
         if options.len() > MAX_DATAGRAM_LEN - request_len {
             return Err(UdpProtocolError::InvalidLength.into());
         }
+        return Ok(());
+    }
+
+    fn new_transaction(
+        &self,
+        addr: SocketAddr,
+        wire_request: &Request,
+        options: &[u8],
+        connection_id: Option<ConnectionId>,
+    ) -> anyhow::Result<PendingTransaction<'_>> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let guard = self.reserve_transaction_id(PendingResponse {
+            tracker: addr,
+            action: wire_request.action(),
+            scrape_count: match wire_request {
+                Request::Scrape(_, hashes) => Some(hashes.len()),
+                _ => None,
+            },
+            sender,
+            identity: Arc::new(()),
+        })?;
+        let mut bytes = vec![0; wire_request.serialized_len()?];
+        wire_request.serialize(guard.tid, &mut bytes)?;
+        if matches!(wire_request, Request::Announce(..)) {
+            bytes.extend_from_slice(options);
+        }
+        return Ok(PendingTransaction {
+            guard,
+            receiver,
+            bytes,
+            connection_id,
+        });
+    }
+
+    async fn request_with_timing(
+        &self,
+        addr: SocketAddr,
+        mut request: Request,
+        options: &[u8],
+        timing: RetryTiming,
+    ) -> anyhow::Result<Response> {
+        let addr = normalize_addr(addr);
+        self.check_request(addr, &request, options)?;
         let mut pending: Option<PendingTransaction<'_>> = None;
         let mut exponent = 0;
         let mut sent_operation = false;
@@ -612,28 +652,7 @@ impl UdpTrackerClient {
                 .as_ref()
                 .is_none_or(|pending| pending.connection_id != connection_id)
             {
-                let (sender, receiver) = tokio::sync::oneshot::channel();
-                let guard = self.reserve_transaction_id(PendingResponse {
-                    tracker: addr,
-                    action: wire_request.action(),
-                    scrape_count: match wire_request {
-                        Request::Scrape(_, hashes) => Some(hashes.len()),
-                        _ => None,
-                    },
-                    sender,
-                    identity: Arc::new(()),
-                })?;
-                let mut bytes = vec![0; wire_request.serialized_len()?];
-                wire_request.serialize(guard.tid, &mut bytes)?;
-                if matches!(wire_request, Request::Announce(..)) {
-                    bytes.extend_from_slice(options);
-                }
-                pending = Some(PendingTransaction {
-                    guard,
-                    receiver,
-                    bytes,
-                    connection_id,
-                });
+                pending = Some(self.new_transaction(addr, wire_request, options, connection_id)?);
             }
             let transaction = pending.as_mut().context("missing UDP transaction")?;
             trace!(

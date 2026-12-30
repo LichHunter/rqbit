@@ -1,6 +1,4 @@
 #![allow(clippy::needless_return)]
-// Lint baseline: nesting predates the limit; remove when refactored.
-#![expect(clippy::excessive_nesting)]
 
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -570,6 +568,43 @@ struct InFlight {
     request: BoxFuture<'static, anyhow::Result<AnnounceResponse>>,
 }
 
+struct RunState {
+    state: SchedulerState,
+    stats: TrackerCommsStats,
+    candidates: VecDeque<usize>,
+    retiring: VecDeque<usize>,
+    pending: VecDeque<TrackerMessage>,
+    in_flight: Option<InFlight>,
+    completion_notified: bool,
+    next_cycle: Instant,
+}
+
+fn on_cycle_failure(run: &mut RunState, finished: &InFlight, error: &anyhow::Error) {
+    run.state.record_failure(finished.index, error);
+    debug!(tracker = %safe_tracker(&run.state.trackers[finished.index].url), "tracker announce failed");
+    if run.state.retire_private(finished.index) {
+        run.retiring.push_back(finished.index);
+    }
+    if run.candidates.is_empty() {
+        run.next_cycle = Instant::now() + RETRY_INTERVAL;
+    }
+}
+
+fn on_completion_failure(run: &mut RunState, finished: &InFlight, error: &anyhow::Error) {
+    run.state.record_failure(finished.index, error);
+    run.state.defer_completion(finished.index);
+    debug!(tracker = %safe_tracker(&run.state.trackers[finished.index].url), "tracker completion failed");
+    if run.state.active != Some(finished.index) {
+        return;
+    }
+    run.candidates = run.state.candidates();
+    run.candidates.retain(|index| *index != finished.index);
+    run.next_cycle = Instant::now() + RETRY_INTERVAL;
+    if run.state.retire_private(finished.index) {
+        run.retiring.push_back(finished.index);
+    }
+}
+
 async fn wait_for_initial_stats(
     provider: &dyn TorrentStatsProvider,
     mut stats: TrackerCommsStats,
@@ -755,7 +790,6 @@ impl TrackerComms {
         };
     }
 
-    #[expect(clippy::too_many_lines)]
     async fn run(
         self: Arc<Self>,
         trackers: TrackerSet,
@@ -764,8 +798,7 @@ impl TrackerComms {
         sender: mpsc::Sender<TrackerMessage>,
         control: &TrackerControl,
     ) {
-        let Some(mut stats) = wait_for_initial_stats(self.stats.as_ref(), stats, control).await
-        else {
+        let Some(stats) = wait_for_initial_stats(self.stats.as_ref(), stats, control).await else {
             return;
         };
         let mut state = SchedulerState::new(trackers);
@@ -773,128 +806,159 @@ impl TrackerComms {
             &stats,
             initial_downloaded_in_session || self.stats.downloaded_in_session(),
         );
-        let mut candidates = VecDeque::new();
-        let mut retiring = VecDeque::new();
-        let mut pending = VecDeque::new();
-        let mut in_flight: Option<InFlight> = None;
-        let mut completion_notified = false;
-        let mut next_cycle = Instant::now();
+        let mut run = RunState {
+            state,
+            stats,
+            candidates: VecDeque::new(),
+            retiring: VecDeque::new(),
+            pending: VecDeque::new(),
+            in_flight: None,
+            completion_notified: false,
+            next_cycle: Instant::now(),
+        };
         let mut poll = tokio::time::interval(STATS_POLL_INTERVAL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            state.partial_seed = self.stats.is_partial_seed();
-            if control.stop.is_cancelled() || stats.torrent_state == TrackerCommsStatsState::Paused
+            run.state.partial_seed = self.stats.is_partial_seed();
+            if control.stop.is_cancelled()
+                || run.stats.torrent_state == TrackerCommsStatsState::Paused
             {
                 break;
             }
-            if in_flight.is_none() {
-                if let Some(index) = retiring.pop_front() {
-                    if state.is_ready(index) {
-                        in_flight = Some(self.begin_request(
-                            &mut state,
-                            index,
-                            RequestPurpose::Retire,
-                            &stats,
-                        ));
-                    }
-                } else if let Some(index) = state.next_completion() {
-                    in_flight = Some(self.begin_request(
-                        &mut state,
-                        index,
-                        RequestPurpose::Completion,
-                        &stats,
-                    ));
-                } else {
-                    if candidates.is_empty() && pending.is_empty() && Instant::now() >= next_cycle {
-                        candidates = state.candidates();
-                        if candidates.is_empty() {
-                            next_cycle = Instant::now() + STATS_POLL_INTERVAL;
-                        }
-                    }
-                    candidates.retain(|index| state.is_ready(*index));
-                    if let Some(index) = candidates.pop_front() {
-                        in_flight = Some(self.begin_request(
-                            &mut state,
-                            index,
-                            RequestPurpose::Cycle,
-                            &stats,
-                        ));
-                    }
-                }
-            }
+            self.start_next_request(&mut run);
             tokio::select! {
                 biased;
                 _ = control.stop.cancelled() => break,
-                _ = control.download_completed.cancelled(), if !completion_notified => {
-                    completion_notified = true;
-                    let current = self.stats.get();
-                    if current.torrent_state != TrackerCommsStatsState::Paused {
-                        stats = current;
-                    }
-                    state.observe_download(&stats, true);
+                _ = control.download_completed.cancelled(), if !run.completion_notified => {
+                    self.on_download_completed(&mut run);
                 }
                 _ = poll.tick() => {
-                    let current = self.stats.get();
-                    if current.torrent_state == TrackerCommsStatsState::Paused {
+                    if !self.on_poll(&mut run) {
                         break;
                     }
-                    stats = current;
-                    state.observe_download(&stats, self.stats.downloaded_in_session());
                 }
-                response = async { return in_flight.as_mut().unwrap().request.as_mut().await; }, if in_flight.is_some() => {
-                    let finished = in_flight.take().unwrap();
-                    match (finished.purpose, response) {
-                        (RequestPurpose::Cycle, Ok(response)) => {
-                            state.commit_event(finished.index, finished.event, finished.completion_observed);
-                            candidates.clear();
-                            next_cycle = Instant::now() + self.announce_interval(response.interval);
-                            pending.extend(state.success_messages(finished.index, response.peers));
-                            pending.extend(response.external_addresses.into_iter().map(TrackerMessage::ExternalIp));
-                        }
-                        (RequestPurpose::Cycle, Err(error)) => {
-                            state.record_failure(finished.index, &error);
-                            debug!(tracker = %safe_tracker(&state.trackers[finished.index].url), "tracker announce failed");
-                            if state.retire_private(finished.index) {
-                                retiring.push_back(finished.index);
-                            }
-                            if candidates.is_empty() {
-                                next_cycle = Instant::now() + RETRY_INTERVAL;
-                            }
-                        }
-                        (RequestPurpose::Completion, response) => {
-                            if response.is_ok() {
-                                state.commit_event(finished.index, finished.event, finished.completion_observed);
-                            } else if let Err(error) = response {
-                                state.record_failure(finished.index, &error);
-                                state.defer_completion(finished.index);
-                                debug!(tracker = %safe_tracker(&state.trackers[finished.index].url), "tracker completion failed");
-                                if state.active == Some(finished.index) {
-                                    candidates = state.candidates();
-                                    candidates.retain(|index| *index != finished.index);
-                                    next_cycle = Instant::now() + RETRY_INTERVAL;
-                                    if state.retire_private(finished.index) {
-                                        retiring.push_back(finished.index);
-                                    }
-                                }
-                            }
-                        }
-                        (RequestPurpose::Retire, response) => {
-                            if response.is_ok() {
-                                state.commit_stopped(finished.index);
-                            } else if let Err(error) = response {
-                                state.record_failure(finished.index, &error);
-                                debug!(tracker = %safe_tracker(&state.trackers[finished.index].url), "tracker retirement failed");
-                            }
-                        }
-                    }
+                response = async { return run.in_flight.as_mut().unwrap().request.as_mut().await; }, if run.in_flight.is_some() => {
+                    let finished = run.in_flight.take().unwrap();
+                    self.handle_response(&mut run, finished, response);
                 }
-                permit = sender.reserve(), if !pending.is_empty() => {
+                permit = sender.reserve(), if !run.pending.is_empty() => {
                     let Ok(permit) = permit else { break; };
-                    permit.send(pending.pop_front().unwrap());
+                    permit.send(run.pending.pop_front().unwrap());
                 }
-                _ = tokio::time::sleep_until(next_cycle), if in_flight.is_none() && pending.is_empty() => {}
+                _ = tokio::time::sleep_until(run.next_cycle), if run.in_flight.is_none() && run.pending.is_empty() => {}
             }
         }
+        self.shutdown(run, control).await;
+    }
+
+    fn start_next_request(self: &Arc<Self>, run: &mut RunState) {
+        if run.in_flight.is_some() {
+            return;
+        }
+        if let Some(index) = run.retiring.pop_front() {
+            if run.state.is_ready(index) {
+                run.in_flight = Some(self.begin_request(
+                    &mut run.state,
+                    index,
+                    RequestPurpose::Retire,
+                    &run.stats,
+                ));
+            }
+            return;
+        }
+        if let Some(index) = run.state.next_completion() {
+            run.in_flight = Some(self.begin_request(
+                &mut run.state,
+                index,
+                RequestPurpose::Completion,
+                &run.stats,
+            ));
+            return;
+        }
+        if run.candidates.is_empty() && run.pending.is_empty() && Instant::now() >= run.next_cycle {
+            run.candidates = run.state.candidates();
+            if run.candidates.is_empty() {
+                run.next_cycle = Instant::now() + STATS_POLL_INTERVAL;
+            }
+        }
+        run.candidates.retain(|index| run.state.is_ready(*index));
+        if let Some(index) = run.candidates.pop_front() {
+            run.in_flight =
+                Some(self.begin_request(&mut run.state, index, RequestPurpose::Cycle, &run.stats));
+        }
+    }
+
+    fn on_download_completed(&self, run: &mut RunState) {
+        run.completion_notified = true;
+        let current = self.stats.get();
+        if current.torrent_state != TrackerCommsStatsState::Paused {
+            run.stats = current;
+        }
+        run.state.observe_download(&run.stats, true);
+    }
+
+    /// Returns `false` when the torrent was paused and the loop must stop.
+    fn on_poll(&self, run: &mut RunState) -> bool {
+        let current = self.stats.get();
+        if current.torrent_state == TrackerCommsStatsState::Paused {
+            return false;
+        }
+        run.stats = current;
+        run.state
+            .observe_download(&run.stats, self.stats.downloaded_in_session());
+        return true;
+    }
+
+    fn handle_response(
+        &self,
+        run: &mut RunState,
+        finished: InFlight,
+        response: anyhow::Result<AnnounceResponse>,
+    ) {
+        match (finished.purpose, response) {
+            (RequestPurpose::Cycle, Ok(response)) => {
+                self.on_cycle_success(run, &finished, response);
+            }
+            (RequestPurpose::Cycle, Err(error)) => on_cycle_failure(run, &finished, &error),
+            (RequestPurpose::Completion, Ok(_)) => {
+                run.state.commit_event(
+                    finished.index,
+                    finished.event,
+                    finished.completion_observed,
+                );
+            }
+            (RequestPurpose::Completion, Err(error)) => {
+                on_completion_failure(run, &finished, &error);
+            }
+            (RequestPurpose::Retire, Ok(_)) => run.state.commit_stopped(finished.index),
+            (RequestPurpose::Retire, Err(error)) => {
+                run.state.record_failure(finished.index, &error);
+                debug!(tracker = %safe_tracker(&run.state.trackers[finished.index].url), "tracker retirement failed");
+            }
+        }
+    }
+
+    fn on_cycle_success(
+        &self,
+        run: &mut RunState,
+        finished: &InFlight,
+        response: AnnounceResponse,
+    ) {
+        run.state
+            .commit_event(finished.index, finished.event, finished.completion_observed);
+        run.candidates.clear();
+        run.next_cycle = Instant::now() + self.announce_interval(response.interval);
+        run.pending
+            .extend(run.state.success_messages(finished.index, response.peers));
+        run.pending.extend(
+            response
+                .external_addresses
+                .into_iter()
+                .map(TrackerMessage::ExternalIp),
+        );
+    }
+
+    async fn shutdown(&self, mut run: RunState, control: &TrackerControl) {
         let deadline = control.request_stop();
         let completion_deadline =
             Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
@@ -904,40 +968,42 @@ impl TrackerComms {
         // request), and an unacknowledged lifecycle event would be left
         // uncommitted, so the shutdown path would send it a second time (e.g.
         // `completed`).
-        if let Some(flight) = in_flight.take()
+        if let Some(flight) = run.in_flight.take()
             && let Ok(Ok(_)) = tokio::time::timeout_at(completion_deadline, flight.request).await
         {
             match flight.purpose {
-                RequestPurpose::Retire => state.commit_stopped(flight.index),
+                RequestPurpose::Retire => run.state.commit_stopped(flight.index),
                 RequestPurpose::Cycle | RequestPurpose::Completion => {
-                    state.commit_event(flight.index, flight.event, flight.completion_observed);
+                    run.state
+                        .commit_event(flight.index, flight.event, flight.completion_observed);
                 }
             }
         }
         let current = self.stats.get();
-        state.partial_seed = self.stats.is_partial_seed();
-        state.observe_download(
+        run.state.partial_seed = self.stats.is_partial_seed();
+        run.state.observe_download(
             &current,
             self.stats.downloaded_in_session() || control.download_completed.is_cancelled(),
         );
         if current.torrent_state == TrackerCommsStatsState::Live {
-            stats = current;
+            run.stats = current;
         }
-        let comms = self.as_ref();
-        let final_stats = &stats;
-        let requests = state
-            .take_shutdown_events()
-            .into_iter()
-            .map(|(url, events)| async move {
-                for event in events {
-                    let request = comms.announce(&url, event, final_stats);
-                    if event == AnnounceEvent::Completed {
-                        let _ = tokio::time::timeout_at(completion_deadline, request).await;
-                    } else {
-                        let _ = request.await;
+        let comms = self;
+        let final_stats = &run.stats;
+        let requests =
+            run.state
+                .take_shutdown_events()
+                .into_iter()
+                .map(|(url, events)| async move {
+                    for event in events {
+                        let request = comms.announce(&url, event, final_stats);
+                        if event == AnnounceEvent::Completed {
+                            let _ = tokio::time::timeout_at(completion_deadline, request).await;
+                        } else {
+                            let _ = request.await;
+                        }
                     }
-                }
-            });
+                });
         let _ = tokio::time::timeout_at(deadline, join_all(requests)).await;
     }
 
