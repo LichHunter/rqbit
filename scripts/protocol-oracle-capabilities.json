@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "packet": "P4 independent DHT-only interoperability; prior Phase1/2/3 gates preserved",
+  "packet": "BEP 52 slice 7b v2 and hybrid interoperability; prior Phase1/2/3/4 gates preserved",
   "oracle": {
     "engine": "libtorrent-rasterbar",
     "version": "2.1.2",
@@ -37,7 +37,7 @@
     "implementation": "implemented",
     "acceptance": "passed",
     "script": "scripts/protocol_oracle.py",
-    "arguments": "--torrent PATH --root PATH --mode seed|download [--transport tcp|utp] [--peer HOST:PORT ... | --allow-local-trackers | --dht-bootstrap IP:PORT ...] [--only-files INDEX[,INDEX...]] [--plaintext] [--defer-completion-recheck] [--superseed-leecher] [--scrape-only] [--timeout SECONDS]",
+    "arguments": "(--torrent PATH | --info-hash-v1 HEX40 [--info-hash-v2 HEX64] | --info-hash-v2 HEX64) --root PATH --mode seed|download [--transport tcp|utp] [--peer HOST:PORT ... | --allow-local-trackers | --dht-bootstrap IP:PORT ...] [--only-files INDEX[,INDEX...]] [--plaintext] [--defer-completion-recheck] [--superseed-leecher] [--scrape-only] [--timeout SECONDS]; or --root PATH --make-torrent OUTPUT --torrent-version v2|hybrid --piece-length BYTES [--timeout SECONDS]",
     "default_timeout_seconds": 30,
     "timeout_scope": "entire process lifetime, including waiting after completion and session cleanup",
     "stdout": "JSON lines only during operation",
@@ -47,11 +47,14 @@
       "version": "2.1.2"
     },
     "seed_readiness": "existing content checked from disk and torrent actually seeding; no seed-mode trust or downloading to repair seed content",
-    "download_readiness": "listener active and torrent metadata loaded",
+    "download_readiness": "listener active and torrent metadata loaded; in --info-hash-* mode the listener alone, before any metadata",
+    "ready_identity": "readiness (and the scrape-only readiness) also carries info_hash_v1 and info_hash_v2 (lowercase hex or null) from the torrent_info or, in metadata mode, from the requested info_hash_t; metadata_from_peers; and files (libtorrent's own layout: index, path relative to the torrent's parent, size, pad flag; null before metadata), so every case can assert that rqbit and libtorrent derived the same identity",
     "download_completion": {
       "completed": true
     },
     "completion_semantics": "emitted once, after download and a successful independent disk hash recheck; process remains alive. Without --only-files a verified full seed is required; with selected priorities checked is_finished is required, completed reports total_wanted/total_wanted_done and whether it is a global seed",
+    "metadata_from_peers_opt_in": "--info-hash-v1 HEX40 and/or --info-hash-v2 HEX64 (lowercase hex) add the torrent by an add_torrent_params with info_hashes only and no ti, replacing --torrent. Requires download mode, TCP, explicit numeric loopback peers and no trackers, DHT, scraping, superseeding, file selection or deferred verification, so libtorrent resolves the metadata and, for v2, the piece layers from its peers. After readiness a metadata event reports info_hash_v1/info_hash_v2 as derived from the metadata libtorrent actually received, files, total_size and private; completed carries the same info hashes",
+    "make_torrent_action": "--make-torrent OUTPUT with --root (an existing file or directory), --torrent-version v2|hybrid and --piece-length (power of two, 16 KiB to 16 MiB) writes a new torrent with lt.create_torrent (v2_only flag for v2; hybrid is libtorrent's default) and prints one made event: path, version, piece_length, files (libtorrent layout, pad entries included, even for v2-only) and the info hashes. It starts no session and no listener, accepts no other option, refuses an existing output file and verifies that the result has exactly the requested hash kinds",
     "stdin_stop": {
       "stop": true
     },
@@ -283,6 +286,35 @@
         "explicit_announce": "bindings/python/src/torrent_handle.cpp:625 force_dht_announce; src/torrent_handle.cpp:831-834 async torrent::dht_announce"
       },
       "limitations": "IPv4 loopback and v1 hashes, TCP payload transport, one standalone local DHT root per transfer. No independent IPv6/uTP/multi-root matrix, malicious DHT behavior, private-DHT suppression or global-network operation claim. Metadata acquisition is independently exercised only with rqbit as magnet downloader; oracle retains full .torrent metadata"
+    },
+    {
+      "id": "bep52_v2_hybrid_interop",
+      "status": "demonstrated",
+      "implemented": true,
+      "acceptance": "passed",
+      "evidence": {"run_id": "20261230-FGB8CJ", "runs": 5, "tests_per_run": 70, "passed_each": 70, "failed": 0, "ignored": 0, "contended_run_id": "20261230-J2YSTC"},
+      "tests": "crates/librqbit/tests/protocol_interop/bep52.rs (35 tests, module bep52)",
+      "required_evidence": [
+        "v2-only and hybrid torrents made by rqbit and by libtorrent (lt.create_torrent through --make-torrent) are transferred over TCP in both directions and in both dial directions through a recording loopback proxy; every file is byte-identical to the written dataset",
+        "rqbit and libtorrent derive the same info_hash_v1/info_hash_v2 for every torrent (the maker, libtorrent's readiness and completion events, and rqbit's handle.info_hashes() agree)",
+        "rqbit reports v2_verified=true with no missing piece layers in every v2 and hybrid transfer, as downloader and as seed",
+        "handshakes on the wire: a v2-only link runs on the truncated v2 hash on both sides; a hybrid link is dialled with the v1 hash and the v2 bit (rqbit sets it, libtorrent sets it when it dials) and answered with the truncated v2 hash in both dial directions; rqbit's peer snapshots settle on protocol_v2=true for every peer",
+        "no hash request or hashes message crosses when both sides start from a .torrent that has its piece layers",
+        "rqbit resolves btmh magnets (v2-only, hybrid) and a v1 magnet of a hybrid from libtorrent; the layers come in hash requests answered by libtorrent over v2 connections (for the v1 magnet over a second, upgraded connection)",
+        "libtorrent resolves metadata and piece layers from rqbit by info hashes only (v2 hash, both hashes, v1 hash), derives the same identity from the metadata it received, and sends hash requests that rqbit answers with hashes when it has no other source of layers",
+        "selection of two files of a multi-file v2 torrent and hybrid in both directions: selected files byte-identical, unselected absent or empty, libtorrent reports finished with total_wanted_done equal to total_wanted and not seeding",
+        "restart from persistence: rqbit resolves a btmh magnet, restarts with libtorrent gone, completes from disk and the persisted torrent (piece layers included, no peers to refetch from), then serves a fresh libtorrent that knows only the hashes",
+        "dual swarm: a hybrid .torrent with a local HTTP tracker; libtorrent and rqbit find each other in both roles; the tracker records announces under both the v1 and the truncated v2 hash from each of them; every connection is v2",
+        "Fast on v2-only and upgraded hybrid connections: both advertise Fast; rqbit's AllowedFast set is the BEP 6 set of the connection's hash, and libtorrent's is the set of the same hash (v1 on a v1 connection, truncated v2 on a v2 or upgraded one)",
+        "oracle argument validation: --make-torrent and --info-hash-* reject every unsafe or incompatible combination before any listener or peer contact"
+      ],
+      "libtorrent_observations": [
+        "libtorrent 2.1.2 keeps padding entries in its file layout even for v2-only torrents whose metainfo has none, so its file indexes include them",
+        "libtorrent does not apply the 0xffffff00 mask of BEP 6 when it computes the allowed-fast set: it hashes the whole IPv4 address. It sends 5 pieces, in an order that is not the order of generation. rqbit sends 10, masked",
+        "libtorrent sends the HTTP announce key as hexadecimal; rqbit as decimal",
+        "libtorrent announces a hybrid torrent to an HTTP tracker twice, under the v1 hash and under the truncated v2 hash"
+      ],
+      "limitations": "TCP only, plaintext recorded links, IPv4 loopback. No uTP, DHT-only or UDP-tracker v2 interop, no private hybrid, no libtorrent-side proof that it honours rqbit's allowed-fast set for a choked request on an upgraded connection (libtorrent does not check a peer's set against its own computation)"
     }
   ],
   "bep_support": {
@@ -291,6 +323,7 @@
     "policy": "Provisioning and control implementation are not protocol-support evidence. Planned cases remain planned until their acceptance passes; unknown BEPs do not imply unsupported behavior or justify skips."
   },
   "validation": {
+    "bep52_slice7b_gate": {"status": "demonstrated", "acceptance": "passed", "run_id": "20261230-FGB8CJ", "runs": 5, "passed_each": 70, "failed": 0, "ignored": 0, "previous_tests_preserved": 35, "new_tests": 35, "baseline_run_id": "20261230-JWZVTN"},
     "phase4_gate": {"status": "demonstrated", "acceptance": "passed", "run_id": "20261222-YXA26F", "exit_code": 0, "passed": 33, "failed": 0, "ignored": 0, "required_tests": 33, "previous_tests_preserved": 30, "new_dht_only_cases": 3, "duration_including_build_ms": 6719, "test_duration_seconds": 3.44},
     "phase4_interoperability_acceptance": "passed: 20261222-YXA26F; all 33 tests passed after removing temporary DHT packet/log/prerequisite diagnostics. Public IPv4 DHT-only transfers passed in both directions, including rqbit magnet metadata acquisition and full payload verification; unsafe bootstrap and mixed-discovery rejection passed. No independent IPv6 or uTP DHT claim",
     "phase4_targeted_dht_gate": {"run_id": "20261222-71SS0D", "exit_code": 0, "passed": 3, "failed": 0, "ignored": 0},
