@@ -50,6 +50,7 @@ mod peer_admission;
 pub mod peers;
 pub mod stats;
 mod superseed;
+mod swarm_peers;
 
 use std::{
     borrow::Cow,
@@ -101,7 +102,7 @@ use crate::{
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
     torrent_state::{peer::Peer, utils::atomic_inc},
-    type_aliases::{BF, FilePriorities, FileStorage, PeerHandle},
+    type_aliases::{BF, FilePriorities, FileStorage, PeerHandle, SwarmPeer},
 };
 
 use self::{
@@ -236,6 +237,9 @@ pub struct TorrentStateLive {
     layer_notify: Notify,
     /// The metadata with all the layers in it was made (once).
     layers_finalized: AtomicBool,
+
+    /// BEP 52, hybrids: which peers are dialled with the truncated v2 hash.
+    v2_swarm_peers: swarm_peers::V2SwarmPeers,
 }
 
 impl TorrentStateLive {
@@ -341,6 +345,7 @@ impl TorrentStateLive {
             layer_fetch: Mutex::new(layer_fetch),
             layer_notify: Notify::new(),
             layers_finalized: AtomicBool::new(false),
+            v2_swarm_peers: Default::default(),
         });
 
         state.spawn(
@@ -590,7 +595,7 @@ impl TorrentStateLive {
             self.shared.spawner.clone(),
             self.shared.connector.clone(),
         )
-        .with_alias_info_hashes(self.shared.info_hashes.protocol_ids());
+        .with_info_hashes(self.shared.info_hashes);
         let requester = handler.task_peer_chunk_requester();
 
         let res = tokio::select! {
@@ -661,13 +666,14 @@ impl TorrentStateLive {
         let holepunch_dial = state.holepunch_start_dial(addr);
         let peer_connection = PeerConnection::new(
             addr,
-            state.shared.info_hash,
+            state.dial_info_hash(addr),
             state.shared.peer_id,
             &handler,
             Some(options),
             state.shared.spawner.clone(),
             state.shared.connector.clone(),
         )
+        .with_info_hashes(state.shared.info_hashes)
         .with_utp_only(holepunch_dial);
         let requester = aframe!(
             handler
@@ -864,6 +870,39 @@ impl TorrentStateLive {
 
     fn transmit_haves(&self, index: ValidPieceIndex) {
         let _ = self.have_broadcast_tx.send(index);
+    }
+
+    /// The info hash to dial `addr` with (BEP 52).
+    ///
+    /// - v1 and v2-only torrents: their only id.
+    /// - Hybrids: the truncated v2 hash for a peer that only the v2 swarm knows, otherwise the
+    ///   v1 hash, with the v2 bit to offer an upgrade.
+    fn dial_info_hash(&self, addr: SocketAddr) -> Id20 {
+        let hashes = &self.shared.info_hashes;
+        if let (Some(_), Some(v2_id)) = (hashes.v1(), hashes.v2_truncated())
+            && self.v2_swarm_peers.dial_v2(&addr)
+        {
+            return v2_id;
+        }
+        return self.shared.info_hash;
+    }
+
+    /// Add a peer that a peer source found in the swarm of the protocol id `swarm`.
+    ///
+    /// For a hybrid, a peer found only under the truncated v2 hash is remembered as a v2 swarm
+    /// peer and dialled with that hash. A peer found under the v1 hash, or already known, is
+    /// dialled once, with the v1 hash and the upgrade bit.
+    pub(crate) fn add_swarm_peer(&self, peer: SwarmPeer) -> crate::Result<bool> {
+        let hashes = &self.shared.info_hashes;
+        if hashes.v1().is_some() && hashes.v2().is_some() {
+            if hashes.v2_truncated() == Some(peer.swarm) {
+                self.v2_swarm_peers
+                    .found_in_v2_swarm(peer.addr, || self.peers.states.contains_key(&peer.addr));
+            } else {
+                self.v2_swarm_peers.found_in_v1_swarm(peer.addr);
+            }
+        }
+        return self.add_peer_if_not_seen(peer.addr);
     }
 
     pub(crate) fn add_peer_if_not_seen(&self, addr: SocketAddr) -> crate::Result<bool> {
@@ -1888,8 +1927,9 @@ struct PeerFlowControl {
     allowed_fast: HashSet<u32>,
     rejected_pieces: HashSet<u32>,
     last_upload_only: Option<bool>,
-    /// The peer set the BEP 52 v2 bit in its handshake, so it understands hash messages.
-    peer_v2: bool,
+    /// BEP 52: the connection is a v2 one, so the peer understands hash messages. See
+    /// [`PeerConnectionHandler::on_protocol_negotiated`].
+    protocol_v2: bool,
 }
 
 impl Default for PeerFlowControl {
@@ -1904,7 +1944,7 @@ impl Default for PeerFlowControl {
             allowed_fast: Default::default(),
             rejected_pieces: Default::default(),
             last_upload_only: None,
-            peer_v2: false,
+            protocol_v2: false,
         }
     }
 }
@@ -2266,18 +2306,24 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         Ok(len)
     }
 
+    fn on_protocol_negotiated(&self, protocol_v2: bool) {
+        self.lock_flow_control("protocol version").protocol_v2 = protocol_v2;
+    }
+
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()> {
         let fast = self.fast_extension_enabled() && handshake.supports_fast();
-        let peer_v2 = handshake.supports_v2();
+        // The remote's bit is informational. What decides if hash messages may flow is the
+        // connection's protocol version.
+        let peer_v2_bit = handshake.supports_v2();
         let upload_only = self.state.is_finished_and_no_active_streams();
-        {
+        let protocol_v2 = {
             let mut flow = self.lock_flow_control("handshake capabilities");
             flow.fast = fast;
             flow.supports_extended = handshake.supports_extended();
-            flow.peer_v2 = peer_v2;
             flow.negotiate_dht(false);
             flow.last_upload_only = Some(upload_only);
-        }
+            flow.protocol_v2
+        };
         self.state.set_peer_live(self.addr, handshake, ckind);
         let advertised: Vec<u32> = if fast && !self.state.shared.options.super_seeding {
             peer_binary_protocol::allowed_fast_set(
@@ -2296,7 +2342,8 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             .peers
             .with_live_mut(self.addr, "fast state", |live| {
                 live.fast = fast;
-                live.supports_v2 = peer_v2;
+                live.supports_v2 = peer_v2_bit;
+                live.protocol_v2 = protocol_v2;
                 live.choke.allowed_fast_sent = allowed_fast;
                 live.choke.pending_uploads = Some(pending_uploads);
                 if unchoked_from_start {

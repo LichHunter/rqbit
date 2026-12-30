@@ -110,7 +110,7 @@ pub use torrent_state::{
     ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata, TorrentStats,
     TorrentStatsState, live::holepunch::HolepunchStats,
 };
-pub use type_aliases::FileInfos;
+pub use type_aliases::{FileInfos, SwarmPeer};
 
 pub use buffers::*;
 pub use clone_to_owned::CloneToOwned;

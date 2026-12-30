@@ -1073,14 +1073,16 @@ impl TorrentStateLive {
 }
 
 impl PeerHandler {
-    /// Whether hash messages may go to this peer. In a v2-only torrent every peer speaks v2
-    /// (its handshake used the v2 hash). In a hybrid, only the peers that set the v2 bit do,
-    /// the others may drop us for a message they do not know.
+    /// Whether hash messages may go to this peer: only on a v2 connection (the handshake
+    /// settled on the truncated v2 hash, directly or by an upgrade), as libtorrent drops a
+    /// peer that sends a hash message on a v1 connection. In a v2-only torrent every
+    /// connection is a v2 one. In a hybrid, the peer's v2 bit alone does not make it one: the
+    /// connection has to have been upgraded, or dialled with the v2 hash.
     pub(super) fn hash_messages_allowed(&self) -> bool {
         return match &self.state.metadata().verifier {
             PieceVerifier::V1(_) => false,
             PieceVerifier::V2(_) => true,
-            PieceVerifier::Hybrid(..) => self.lock_flow_control("hash messages").peer_v2,
+            PieceVerifier::Hybrid(..) => self.lock_flow_control("hash messages").protocol_v2,
         };
     }
 

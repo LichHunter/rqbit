@@ -43,7 +43,7 @@ use crate::{
         TorrentMetadata, TorrentStateLive, initializing::TorrentStateInitializing,
         live::choker::ChokeConfig,
     },
-    type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite, PeerStream},
+    type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite, PeerStream, SwarmPeer},
 };
 use anyhow::{Context, bail};
 use arc_swap::ArcSwapOption;
@@ -275,7 +275,9 @@ pub struct Session {
     torrent_add_locks: RwLock<HashMap<Id20, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     tracker_tiers: RwLock<HashMap<Id20, Vec<Vec<url::Url>>>>,
     private_tracker_peers: RwLock<HashMap<Id20, HashSet<SocketAddr>>>,
-    tracker_controls: RwLock<HashMap<Id20, TrackerControl>>,
+    /// The announcers of a torrent, by its session key: one per protocol id (two for a hybrid,
+    /// BEP 52).
+    tracker_controls: RwLock<HashMap<Id20, Vec<TrackerControl>>>,
     disabled_torrent_trackers: RwLock<HashSet<Id20>>,
     pub(crate) bitv_factory: Arc<dyn BitVFactory>,
     spawner: BlockingSpawner,
@@ -1470,7 +1472,7 @@ impl Session {
             .tracker_controls
             .write()
             .drain()
-            .map(|(_, control)| control)
+            .flat_map(|(_, controls)| controls)
             .collect();
         futures::future::join_all(controls.iter().map(TrackerControl::stop)).await;
         let torrents = self
@@ -1770,6 +1772,7 @@ impl Session {
         let make_peer_rx = || {
             self.make_peer_rx(
                 info_hash,
+                info_hashes,
                 trackers.clone(),
                 !opts.paused && !opts.list_only,
                 opts.force_tracker_interval,
@@ -1779,6 +1782,9 @@ impl Session {
         };
 
         let mut seen_peers = Vec::new();
+        // Peers found while resolving a magnet, for a peer stream that has to be made again.
+        let mut resolved_peers: Vec<SwarmPeer> = Vec::new();
+        let magnet_hashes = info_hashes;
 
         let (metadata, peer_rx) = {
             match metadata {
@@ -1794,7 +1800,7 @@ impl Session {
 
                     // Add back seen_peers into the peer stream, as we consumed some peers
                     // while resolving the magnet.
-                    seen_peers = resolved_magnet.seen_peers.clone();
+                    seen_peers = resolved_magnet.seen_peers.iter().map(|p| p.addr).collect();
                     let resolved_info_hash = info_hashes.primary();
                     let rekeyed = resolved_info_hash != info_hash;
                     if rekeyed {
@@ -1802,8 +1808,7 @@ impl Session {
                         // the metadata is a hybrid: the torrent is now keyed by its v1 hash,
                         // same as when its `.torrent` is added. What was keyed by the old hash
                         // moves, and the old swarm's tracker, DHT and LSD streams are dropped:
-                        // new ones are started under the new key. The peers seen are kept as
-                        // initial peers.
+                        // new ones are started under the new key. The peers seen are kept.
                         debug!(
                             old = ?info_hash,
                             new = ?resolved_info_hash,
@@ -1812,26 +1817,23 @@ impl Session {
                         self.rekey_unmanaged_torrent(info_hash, resolved_info_hash)
                             .await;
                         info_hash = resolved_info_hash;
-                        let initial_peers = opts.initial_peers.get_or_insert_with(Vec::new);
-                        for peer in &seen_peers {
-                            if !initial_peers.contains(peer) {
-                                initial_peers.push(*peer);
-                            }
-                        }
                     }
+                    // The magnet searched the swarms of the ids it had. If the metadata has
+                    // another one (a `btih` magnet of a hybrid torrent: it has the v2 swarm
+                    // too), the peer sources are made again for all of them.
+                    let new_swarms = info_hashes.protocol_ids() != magnet_hashes.protocol_ids();
                     let peer_rx = if resolved_magnet.metadata.private {
                         drop(resolved_magnet.peer_rx);
-                        let previous = self.tracker_controls.write().remove(&info_hash);
-                        if let Some(previous) = previous {
-                            previous.stop().await;
-                        }
+                        self.stop_tracker_controls(&info_hash).await;
                         self.private_tracker_peers
                             .write()
                             .insert(info_hash, HashSet::new());
                         None
-                    } else if rekeyed {
+                    } else if rekeyed || new_swarms {
                         // `make_peer_rx_managed_torrent` starts the new streams.
                         drop(resolved_magnet.peer_rx);
+                        self.stop_tracker_controls(&info_hash).await;
+                        resolved_peers = resolved_magnet.seen_peers;
                         None
                     } else {
                         Some(
@@ -1994,6 +1996,11 @@ impl Session {
                 None
             };
         });
+        let peer_rx = if resolved_peers.is_empty() {
+            peer_rx
+        } else {
+            merge_two_optional_streams(peer_rx, Some(futures::stream::iter(resolved_peers).boxed()))
+        };
         managed_torrent
             .start(peer_rx, opts.paused)
             .context("error starting torrent")?;
@@ -2072,10 +2079,7 @@ impl Session {
 
     pub async fn delete(&self, id: TorrentIdOrHash, delete_files: bool) -> anyhow::Result<()> {
         if let Some(handle) = self.get(id) {
-            let control = self.tracker_controls.write().remove(&handle.info_hash());
-            if let Some(control) = control {
-                control.stop().await;
-            }
+            self.stop_tracker_controls(&handle.info_hash()).await;
         }
         let id = match id {
             TorrentIdOrHash::Id(id) => id,
@@ -2170,6 +2174,7 @@ impl Session {
         let is_private = t.with_metadata(|m| m.private).unwrap_or(false);
         self.make_peer_rx(
             t.info_hash(),
+            t.info_hashes(),
             t.shared().trackers.iter().cloned().collect(),
             announce,
             t.shared().options.force_tracker_interval,
@@ -2178,53 +2183,118 @@ impl Session {
         )
     }
 
-    // Get a peer stream from both DHT and trackers.
+    // Get a peer stream from DHT, LSD and trackers.
+    //
+    // `key` is the session key of the torrent (its primary id). Every protocol id of
+    // `info_hashes` is a swarm of its own (BEP 52: a hybrid has two), with its own announcers
+    // and lookups. Each peer is tagged with the id it was found under. Private torrents use
+    // trackers only (BEP 27), under each of their ids.
+    #[allow(clippy::too_many_arguments)]
     fn make_peer_rx(
         self: &Arc<Self>,
-        info_hash: Id20,
+        key: Id20,
+        info_hashes: InfoHashes,
         trackers: Vec<url::Url>,
         announce: bool,
         force_tracker_interval: Option<Duration>,
         initial_peers: Vec<SocketAddr>,
         is_private: bool,
     ) -> Option<PeerStream> {
-        let dht_rx: Option<PeerStream> = if is_private {
-            None
-        } else if let Some(coordinator) = &self.dht_coordinator {
-            Some(coordinator.get_peers(info_hash, if announce { self.announce_port } else { None }))
-        } else {
-            self.dht.as_ref().map(|dht| {
-                dht.get_peers(info_hash, if announce { self.announce_port } else { None })
-                    .boxed()
-            })
-        };
-
-        let lsd_rx = if is_private {
-            None
-        } else {
-            self.lsd.as_ref().map(|lsd| {
-                lsd.announce(info_hash, if announce { self.announce_port } else { None })
-            })
-        };
-
         let mut tiers = self
             .tracker_tiers
             .read()
-            .get(&info_hash)
+            .get(&key)
             .cloned()
             .unwrap_or_else(|| vec![trackers]);
-        if self.disable_trackers || self.disabled_torrent_trackers.read().contains(&info_hash) {
+        if self.disable_trackers || self.disabled_torrent_trackers.read().contains(&key) {
             tiers.clear();
         } else if !is_private {
             tiers.push(self.trackers.iter().cloned().collect());
         }
 
+        let mut peer_rx: Option<PeerStream> = None;
+        let mut controls = Vec::new();
+        for swarm in info_hashes.protocol_ids() {
+            let tag = move |addr: SocketAddr| SwarmPeer { addr, swarm };
+            let dht_rx: Option<PeerStream> = if is_private {
+                None
+            } else if let Some(coordinator) = &self.dht_coordinator {
+                Some(
+                    coordinator
+                        .get_peers(swarm, if announce { self.announce_port } else { None })
+                        .map(tag)
+                        .boxed(),
+                )
+            } else {
+                self.dht.as_ref().map(|dht| {
+                    dht.get_peers(swarm, if announce { self.announce_port } else { None })
+                        .map(tag)
+                        .boxed()
+                })
+            };
+
+            let lsd_rx: Option<PeerStream> = if is_private {
+                None
+            } else {
+                self.lsd.as_ref().map(|lsd| {
+                    lsd.announce(swarm, if announce { self.announce_port } else { None })
+                        .map(tag)
+                        .boxed()
+                })
+            };
+
+            let tracker_rx = self
+                .make_tracker_rx(
+                    key,
+                    swarm,
+                    tiers.clone(),
+                    force_tracker_interval,
+                    is_private,
+                )
+                .map(|(rx, control)| {
+                    controls.push(control);
+                    return rx;
+                });
+
+            peer_rx = merge_two_optional_streams(
+                merge_two_optional_streams(peer_rx, merge_two_optional_streams(dht_rx, tracker_rx)),
+                lsd_rx,
+            );
+        }
+        if !controls.is_empty() {
+            self.tracker_controls.write().insert(key, controls);
+        }
+
+        let initial_peers_rx: Option<PeerStream> = if is_private || initial_peers.is_empty() {
+            None
+        } else {
+            // Peers we were given are not from a swarm: they are dialled like the peers of the
+            // primary id (a hybrid offers its upgrade to them).
+            Some(
+                futures::stream::iter(initial_peers)
+                    .map(move |addr| SwarmPeer { addr, swarm: key })
+                    .boxed(),
+            )
+        };
+        return merge_two_optional_streams(peer_rx, initial_peers_rx);
+    }
+
+    /// The announcer of the torrent `key` under the protocol id `swarm`, and its peers.
+    fn make_tracker_rx(
+        self: &Arc<Self>,
+        key: Id20,
+        swarm: Id20,
+        tiers: Vec<Vec<url::Url>>,
+        force_tracker_interval: Option<Duration>,
+        is_private: bool,
+    ) -> Option<(PeerStream, TrackerControl)> {
+        // The stats are the torrent's, the same under every id.
         let tracker_rx_stats = PeerRxTorrentInfo {
-            info_hash,
+            info_hash: key,
             session: Arc::downgrade(self),
         };
-        let tracker_rx = TrackerComms::start_managed_with_client(
-            info_hash,
+        let (messages, control) = TrackerComms::start_managed_with_client(
+            swarm,
             self.peer_id,
             TrackerSet::new(
                 tiers,
@@ -2240,75 +2310,62 @@ impl Session {
                 .or_else(|| self.listen_addr.map(|address| address.port()))
                 .unwrap_or(4240),
             self.tracker_client.clone(),
-        )
-        .map(|(messages, control)| {
-            self.tracker_controls.write().insert(info_hash, control);
-            let session = Arc::downgrade(self);
-            return messages
-                .filter_map(move |message| {
-                    let session = session.clone();
-                    async move {
-                        let session = session.upgrade()?;
-                        match message {
-                            TrackerMessage::ExternalIp(observation) => {
-                                let mut observations = session.tracker_external_addresses.write();
-                                observations.retain(|previous| {
-                                    previous.info_hash != observation.info_hash
-                                        || previous.tracker != observation.tracker
-                                        || previous.source != observation.source
-                                });
-                                if observations.len() >= 1024 {
-                                    observations.remove(0);
-                                }
-                                observations.push(observation);
-                                drop(observations);
-                                session.local_addresses.invalidate();
-                                return None;
+        )?;
+        let session = Arc::downgrade(self);
+        let peers = messages
+            .filter_map(move |message| {
+                let session = session.clone();
+                async move {
+                    let session = session.upgrade()?;
+                    match message {
+                        TrackerMessage::ExternalIp(observation) => {
+                            let mut observations = session.tracker_external_addresses.write();
+                            observations.retain(|previous| {
+                                previous.info_hash != observation.info_hash
+                                    || previous.tracker != observation.tracker
+                                    || previous.source != observation.source
+                            });
+                            if observations.len() >= 1024 {
+                                observations.remove(0);
                             }
-                            TrackerMessage::TrackerChanged(_) => {
-                                if is_private {
-                                    session
-                                        .private_tracker_peers
-                                        .write()
-                                        .insert(info_hash, HashSet::new());
-                                    if let Some(handle) =
-                                        session.get(TorrentIdOrHash::Hash(info_hash))
-                                        && let Some(live) = handle.live()
-                                    {
-                                        live.retire_private_tracker_peers();
-                                    }
+                            observations.push(observation);
+                            drop(observations);
+                            session.local_addresses.invalidate();
+                            return None;
+                        }
+                        TrackerMessage::TrackerChanged(_) => {
+                            if is_private {
+                                // A hybrid's two announcers are independent: one switching
+                                // trackers also drops what the other found, which it finds
+                                // again on its next announce.
+                                session
+                                    .private_tracker_peers
+                                    .write()
+                                    .insert(key, HashSet::new());
+                                if let Some(handle) = session.get(TorrentIdOrHash::Hash(key))
+                                    && let Some(live) = handle.live()
+                                {
+                                    live.retire_private_tracker_peers();
                                 }
-                                return None;
                             }
-                            TrackerMessage::Peer(peer) => {
-                                if is_private {
-                                    session
-                                        .private_tracker_peers
-                                        .write()
-                                        .entry(info_hash)
-                                        .or_default()
-                                        .insert(peer);
-                                }
-                                return Some(peer);
+                            return None;
+                        }
+                        TrackerMessage::Peer(peer) => {
+                            if is_private {
+                                session
+                                    .private_tracker_peers
+                                    .write()
+                                    .entry(key)
+                                    .or_default()
+                                    .insert(peer);
                             }
+                            return Some(SwarmPeer { addr: peer, swarm });
                         }
                     }
-                })
-                .boxed();
-        });
-
-        let initial_peers_rx = if is_private || initial_peers.is_empty() {
-            None
-        } else {
-            Some(futures::stream::iter(initial_peers))
-        };
-        merge_two_optional_streams(
-            merge_two_optional_streams(
-                merge_two_optional_streams(dht_rx, tracker_rx),
-                initial_peers_rx,
-            ),
-            lsd_rx,
-        )
+                }
+            })
+            .boxed();
+        return Some((peers, control));
     }
 
     async fn try_update_persistence_metadata(&self, handle: &ManagedTorrentHandle) {
@@ -2331,10 +2388,7 @@ impl Session {
     }
 
     pub async fn pause(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
-        let control = self.tracker_controls.write().remove(&handle.info_hash());
-        if let Some(control) = control {
-            control.stop().await;
-        }
+        self.stop_tracker_controls(&handle.info_hash()).await;
         handle.pause()?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
@@ -2430,9 +2484,15 @@ impl Session {
             self.disabled_torrent_trackers.write().insert(new);
         }
         self.private_tracker_peers.write().remove(&old);
-        let control = self.tracker_controls.write().remove(&old);
-        if let Some(control) = control {
-            control.stop().await;
+        self.stop_tracker_controls(&old).await;
+    }
+
+    /// Stop the announcers of the torrent with the session key `key`, with the `stopped` event
+    /// on each (a hybrid announces under both of its ids), and wait for them.
+    async fn stop_tracker_controls(&self, key: &Id20) {
+        let controls = self.tracker_controls.write().remove(key);
+        if let Some(controls) = controls {
+            futures::future::join_all(controls.iter().map(TrackerControl::stop)).await;
         }
     }
 
@@ -2469,7 +2529,10 @@ impl Session {
                     metadata,
                     peer_rx: rx,
                     seen_peers: {
-                        let seen = seen.into_iter().collect_vec();
+                        let seen = seen
+                            .into_iter()
+                            .map(|(addr, swarm)| SwarmPeer { addr, swarm })
+                            .collect_vec();
                         for peer in &seen {
                             trace!(?peer, "seen")
                         }
@@ -2576,7 +2639,7 @@ pub(crate) struct ResolveMagnetResult {
     pub info_hashes: InfoHashes,
     pub metadata: TorrentMetadata,
     pub peer_rx: PeerStream,
-    pub seen_peers: Vec<SocketAddr>,
+    pub seen_peers: Vec<SwarmPeer>,
 }
 
 /// Overall budget for resolving the hostnames of a magnet's `x.pe` peers.

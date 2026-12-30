@@ -691,6 +691,18 @@ impl Handshake {
         return self.reserved & 0x10 != 0;
     }
 
+    /// BEP 52: set or clear the v2 bit. An initiator of a hybrid torrent sets it on a handshake
+    /// with the v1 info hash, to offer an upgrade to the v2 hash.
+    #[must_use]
+    pub fn with_v2(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.reserved |= 0x10;
+        } else {
+            self.reserved &= !0x10;
+        }
+        return self;
+    }
+
     #[must_use]
     pub fn with_dht(mut self, enabled: bool) -> Self {
         if enabled {
@@ -964,7 +976,7 @@ mod tests {
         let info_hash = Id20::new([0xaa; 20]);
         let peer_id = Id20::new([0xbb; 20]);
         let ours = Handshake::new(info_hash, peer_id);
-        // We do not claim to speak v2 (yet).
+        // A new handshake does not offer v2, only `with_v2` does.
         assert!(!ours.supports_v2());
         let mut wire = [0u8; 68];
         assert_eq!(ours.serialize_unchecked_len(&mut wire), 68);
@@ -986,6 +998,23 @@ mod tests {
                 !Handshake::deserialize(&wire).unwrap().0.supports_v2(),
                 "{bit:#x}"
             );
+        }
+    }
+
+    #[test]
+    fn test_with_v2_sets_only_the_v2_bit() {
+        for reserved in [0, 1 << 20, u64::MAX, 0x0123456789abcdef] {
+            let handshake = Handshake {
+                reserved,
+                info_hash: Id20::new([0; 20]),
+                peer_id: Id20::new([0; 20]),
+            };
+            let on = handshake.with_v2(true);
+            assert!(on.supports_v2());
+            assert_eq!(on.reserved, reserved | 0x10);
+            let off = on.with_v2(false);
+            assert!(!off.supports_v2());
+            assert_eq!(off.reserved, reserved & !0x10);
         }
     }
 

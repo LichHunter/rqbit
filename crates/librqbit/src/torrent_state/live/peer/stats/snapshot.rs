@@ -38,6 +38,10 @@ pub struct PeerStats {
     /// The peer set the BEP 52 v2 bit in its handshake. `None` unless the peer is live.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_v2: Option<bool>,
+    /// The connection is a BEP 52 v2 one: its handshake settled on the torrent's truncated v2
+    /// hash, directly or by an upgrade. `None` unless the peer is live.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol_v2: Option<bool>,
 }
 
 impl From<&super::atomic::PeerCountersAtomic> for PeerCounters {
@@ -78,6 +82,7 @@ impl From<&Peer> for PeerStats {
                 .get_live()
                 .is_some_and(|l| l.choke.slot == Some(UnchokeSlot::Optimistic)),
             supports_v2: peer.get_live().map(|l| l.supports_v2),
+            protocol_v2: peer.get_live().map(|l| l.protocol_v2),
         }
     }
 }
