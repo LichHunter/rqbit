@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["vendor/librqbit-dualstack-sockets"]
 members = [
     "crates/rqbit",
     "crates/librqbit",
@@ -62,6 +63,12 @@ lto = false
 [profile.release-debug]
 inherits = "release"
 debug = true
+
+# librqbit-dualstack-sockets 0.7.0 with one change: UDP sockets bound to port 0 no longer set
+# SO_REUSEADDR, so two of them can't be given the same port (see vendor/.../src/socket.rs).
+# Remove once the upstream crate does the same.
+[patch.crates-io]
+librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }
 
 [workspace.dependencies]
 # Internal crates - keys are import names used in source code, package is the actual crate name
