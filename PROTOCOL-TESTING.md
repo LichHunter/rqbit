@@ -1018,3 +1018,36 @@ before the peer snapshots caught a settled peer (3 tiny files), so the
 snapshot assertion saw no peer. Such scenarios now accept an empty snapshot
 (links are judged on the wire) but still fail on a peer that regressed or did
 not settle on v2.
+
+## BEP 52 slice 9: IPv6 and holepunching
+
+Tests only; no rqbit source change was needed.
+
+- `protocol_phase9_holepunch_v2` (7): BEP 55 rendezvous through hybrid and
+  v2-only relays for all 9 mixes of v1, upgraded and v2 relay connections;
+  NotConnected/NoSupport errors; holepunched connections that upgrade to v2 and
+  transfer, with the real downloader as target and as initiator. The relay
+  matches peers by endpoint within one live torrent, not by hash.
+- `protocol_phase9_ipv6` (21): v2-only and hybrid over `[::1]`; HTTP and UDP
+  tracker lifecycles under every id; real and recording DHT on `::1`
+  (announce and lookup under every id); no BEP 6 allowed-fast set over IPv6.
+- `protocol_interop/bep52_ipv6` (24): libtorrent 2.1.2 over IPv6 TCP, v2-only
+  and hybrid, both directions, Fast, magnet resolution both ways. The oracle
+  accepts exactly `[::1]:PORT` and reports `address_family`; IPv6 with uTP,
+  trackers or DHT is rejected by the oracle.
+
+libtorrent 2.1.2 sends a 5-piece allowed-fast set to IPv6 peers, although BEP 6
+defines the set for IPv4 only; rqbit accepts it.
+
+Not covered: holepunching with all three peers behind real NAT, uTP over IPv6,
+IPv6 trackers/DHT with libtorrent as the peer.
+
+### Recorded runs (2026-12-30)
+
+| Check | Result | Loglense run |
+| --- | --- | --- |
+| Holepunch v2/hybrid | 7 passed | `20261230-N8ATDF` |
+| IPv6 rqbit-to-rqbit | 21 passed | `20261230-8M0SPJ` |
+| Interop job, merged tree | 135 passed | `20261230-H6E194` |
+| Linux namespace job, merged tree | 5 passed | `20261230-H6E194` |
+| `dual_family` tracker test, 10 repeats after a port clash during parallel runs | 10 passed | `20261230-H6E194` |
