@@ -73,8 +73,8 @@
     > - `crates/librqbit/src/http_api/handlers/playlist.rs:61`: add `#EXTINF:{duration}` and maybe codecs
 - [ ] [P2] BEP and protocol follow-ups *(tags: protocol, priority: P2, id: i-88tw28uj, created: 2026-12-30T17:11:20Z, updated: 2026-12-30T17:20:01Z)*
   > Open follow-ups found while implementing the BEP phases (details in `PROTOCOL-TESTING.md`). Completed entries were not imported.
-  - [ ] [P1] BEP 16: superseed stalls on late availability *(tags: bep16 bug, id: i-7cwxarw7, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T17:11:43Z)*
-    > A peer whose first bitfield already has a piece (relayed before its seed connection opened) earns no redistribution credit for it, so the outstanding grant never clears and no replacement grant is issued when the other owner disconnects.
+  - [x] [P1] BEP 16: superseed stalls on late availability *(tags: bep16 bug, progress: 100, id: i-7cwxarw7, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T21:35:56Z)*
+    > Fixed in 44665974. A peer's first bitfield or HaveAll is now credited like a Have (same ambiguity rule for a witness the seed could have served itself), in both the legacy and Fast paths, so the owner's grant clears and it gets its next piece. Grants made and revoked within one pass are not announced. Tests: 7 unit tests and 2 end-to-end tests (legacy and Fast); the end-to-end ones fail with `never received its next HAVE` without the fix.
   - [ ] [P2] BEP 16: stop relying on the oracle workaround in superseed interop *(tags: bep16 interop, priority: P2, id: i-184380rr, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T17:11:43Z)*
     > Superseed interop runs libtorrent with `close_redundant_connections=false` to dodge its final-HAVE bug. Behaviour against default-config libtorrent peers is unproven.
   - [ ] [P3] BEP 6: allowed-fast set on IPv6 *(tags: bep6 ipv6, priority: P3, id: i-11kk7kpl, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T17:11:43Z)*
@@ -97,8 +97,8 @@
     > The full-library 15 s cleanup failure stopped after the `task_listener` fix, but stability is backed only by repeated runs.
   - [ ] [P2] BEP 55: IPv6 holepunch scenarios and end-to-end interop *(tags: bep55 interop ipv6, priority: P2, id: i-94soaxrb, created: 2026-12-30T17:11:44Z, updated: 2026-12-30T17:11:44Z)*
     > No IPv6 holepunch scenarios, and no independent-client transfer through a holepunched connection (interop stops at the uTP SYN).
-  - [ ] [P1] No duplicate-connection resolution by peer ID *(tags: peers bug, id: i-ku8mpiba, created: 2026-12-30T17:11:44Z, updated: 2026-12-30T17:11:44Z)*
-    > Peers are keyed by socket address, so two rqbit sessions that dial each other keep two connections (one per direction). More likely now that sessions advertise BEP 10 `p` and PEX works for incoming peers. BEP 55's simultaneous-open tie-break covers only holepunch dials; libtorrent applies the greater-peer-ID rule to every duplicate.
+  - [x] [P1] No duplicate-connection resolution by peer ID *(tags: peers bug, progress: 100, id: i-ku8mpiba, created: 2026-12-30T17:11:44Z, updated: 2026-12-30T21:35:56Z)*
+    > Fixed in 466d0598. The remote peer ID and the direction are stored on the live peer state. When a handshake completes and a live connection to the same peer ID exists in the opposite direction, the connection opened by the greater peer ID survives and the other gets a clean Disconnect (no retry). Same-direction duplicates are deliberately left alone, since the older one may be dead. Tests use a raw remote that accepts our dial and also dials us, for the remote ID greater and lower than ours; without the fix neither socket is closed. The full librqbit suite passed (534). Not covered: a handshake race between the two directions on both ends at once, which the symmetric rule should settle but is not tested.
   - [ ] [P1] BEP 55: intermittent simultaneous-open loss *(tags: bep55 flake, id: i-cn0vzwbz, created: 2026-12-30T17:11:44Z, updated: 2026-12-30T17:11:44Z)*
     > `simultaneous_open_keeps_one_connection_for_both_peer_id_orders` failed once in ~35 runs (about 1 in 200 dial crossings; seed ID 0x20 vs downloader 0x30): both holepunch dials were lost and the transfer completed only through a later TCP retry. Not reproduced in 20 traced repetitions (`RQBIT_HOLEPUNCH_TRACE=1`); the race is not yet identified.
   - [ ] [P3] BEP 47: symlinks and `h` attribute not applied on Windows *(tags: bep47 windows, priority: P3, id: i-86fe04qv, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
@@ -109,8 +109,8 @@
     > Creation keeps walkdir order, so a multi-file info hash depends on filesystem directory order. Sorting would change existing hashes.
   - [ ] [P2] BEP 47: independent-client interop for padded/symlinked torrents *(tags: bep47 interop, priority: P2, id: i-a2vocnyx, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > Tested against our own fixtures only; add a libtorrent-created padded torrent to the interop suite.
-  - [ ] [P1] Postgres persistence `get` query uses invalid placeholder syntax *(tags: persistence bug, id: i-5tprjj3w, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
-    > `session_persistence/postgres.rs` uses `WHERE id = ?`, which isn't valid placeholder syntax for Postgres in sqlx. Untested; needs a Postgres-backed test. Also untested: the `torrent_bytes` upsert.
+  - [x] [P1] Postgres persistence `get` query uses invalid placeholder syntax *(tags: persistence bug, progress: 100, id: i-5tprjj3w, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T21:35:56Z)*
+    > Fixed in b49e7008: `get` now uses `$1`. With `?` Postgres answers `syntax error at end of input` (reproduced). `store` was split into `store_row` so the SQL is testable. New tests cover `get`, the upsert (it replaces only `torrent_bytes`), `stream_all`, `delete`, `next_id` and the bitfield load/flush/clear by id, v1 hash and v2 hash. They need a server in `RQBIT_TEST_POSTGRES_URL`, create and drop their own database, and do nothing when it is unset, so CI does not run them. Not covered: `update_metadata`, which still needs a live torrent handle.
   - [ ] [P3] BEP 52: hybrid creation has no tail pad after the last file *(tags: bep52 create, priority: P3, id: i-ln57n3ra, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > The reference creator and libtorrent add one. Valid either way; revisit if any client rejects rqbit hybrids.
   - [ ] [P2] BEP 52 hashes: untested per-peer request cap and upload rate limiting *(tags: bep52 tests, priority: P2, id: i-f2xidbpf, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
@@ -119,8 +119,8 @@
     > Leaf-layer hashes are served but not used to find which block of a failed piece is bad (libtorrent does this to ban the sender).
   - [ ] [P3] BEP 52: hybrid without a file's piece layer rejects leaf requests needing a higher proof *(tags: bep52, priority: P3, id: i-npctq3hy, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > Even right after serving a chunk; a narrow deviation from the spec's MUST NOT.
-  - [ ] [P1] `http-api` + `upnp-serve-adapter` without `tracing-subscriber-utils` does not compile *(tags: build bug, id: i-8kwr17p2, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
-    > `api_log_lines_stream` needs that feature. Pre-existing.
+  - [x] [P1] `http-api` + `upnp-serve-adapter` without `tracing-subscriber-utils` does not compile *(tags: build bug, progress: 100, id: i-8kwr17p2, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T21:35:56Z)*
+    > Fixed in 0715975f: the `/stream_logs` handler and its route are now gated on `tracing-subscriber-utils`. Checked with clippy (warnings denied) for `http-api,upnp-serve-adapter` and for `http-api,tracing-subscriber-utils`. The route is simply absent (404) when the feature is off; the `GET /stream_logs` line in the API root listing still mentions it.
   - [ ] [P2] BEP 52 v2-only: magnet `so` indices differ from API file indices *(tags: bep52 api, priority: P2, id: i-wl530cwb, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > Magnet `so` counts only data files, but API `only_files` and file lists for v2-only torrents include the virtual gap pads. Consider hiding virtual pads from the API's user-facing indices. libtorrent's file indexes also include pads; interop selection resolves files by path.
   - [ ] [P3] BEP 52: live peer transiently reports `protocol_v2=false` *(tags: bep52, priority: P3, id: i-sgec6ot3, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
@@ -144,6 +144,14 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-30T21:35:56.230Z | i-ku8mpiba | item_edited | body |
+| 2026-12-30T21:35:56.230Z | i-ku8mpiba | status_changed | open → done |
+| 2026-12-30T21:35:56.165Z | i-7cwxarw7 | item_edited | body |
+| 2026-12-30T21:35:56.165Z | i-7cwxarw7 | status_changed | open → done |
+| 2026-12-30T21:35:56.100Z | i-5tprjj3w | item_edited | body |
+| 2026-12-30T21:35:56.100Z | i-5tprjj3w | status_changed | open → done |
+| 2026-12-30T21:35:56.075Z | i-8kwr17p2 | item_edited | body |
+| 2026-12-30T21:35:56.075Z | i-8kwr17p2 | status_changed | open → done |
 | 2026-12-30T21:09:59.164Z | i-xjz78dig | item_edited | body |
 | 2026-12-30T21:09:59.164Z | i-xjz78dig | status_changed | open → done |
 | 2026-12-30T21:09:59.140Z | i-nxq9j1nf | item_edited | body |
@@ -220,4 +228,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-30T21:09:59Z | checksum: sha256:7d869da2ffdd08113eef060ab3a6ab053541764cddb5255eadb607bbaf4e2e76 | entries: 59 | history: 73 -->
+<!-- saved: 2026-12-30T21:35:56Z | checksum: sha256:fcc8766cbe84377dfdf34fcd3b132a2f1e910279a373b279e8300180a3cd45da | entries: 59 | history: 81 -->
