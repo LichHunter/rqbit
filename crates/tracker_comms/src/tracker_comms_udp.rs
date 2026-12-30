@@ -474,7 +474,7 @@ impl UdpTrackerClient {
         source: IpAddr,
         dualstack: bool,
     ) -> anyhow::Result<Self> {
-        let addr = librqbit_core::udp_port::exclusive_udp_addr(SocketAddr::new(source, 0));
+        let addr = SocketAddr::new(source, 0);
         let sock = UdpSocket::bind_udp(
             addr,
             librqbit_dualstack_sockets::BindOpts {

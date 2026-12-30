@@ -15,7 +15,6 @@ pub mod speed_estimator;
 pub mod torrent_metainfo;
 #[cfg(any(feature = "sha1-ring", feature = "sha1-crypto-hash"))]
 pub mod torrent_metainfo_v2;
-pub mod udp_port;
 pub use hash_id::{Id20, Id32};
 pub use info_hash::{InfoHashes, TorrentVersion};
 

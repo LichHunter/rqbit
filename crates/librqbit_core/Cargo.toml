@@ -40,7 +40,6 @@ encoding_rs.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
-socket2.workspace = true
 
 [lints]
 workspace = true
