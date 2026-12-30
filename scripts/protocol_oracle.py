@@ -340,6 +340,7 @@ def run_scrape_only(lt, session, handle, parameters, arguments, deadline, fatal_
                 "ready": True,
                 "port": port,
                 "version": EXPECTED_VERSION,
+                "address_family": "ipv4",
                 "private": parameters.ti.priv(),
                 "info_hash_v1": identity(parameters.ti.info_hashes())[0],
                 "info_hash_v2": identity(parameters.ti.info_hashes())[1],
