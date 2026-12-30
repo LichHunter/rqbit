@@ -48,7 +48,13 @@ impl Peer {
         counters: &PeerStates,
         connection_kind: ConnectionKind,
     ) -> Self {
-        let state = PeerState::Live(LivePeerState::new(peer_id, tx, false, connection_kind));
+        let state = PeerState::Live(LivePeerState::new(
+            peer_id,
+            tx,
+            false,
+            connection_kind,
+            true,
+        ));
         for counter in [&counters.session_stats, &counters.stats] {
             counter.inc(&state);
         }
@@ -231,7 +237,13 @@ impl Peer {
         match self.take_state(counters) {
             PeerState::Queued | PeerState::Dead | PeerState::NotNeeded => {
                 self.set_state(
-                    PeerState::Live(LivePeerState::new(peer_id, tx, false, connection_kind)),
+                    PeerState::Live(LivePeerState::new(
+                        peer_id,
+                        tx,
+                        false,
+                        connection_kind,
+                        true,
+                    )),
                     counters,
                 );
             }
@@ -252,7 +264,7 @@ impl Peer {
                 _ => unreachable!(),
             };
             self.set_state(
-                PeerState::Live(LivePeerState::new(peer_id, tx, false, conn_kind)),
+                PeerState::Live(LivePeerState::new(peer_id, tx, false, conn_kind, false)),
                 counters,
             );
             self.get_live_mut()
@@ -290,6 +302,12 @@ pub(crate) struct LivePeerState {
     pub tx: PeerTx,
 
     pub connection_kind: ConnectionKind,
+
+    /// The peer ID the remote sent in its handshake.
+    pub remote_peer_id: Id20,
+
+    /// The remote opened this connection to us (we accepted it), as opposed to us dialling it.
+    pub incoming: bool,
 
     /// The peer negotiated BEP 55 `ut_holepunch` in its extended handshake.
     pub supports_holepunch: bool,
@@ -337,12 +355,15 @@ impl UploadChoke {
 
 impl LivePeerState {
     pub fn new(
-        _peer_id: Id20,
+        peer_id: Id20,
         tx: PeerTx,
         initial_interested: bool,
         connection_kind: ConnectionKind,
+        incoming: bool,
     ) -> Self {
         LivePeerState {
+            remote_peer_id: peer_id,
+            incoming,
             fast: false,
             peer_interested: initial_interested,
             local_interested: false,
@@ -596,7 +617,13 @@ mod phase1_tests {
     fn live_peer() -> (LivePeerState, PeerRx) {
         let (sender, receiver) = unbounded_channel();
         return (
-            LivePeerState::new(Id20::new([7; 20]), sender, false, ConnectionKind::Tcp),
+            LivePeerState::new(
+                Id20::new([7; 20]),
+                sender,
+                false,
+                ConnectionKind::Tcp,
+                false,
+            ),
             receiver,
         );
     }

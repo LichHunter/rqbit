@@ -5,7 +5,13 @@ use tokio_util::sync::CancellationToken;
 
 fn live_peer(fast: bool) -> (LivePeerState, PeerRx) {
     let (sender, receiver) = unbounded_channel();
-    let mut live = LivePeerState::new(Id20::new([21; 20]), sender, false, ConnectionKind::Tcp);
+    let mut live = LivePeerState::new(
+        Id20::new([21; 20]),
+        sender,
+        false,
+        ConnectionKind::Tcp,
+        false,
+    );
     live.fast = fast;
     return (live, receiver);
 }

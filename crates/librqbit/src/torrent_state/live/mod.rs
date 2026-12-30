@@ -45,6 +45,7 @@ mod choke_control;
 pub mod choker;
 mod construct;
 mod death;
+mod duplicate;
 mod flow_control;
 mod handler;
 mod hashes;

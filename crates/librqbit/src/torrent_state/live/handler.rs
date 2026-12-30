@@ -103,7 +103,17 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             flow.last_upload_only = Some(upload_only);
             flow.protocol_v2
         };
+        let remote_id = handshake.peer_id;
         self.state.set_peer_live(self.addr, handshake, ckind);
+        // A second connection to the same peer, opened the other way round, is dropped on
+        // one side or the other: the one opened by the greater peer ID survives.
+        if !self
+            .state
+            .resolve_duplicate_connection(self.addr, self.incoming, remote_id)
+        {
+            let _ = self.tx.send(WriterRequest::Disconnect(Ok(())));
+            return Ok(());
+        }
         // BEP 6 hashes the info hash of the connection, as libtorrent does: on a v2 connection
         // (a v2-only torrent, or a hybrid reached by its truncated v2 hash or upgraded) that is
         // the truncated v2 hash, otherwise the torrent's primary id.
