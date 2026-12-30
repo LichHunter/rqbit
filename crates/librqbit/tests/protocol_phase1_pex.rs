@@ -123,15 +123,13 @@ async fn pex_only_discovery_reaches_a_seed_and_verifies_content() -> Result<()> 
         let live = download.live().context("download is not live")?;
         let peers = live
             .per_peer_stats_snapshot(serde_json::from_value(serde_json::json!({"state": "all"}))?);
-        ensure!(
-            peers.peers.contains_key(&seed_address.to_string()),
-            "PEX did not discover the seed"
-        );
-        // Sessions advertise their listen port (BEP 10 `p`), so PEX also tells
-        // the seed about the downloader. The seed may then dial the downloader
-        // first and deliver content over that connection, keyed by the seed's
-        // source port instead of its listen address. Only the relay and the
-        // seed exist here, so payload from any non-relay peer is the seed's.
+        // Neither side was given the other's address, so any payload from a
+        // non-relay peer proves PEX discovery. Sessions advertise their listen
+        // port (BEP 10 `p`), so PEX also tells the seed about the downloader,
+        // and whichever side dials first wins the race. If the seed dials
+        // first, the downloader keys it by the seed's ephemeral source port
+        // instead of `seed_address`, so the peer map cannot be looked up by
+        // the seed's listen address. Only the relay and the seed exist here.
         let from_seed: u64 = peers
             .peers
             .iter()
@@ -140,7 +138,7 @@ async fn pex_only_discovery_reaches_a_seed_and_verifies_content() -> Result<()> 
             .sum();
         ensure!(
             from_seed > 0,
-            "no content arrived from the PEX-discovered seed: {}",
+            "no content arrived from the PEX-discovered seed (seed={seed_address}, relay={relay_address}): {}",
             serde_json::to_string(&peers)?
         );
         ensure!(download.info_hash() == seed.info_hash());
