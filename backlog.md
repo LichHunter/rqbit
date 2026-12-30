@@ -145,11 +145,33 @@
   > Root cause: a stale assertion in the test, not a product bug. When PEX tells the seed about the downloader, the seed can dial first. The downloader then keys that peer by the seed's ephemeral source port, so `peers.contains_key(seed_address)` failed even though the content arrived from the PEX-discovered seed (54 pieces, 884736 bytes in the captured failure). Fixed in 20b2aab8 by dropping the racy lookup; the `from_seed > 0` check covers PEX discovery. Passed 5 of 5 afterwards. Not caused by the refactor.
 - [x] [P1] Flake: `client::peer_host_tests::hostname_dict_peers_are_capped_per_response` *(tags: flake tests, progress: 100, id: i-xjz78dig, created: 2026-12-30T19:45:02Z, updated: 2026-12-30T21:09:59Z)*
   > Root cause: a real bug in the DNS client. `UdpSocket::bind_udp` (librqbit-dualstack-sockets 0.7.0, socket.rs:140) sets SO_REUSEADDR on every UDP socket on Unix, so Linux can give two ephemeral binds the same port (18 duplicate ports in 900 binds, 0 without the option). A reply then reaches only one of the two sockets, the other lookup waits out QUERY_TIMEOUT (1 s) and repeats the query without EDNS. That second query is the duplicate in the fixture log. Seen in logs: host1 queried with EDNS at 21 ms and again without EDNS at 1.02 s, while the other 49 names were answered within 29 ms. Fixed in 28e928f0 by binding the per-query socket with socket2 and no reuse, plus a regression test that fails when reuse is turned back on. 24 of 24 concurrent suite runs passed afterwards. The same load made `udp_truncation_retries_over_tcp_for_a_and_aaaa` fail once before the fix, with the same likely cause. Upstream: ephemeral UDP binds in librqbit-dualstack-sockets should not set SO_REUSEADDR.
+- [ ] [P2] Tech debt and test infrastructure *(tags: tech-debt, priority: P2, id: i-7ba09p6q, created: 2026-12-30T22:02:56Z, updated: 2026-12-30T22:02:56Z)*
+  > Follow-ups left by the lint-gate, refactor and flaky-test work (2026-12-30).
+  - [ ] [P1] Run the protocol-interop-tests suite and review the live/ and peer_connection refactor *(tags: tests interop refactor, id: i-oxfams6c, created: 2026-12-30T22:03:10Z, updated: 2026-12-30T22:03:10Z)*
+    > The `protocol-interop-tests` suite (real independent clients) has not been run since the file splits and clippy-gate refactor; only the `protocol-linux-tests` suite has (998 passed). The `live/` and `peer_connection` refactor diffs were produced by a subagent and have not been reviewed by a human. Run the interop suite first, then review those two diffs. Also review `live/duplicate.rs` (new, concurrent peer-state code).
+  - [ ] [P2] Upstream the port-0 SO_REUSEADDR fix, then drop the vendored dualstack-sockets *(tags: upstream tech-debt sockets, priority: P2, id: i-je9xr9mr, created: 2026-12-30T22:03:10Z, updated: 2026-12-30T22:03:10Z)*
+    > `vendor/librqbit-dualstack-sockets` is 0.7.0 plus one change (no SO_REUSEADDR on a UDP socket bound to port 0), wired in through `[patch.crates-io]` in the root `Cargo.toml` (commit 98017a6d). Open an issue or PR at ikatson/librqbit-dualstack-sockets (public, so ask first). Evidence to include: 11 of 900 `bind(0)` calls with SO_REUSEADDR returned a port already in use on IPv4 loopback; datagrams then reach only one of the two sockets. When a release has it: delete `vendor/`, the `[patch]` and the `exclude` entry, bump the dependency, and decide whether `librqbit_core::udp_port::exclusive_udp_addr` (kept so published librqbit-dht and librqbit-tracker-comms stay correct) is still needed.
+  - [ ] [P2] Test the duplicate-connection race with both ends resolving at once *(tags: tests peers, priority: P2, id: i-ysb32s7m, created: 2026-12-30T22:03:10Z, updated: 2026-12-30T22:03:10Z)*
+    > 466d0598 resolves an opposite-direction duplicate by peer ID. The tests use a raw remote that dials and accepts; they do not cover two real sessions whose handshakes complete at the same moment on both sides. The rule is symmetric, so it should converge, but this is untested. Also untested: same-direction duplicates (deliberately left alone).
+  - [ ] [P2] Run the Postgres persistence tests in CI *(tags: tests persistence ci, priority: P2, id: i-mojezi5i, created: 2026-12-30T22:03:10Z, updated: 2026-12-30T22:03:10Z)*
+    > The 6 tests in `session_persistence/postgres.rs` do nothing unless `RQBIT_TEST_POSTGRES_URL` is set, so nothing runs them automatically and the `$1` placeholder bug (fixed in b49e7008) went unnoticed. Add a CI job or devenv service with a Postgres server. `update_metadata` has no test yet because it needs a live torrent handle. The clippy hooks also do not enable the `postgres` feature, so that code is not linted on commit.
+  - [ ] [P3] Split the files still over 1,500 lines *(tags: refactor, priority: P3, id: i-dbdz1b44, created: 2026-12-30T22:03:10Z, updated: 2026-12-30T22:03:20Z)*
+    > `tracker_comms_udp.rs` (1775 lines), `dns.rs` (1641), `dht.rs` (1648) and `torrent_metainfo.rs` (1606) were left out of the five-file split. Inline tests are about 55% of `tracker_comms_udp.rs` (from line 807), 60% of `dns.rs` (from 655) and 43% of `torrent_metainfo.rs` (from 912), so moving tests out is the cheap first step for those three. `dht.rs` has no inline tests; it needs a real split of the worker, bootstrap and routing code.
+  - [ ] [P3] API root listing mentions /stream_logs when the feature is off *(tags: http-api nit, priority: P3, id: i-m6l3cwxe, created: 2026-12-30T22:03:11Z, updated: 2026-12-30T22:03:11Z)*
+    > `crates/librqbit/src/http_api/handlers/mod.rs` (the root listing text, near line 48) still lists `GET /stream_logs` when `tracing-subscriber-utils` is off, although the route is gated out (0715975f) and returns 404.
 
 <!-- SECTION: HISTORY -->
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-30T22:03:20.441Z | i-dbdz1b44 | item_edited | body |
+| 2026-12-30T22:03:11.006Z | i-m6l3cwxe | item_created | API root listing mentions /stream_logs when the feature is off |
+| 2026-12-30T22:03:10.941Z | i-dbdz1b44 | item_created | Split the files still over 1,500 lines |
+| 2026-12-30T22:03:10.875Z | i-mojezi5i | item_created | Run the Postgres persistence tests in CI |
+| 2026-12-30T22:03:10.808Z | i-ysb32s7m | item_created | Test the duplicate-connection race with both ends resolving at once |
+| 2026-12-30T22:03:10.742Z | i-je9xr9mr | item_created | Upstream the port-0 SO_REUSEADDR fix, then drop the vendored dualstack-sockets |
+| 2026-12-30T22:03:10.716Z | i-oxfams6c | item_created | Run the protocol-interop-tests suite and review the live/ and peer_connection refactor |
+| 2026-12-30T22:02:56.708Z | i-7ba09p6q | item_created | Tech debt and test infrastructure |
 | 2026-12-30T22:00:45.173Z | i-ftkpwfeh | item_edited | body |
 | 2026-12-30T21:52:40.576Z | i-cn0vzwbz | item_edited | body |
 | 2026-12-30T21:50:56.406Z | i-ftkpwfeh | item_edited | body |
@@ -239,4 +261,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-30T22:00:45Z | checksum: sha256:93f0785152b6c0cc4ec389ce036f0f400f7e3ff96d7d4b602ed349e0c58ec954 | entries: 59 | history: 86 -->
+<!-- saved: 2026-12-30T22:03:20Z | checksum: sha256:7349cee320d839d3d99afa65753588f2b322ecee03ddfafb6b8c326215fee34a | entries: 66 | history: 94 -->
