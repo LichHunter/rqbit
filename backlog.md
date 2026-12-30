@@ -131,8 +131,10 @@
     > Reported briefly before the handshake is processed; tests judge the settled state.
   - [x] [P1] Flake: `protocol_phase4_dht::metainfo_nodes_bootstraps_empty_dht_and_transfers_without_other_discovery` *(tags: flake tests, progress: 100, id: i-r46bx78f, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T21:50:56Z)*
     > Fixed in f7935308. Root cause: the DHT socket is bound with SO_REUSEADDR by librqbit-dualstack-sockets, and with that option bind(0) can return a port another such socket already holds (11 of 900 binds on IPv4 loopback; the kernel then delivers each datagram to only one of the two sockets). In this test file all nodes share 127.0.0.1, so another test's node could reach this downloader and be admitted to its table (`routing_table_size == 0 (1 vs 0)`, the failure in the original report), or keep a node's port occupied (`DHT socket ... was not released`, a second symptom of the same cause, seen once in 12 CPU-starved runs). The port is now chosen with a plain UDP socket, which is never given a port in use (`librqbit_core::udp_port::exclusive_udp_addr`, used by the DHT node and the UDP tracker client). The precondition is unchanged. Evidence: a unit test binds 600 SO_REUSEADDR sockets through the helper and finds no shared port (12 and 8 shared without it); the test file passed 36 of 36 concurrent runs pinned to two cores, against 1 failure in 12 before. The original `1 vs 0` failure was not itself reproduced; the second symptom was, and the mechanism is demonstrated.
-  - [ ] [P1] Flake: `tracker_comms_udp::phase3_tests::local_default_dualstack_client_accepts_ipv4_response` *(tags: flake tests, id: i-ftkpwfeh, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T21:50:56Z)*
-    > Not reproduced in 20 concurrent runs of the tracker_comms lib suite (--test-threads=64), before the fix below. Probable cause, not confirmed: this test's client binds [::]:0 with SO_REUSEADDR, so it could share its port with another socket in the process (13 of 900 dual-stack binds do) and lose its reply to it. f7935308 makes UdpTrackerClient pick an exclusive ephemeral port (see i-r46bx78f), which removes that mechanism. Leave open until it has gone a while without recurring; if it fails again, capture the failure message first, since the cause is then not this.
+  - [ ] [P1] Flake: `tracker_comms_udp::phase3_tests::local_default_dualstack_client_accepts_ipv4_response` *(tags: flake tests, id: i-ftkpwfeh, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T22:00:45Z)*
+    > Not reproduced in 20 concurrent runs of the tracker_comms lib suite (--test-threads=64), before the fixes below. Probable cause, not confirmed: this test's client binds [::]:0 with SO_REUSEADDR, so it could share its port with another socket in the process (13 of 900 dual-stack binds do) and lose its reply to it. f7935308 makes UdpTrackerClient pick an exclusive ephemeral port (see i-r46bx78f), and 98017a6d removes the cause for every UDP socket by patching a vendored librqbit-dualstack-sockets (no SO_REUSEADDR on port 0). Leave open until it has gone a while without recurring; if it fails again, capture the failure message first, since the cause is then not this.
+    > 
+    > Follow-up: the vendored copy in vendor/librqbit-dualstack-sockets should be dropped once upstream (ikatson/librqbit-dualstack-sockets) makes the same change; an upstream issue or PR has not been opened.
   - [ ] [P3] MSE/PE (protocol encryption) is not implemented *(tags: feature mse, priority: P3, id: i-mcol5sl3, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > No Message Stream Encryption for v1 or v2; libtorrent falls back to plaintext with it. Work: DH key exchange, RC4 stream on TCP and uTP, required/preferred/off policy, matching incoming SKEY hashes against every 20-byte protocol id of a hybrid. Not a BEP; mainly useful against ISP throttling.
 - [x] [P2] Pay down the clippy clarity baseline *(tags: lint refactor, priority: P2, progress: 100, id: i-rpxzn1dd, created: 2026-12-30T17:19:55Z, updated: 2026-12-30T19:45:02Z)*
@@ -148,6 +150,7 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-30T22:00:45.173Z | i-ftkpwfeh | item_edited | body |
 | 2026-12-30T21:52:40.576Z | i-cn0vzwbz | item_edited | body |
 | 2026-12-30T21:50:56.406Z | i-ftkpwfeh | item_edited | body |
 | 2026-12-30T21:50:56.376Z | i-r46bx78f | item_edited | body |
@@ -236,4 +239,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-30T21:52:40Z | checksum: sha256:ea8b39d4562bd12a6a913ef62ed56530411b693fa01f4614db3381f0a7e8d145 | entries: 59 | history: 85 -->
+<!-- saved: 2026-12-30T22:00:45Z | checksum: sha256:93f0785152b6c0cc4ec389ce036f0f400f7e3ff96d7d4b602ed349e0c58ec954 | entries: 59 | history: 86 -->
