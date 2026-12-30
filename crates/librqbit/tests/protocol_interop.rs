@@ -1571,7 +1571,10 @@ fn assert_superseed_wire(
     );
     ensure!(
         uploaded == grants,
-        "superseed uploaded outside its grants or did not serve a grant"
+        "superseed uploaded outside its grants or did not serve a grant: granted={grants:?}, uploaded={uploaded:?}, granted but not uploaded={:?}, uploaded but not granted={:?}; seed side: {}",
+        grants.difference(&uploaded).collect::<Vec<_>>(),
+        uploaded.difference(&grants).collect::<Vec<_>>(),
+        recording.rqbit.summary()
     );
     return Ok(uploaded);
 }
@@ -1793,7 +1796,9 @@ async fn superseed_oracle_requests_the_last_announced_piece(fast: bool) -> Resul
                 && finished["completed"].is_null(),
             "oracle did not finish the final-HAVE regression: {finished}"
         );
-        fixture.verify(&tokio::fs::read(download_root.join(&fixture.name)).await?)?;
+        // `finished` is libtorrent's own bookkeeping (every piece hashed), reported before its
+        // disk writes land: right after it the file can be absent, empty, or partly zeros. The
+        // recheck below reads the file back from disk, so only after it is the content on disk.
         oracle.request_completion_recheck().await?;
         let checked = oracle.message().await?;
         ensure!(
