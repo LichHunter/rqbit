@@ -1,3 +1,6 @@
+// Lint baseline: nesting predates the limit; remove when refactored.
+#![expect(clippy::excessive_nesting)]
+
 use crate::state::UpnpServerStateInner;
 use anyhow::Context;
 use axum::response::IntoResponse;

@@ -27,10 +27,10 @@ pub fn generate(address: IpAddr, random: [u8; 20]) -> Id20 {
 
 pub fn is_valid(id: Id20, address: IpAddr) -> bool {
     let address = normalize(address);
-    if let IpAddr::V4(address) = address {
-        if address.is_private() || address.is_link_local() || address.is_loopback() {
-            return true;
-        }
+    if let IpAddr::V4(address) = address
+        && (address.is_private() || address.is_link_local() || address.is_loopback())
+    {
+        return true;
     }
     let expected = generate(address, id.0);
     return id.0[..2] == expected.0[..2] && (id.0[2] & 0xf8) == (expected.0[2] & 0xf8);

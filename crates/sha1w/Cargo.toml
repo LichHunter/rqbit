@@ -19,3 +19,6 @@ sha1-ring = ["aws-lc-rs"]
 assert_cfg.workspace = true
 crypto-hash = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
+
+[lints]
+workspace = true

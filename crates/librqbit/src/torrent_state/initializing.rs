@@ -155,6 +155,7 @@ impl TorrentStateInitializing {
         Some(hp)
     }
 
+    #[expect(clippy::too_many_lines)]
     pub async fn check(&self) -> anyhow::Result<TorrentStatePaused> {
         let id: TorrentIdOrHash = self.shared.info_hash.into();
         let bitv_factory = self

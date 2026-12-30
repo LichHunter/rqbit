@@ -590,6 +590,7 @@ async fn parse_trackers_file(filename: &str) -> anyhow::Result<HashSet<url::Url>
     Ok(trackers)
 }
 
+#[expect(clippy::too_many_lines)]
 async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result<()> {
     let log_config = init_logging(InitLoggingOptions {
         default_rust_log_value: Some(match opts.log_level.unwrap_or(LogLevel::Info) {
@@ -668,7 +669,6 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
                 read_write_timeout: Some(opts.peer_read_write_timeout),
                 keep_alive_interval: opts.peer_keep_alive_interval,
                 idle_timeout: opts.peer_idle_timeout,
-                ..Default::default()
             }),
         }),
         bind_device_name: opts.bind_device_name.take(),

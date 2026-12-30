@@ -1,3 +1,6 @@
+// Lint baseline: nesting predates the limit; remove when refactored.
+#![expect(clippy::excessive_nesting)]
+
 pub mod initializing;
 pub mod live;
 pub mod paused;
@@ -564,11 +567,13 @@ impl ManagedTorrent {
 
     /// peer_rx: the peer stream. If start_paused=false, must be set.
     /// start_paused: if set, the torrent will initialize (check file integrity), but will not start
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn start(
         self: &Arc<Self>,
         peer_rx: Option<PeerStream>,
         start_paused: bool,
     ) -> anyhow::Result<()> {
+        #[expect(clippy::too_many_lines)]
         fn _start<'a>(
             t: &'a Arc<ManagedTorrent>,
             peer_rx: Option<PeerStream>,

@@ -1,4 +1,6 @@
 #![allow(clippy::needless_return)]
+// Lint baseline: nesting predates the limit; remove when refactored.
+#![expect(clippy::excessive_nesting)]
 
 use std::{
     collections::{HashMap, HashSet},
@@ -654,6 +656,7 @@ impl TrackerClient {
         return result;
     }
 
+    #[expect(clippy::too_many_lines)]
     async fn announce_route_inner(
         &self,
         route: &TrackerRoute,

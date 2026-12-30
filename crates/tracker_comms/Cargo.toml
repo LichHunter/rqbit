@@ -38,3 +38,6 @@ ipconfig = "0.3"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util"] }
+
+[lints]
+workspace = true

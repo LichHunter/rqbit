@@ -15,3 +15,8 @@ node_modules
 devenv.local.nix
 devenv.local.yaml
 .direnv
+.pre-commit-config.yaml
+.loglense
+
+# Backlog app backups
+/backups/

@@ -14,3 +14,6 @@ serde.workspace = true
 serde_derive.workspace = true
 clone_to_owned.workspace = true
 bytes.workspace = true
+
+[lints]
+workspace = true

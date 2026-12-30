@@ -39,3 +39,6 @@ tower-http = { workspace = true, features = ["trace"] }
 
 [[example]]
 name = "upnp-stub-server"
+
+[lints]
+workspace = true

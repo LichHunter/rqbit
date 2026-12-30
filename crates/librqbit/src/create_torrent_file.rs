@@ -1,4 +1,6 @@
 #![allow(clippy::needless_return)]
+// Lint baseline: nesting predates the limit; remove when refactored.
+#![expect(clippy::excessive_nesting)]
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -504,6 +506,7 @@ struct CreateTorrentRawResult {
     output_folder: PathBuf,
 }
 
+#[expect(clippy::too_many_lines)]
 async fn create_torrent_raw<'a>(
     path: &'a Path,
     options: CreateTorrentOptions<'a>,

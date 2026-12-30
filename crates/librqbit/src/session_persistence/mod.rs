@@ -93,6 +93,8 @@ impl SerializedTorrent {
 }
 
 // TODO: make this info_hash first, ID-second.
+// `async_trait` adds `#[must_use]` to a return type that is already must_use.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait SessionPersistenceStore: core::fmt::Debug + Send + Sync + BitVFactory {
     async fn next_id(&self) -> anyhow::Result<TorrentId>;

@@ -1,4 +1,6 @@
 #![allow(clippy::needless_return)]
+// Lint baseline: nesting predates the limit; remove when refactored.
+#![expect(clippy::excessive_nesting)]
 
 use std::{
     borrow::Cow,
@@ -820,6 +822,7 @@ impl Session {
 
     /// Create a new session with options.
     #[inline(never)]
+    #[expect(clippy::too_many_lines)]
     pub fn new_with_opts(
         default_output_folder: PathBuf,
         mut opts: SessionOptions,
@@ -1500,6 +1503,7 @@ impl Session {
 
     /// Add a torrent to the session.
     #[inline(never)]
+    #[expect(clippy::too_many_lines)]
     pub fn add_torrent<'a>(
         self: &'a Arc<Self>,
         add: AddTorrent<'a>,
@@ -1707,6 +1711,7 @@ impl Session {
         Ok::<_, anyhow::Error>(Some(PathBuf::from(longest)))
     }
 
+    #[expect(clippy::too_many_lines)]
     async fn add_torrent_internal(
         self: &Arc<Self>,
         add_res: InternalAddResult,

@@ -308,6 +308,7 @@ impl From<std::io::Error> for SerializeError {
 }
 
 impl Message<'_> {
+    #[expect(clippy::too_many_lines)]
     pub fn serialize(
         &self,
         out: &mut [u8],
@@ -439,6 +440,7 @@ impl Message<'_> {
 }
 
 impl Message<'_> {
+    #[expect(clippy::too_many_lines)]
     pub fn deserialize<'a>(
         buf: &'a [u8],
         buf2: &'a [u8],

@@ -1,3 +1,6 @@
+// Lint baseline: nesting predates the limit; remove when refactored.
+#![expect(clippy::excessive_nesting)]
+
 use std::{
     cmp::Reverse,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
@@ -826,6 +829,7 @@ impl DhtState {
         CompactNodeInfo::new_from_iter(it)
     }
 
+    #[expect(clippy::too_many_lines)]
     fn on_received_message(
         self: &Arc<Self>,
         msg: Message<ByteBufOwned>,

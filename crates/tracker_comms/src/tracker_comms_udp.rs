@@ -569,6 +569,7 @@ impl UdpTrackerClient {
             .await;
     }
 
+    #[expect(clippy::too_many_lines)]
     async fn request_with_timing(
         &self,
         addr: SocketAddr,

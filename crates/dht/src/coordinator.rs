@@ -193,10 +193,10 @@ impl Drop for DhtCoordinator {
 }
 
 fn endpoint_key(address: SocketAddr) -> SocketAddr {
-    if let SocketAddr::V6(ipv6) = address {
-        if let Some(ipv4) = ipv6.ip().to_ipv4_mapped() {
-            return SocketAddr::new(ipv4.into(), address.port());
-        }
+    if let SocketAddr::V6(ipv6) = address
+        && let Some(ipv4) = ipv6.ip().to_ipv4_mapped()
+    {
+        return SocketAddr::new(ipv4.into(), address.port());
     }
     return address;
 }

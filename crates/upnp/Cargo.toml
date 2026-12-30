@@ -30,3 +30,6 @@ socket2.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

@@ -1,5 +1,8 @@
 // TODO: this now stores only the routing table, but we also need AT LEAST the same socket address...
 
+// Lint baseline: nesting predates the limit; remove when refactored.
+#![expect(clippy::excessive_nesting)]
+
 use anyhow::Context;
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -122,7 +125,7 @@ impl PersistentDht {
 
             if let Some(parent) = config_filename.parent() {
                 std::fs::create_dir_all(parent)
-                    .with_context(|| format!("error creating dir {:?}", &parent))?;
+                    .with_context(|| format!("error creating dir {:?}", parent))?;
             }
 
             let de = match OpenOptions::new().read(true).open(&config_filename) {

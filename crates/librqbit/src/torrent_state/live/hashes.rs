@@ -12,6 +12,8 @@
 //!   have, read from disk; the proof above the piece layer comes from the layer.
 
 #![allow(clippy::needless_return)]
+// Lint baseline: nesting predates the limit; remove when refactored.
+#![expect(clippy::excessive_nesting)]
 
 use std::{
     collections::{HashMap, VecDeque},

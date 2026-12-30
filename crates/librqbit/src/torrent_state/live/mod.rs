@@ -243,6 +243,7 @@ pub struct TorrentStateLive {
 }
 
 impl TorrentStateLive {
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn new(
         paused: TorrentStatePaused,
         fatal_errors_tx: tokio::sync::oneshot::Sender<anyhow::Error>,
@@ -2080,6 +2081,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             .fetch_add(connection_time.as_millis() as u64, Ordering::Relaxed);
     }
 
+    #[expect(clippy::too_many_lines)]
     async fn on_received_message(&self, message: Message<'_>) -> anyhow::Result<()> {
         let fast = self.lock_flow_control("fast negotiated").fast;
         let availability = matches!(
@@ -2546,6 +2548,7 @@ impl PeerHandler {
         return result;
     }
 
+    #[expect(clippy::too_many_lines)]
     fn on_peer_died_inner(self, error: Option<crate::Error>) -> crate::Result<()> {
         let owns_connection = self
             .state
@@ -3210,6 +3213,7 @@ impl PeerHandler {
         }
     }
 
+    #[expect(clippy::too_many_lines)]
     async fn task_peer_chunk_requester(&self) -> crate::Result<()> {
         let handle = self.addr;
         self.wait_for_bitfield().await;
@@ -3408,6 +3412,7 @@ impl PeerHandler {
         self.notify_request_slots_changed();
     }
 
+    #[expect(clippy::too_many_lines)]
     async fn on_received_piece(&self, piece: Piece<ByteBuf<'_>>) -> anyhow::Result<()> {
         let piece_index = self
             .state
@@ -3421,7 +3426,7 @@ impl PeerHandler {
         ) {
             Some(i) => i,
             None => {
-                anyhow::bail!("peer sent us an invalid piece {:?}", &piece,);
+                anyhow::bail!("peer sent us an invalid piece {:?}", piece,);
             }
         };
 
@@ -3444,7 +3449,7 @@ impl PeerHandler {
                     RemoveInflightRequestResult::Unexpected => anyhow::bail!(
                         "peer sent us a piece we did not ask. Inflight requests: {:?}. Got: {:?}",
                         h.inflight_requests_debug(),
-                        &piece,
+                        piece,
                     ),
                 }
             })
@@ -3465,6 +3470,7 @@ impl PeerHandler {
             .fetched_bytes
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
 
+        #[expect(clippy::too_many_lines)]
         fn write_to_disk(
             state: &TorrentStateLive,
             addr: PeerHandle,

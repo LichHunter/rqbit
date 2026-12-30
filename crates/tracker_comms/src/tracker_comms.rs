@@ -1,4 +1,6 @@
 #![allow(clippy::needless_return)]
+// Lint baseline: nesting predates the limit; remove when refactored.
+#![expect(clippy::excessive_nesting)]
 
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -753,6 +755,7 @@ impl TrackerComms {
         };
     }
 
+    #[expect(clippy::too_many_lines)]
     async fn run(
         self: Arc<Self>,
         trackers: TrackerSet,

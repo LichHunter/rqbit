@@ -50,7 +50,13 @@ async fn main() -> Result<(), anyhow::Error> {
     };
 
     handle.with_metadata(|r| {
-        info!("Details: {:?}", &r.info);
+        info!(
+            "Details: name={:?}, version={:?}, lengths={:?}, files={:?}",
+            r.name,
+            handle.version(),
+            r.lengths,
+            r.file_infos
+        );
     })?;
 
     // Print stats periodically.

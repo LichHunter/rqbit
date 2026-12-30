@@ -551,6 +551,7 @@ fn make_unique(
 /// `info_bytes` is the raw info dict (exactly what the info hashes are over). `piece_layers`
 /// is the `.torrent`'s top-level `piece layers`, or `None` for magnet metadata or a
 /// `.torrent` without any.
+#[expect(clippy::too_many_lines)]
 pub fn validate_v2_info(
     info_bytes: &[u8],
     piece_layers: Option<&PieceLayers<'_>>,

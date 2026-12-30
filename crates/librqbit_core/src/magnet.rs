@@ -1,4 +1,6 @@
 #![allow(clippy::needless_return)]
+// Lint baseline: nesting predates the limit; remove when refactored.
+#![expect(clippy::excessive_nesting)]
 
 use std::{collections::BTreeSet, net::SocketAddr, str::FromStr};
 
@@ -114,6 +116,7 @@ impl Magnet {
     }
 
     /// Parse a magnet link.
+    #[expect(clippy::too_many_lines)]
     pub fn parse(url: &str) -> anyhow::Result<Magnet> {
         if url.len() == 40
             && let Ok(id20) = Id20::from_str(url)

@@ -1,5 +1,7 @@
 use crate::{api::TorrentIdOrHash, bitv::BitV, type_aliases::BF};
 
+// `async_trait` adds `#[must_use]` to a return type that is already must_use.
+#[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait BitVFactory: Send + Sync {
     async fn load(&self, id: TorrentIdOrHash) -> anyhow::Result<Option<Box<dyn BitV>>>;

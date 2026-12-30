@@ -1,4 +1,6 @@
 #![allow(clippy::needless_return)]
+// Lint baseline: nesting predates the limit; remove when refactored.
+#![expect(clippy::excessive_nesting)]
 
 use std::{
     net::SocketAddr,
@@ -1486,6 +1488,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         .await
     }
 
+    #[expect(clippy::too_many_lines)]
     async fn manage_peer(&self, args: ManagePeerArgs) -> Result<()> {
         let ManagePeerArgs {
             handshake_supports_extended,

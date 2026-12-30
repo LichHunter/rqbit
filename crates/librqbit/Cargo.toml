@@ -150,3 +150,6 @@ required-features = ["protocol-interop-tests"]
 [[example]]
 name = "simulate_traffic"
 required-features = ["http-api", "webui", "tracing-subscriber-utils", "prometheus"]
+
+[lints]
+workspace = true

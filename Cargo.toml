@@ -38,6 +38,15 @@ default-members = [
 [workspace.package]
 version = "9.0.0-rc.0"
 
+# Shared lints for every crate (each has `[lints] workspace = true`).
+# Thresholds are in clippy.toml; `make lint` runs them as errors.
+[workspace.lints.clippy]
+# Explicit trailing `return x;` is accepted.
+needless_return = "allow"
+# Code clarity: function length and nesting depth.
+too_many_lines = "warn"
+excessive_nesting = "warn"
+
 [profile.dev]
 panic = "abort"
 
