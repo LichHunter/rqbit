@@ -383,6 +383,13 @@ extending deadlines would hide the failure rather than address it. The rqbit
 late-initial-availability liveness case still needs its own policy/regression
 decision before being changed.
 
+*Decision, 2026-12-30 (commit 44665974):* a peer's first Bitfield or HaveAll now
+earns redistribution credit like a Have, under the same ambiguity rule (no credit
+when the witness could have received the piece from the seed itself). The first
+owner's grant of piece 0 therefore clears and it receives another piece. The two
+late-initial-bitfield interop cases changed accordingly: they used to assert that
+the first owner's grants stayed `{0}`, and now assert that they grow beyond piece 0.
+
 ### Scoped superseed oracle workaround
 
 The follow-up adds explicit `--superseed-leecher` mode to the pinned oracle.

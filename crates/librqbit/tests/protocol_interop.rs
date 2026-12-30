@@ -1661,7 +1661,13 @@ async fn superseed_two_oracles(fast: bool, late_second: bool) -> Result<()> {
         if late_second {
             ensure!(second_wire.oracle.initial_availability()? == Some(&[5, 0x80][..]),
                 "late seed connection did not start with the relayed piece zero");
-            ensure!(first_owned == BTreeSet::from([0]), "initial availability unexpectedly advanced the first owner's grant");
+            // Piece 0 was only ever granted to the first leecher, so the second leecher's
+            // initial bitfield proves it came from there: the seed must credit that and hand
+            // the first owner another piece, or the first owner waits on an outstanding grant.
+            ensure!(
+                first_owned.contains(&0) && first_owned.len() > 1,
+                "the second leecher's initial bitfield did not advance the first owner's grant: first_owned={first_owned:?}, second_owned={second_owned:?}"
+            );
         }
         ensure!(first_owned.is_disjoint(&second_owned), "superseed duplicated an initial piece grant: first_owned={first_owned:?}, second_owned={second_owned:?}; first_seed={}; second_seed={}; first_to_second={}; second_to_first={}", first_wire.rqbit.summary(), second_wire.rqbit.summary(), cross_wire.rqbit.summary(), cross_wire.oracle.summary());
         ensure!(first_owned.union(&second_owned).copied().collect::<BTreeSet<_>>() == (0..6).collect());
