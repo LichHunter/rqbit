@@ -10,8 +10,6 @@ pub mod extended;
 mod fast;
 mod hashes;
 
-use std::hint::unreachable_unchecked;
-
 use buffers::{ByteBuf, ByteBufOwned};
 use byteorder::{BE, ByteOrder};
 use bytes::Bytes;
@@ -307,140 +305,214 @@ impl From<std::io::Error> for SerializeError {
     }
 }
 
+fn check_len(out: &[u8], len: usize) -> Result<(), SerializeError> {
+    if out.len() < len {
+        return Err(SerializeError::NoSpaceInBuffer);
+    }
+    Ok(())
+}
+
+/// `out` must be at least [`PREAMBLE_LEN`] long.
+fn write_preamble(out: &mut [u8], payload_len: u32, msg_id: MsgId) {
+    out[0..4].copy_from_slice(&((payload_len + 1u32).to_be_bytes()));
+    out[4] = msg_id;
+}
+
+/// A message that is only its preamble.
+fn serialize_no_payload(out: &mut [u8], msg_id: MsgId) -> Result<usize, SerializeError> {
+    check_len(out, PREAMBLE_LEN)?;
+    write_preamble(out, 0, msg_id);
+    Ok(PREAMBLE_LEN)
+}
+
+/// A message that is a preamble and one `u32`.
+fn serialize_u32(out: &mut [u8], msg_id: MsgId, value: u32) -> Result<usize, SerializeError> {
+    check_len(out, PREAMBLE_LEN + INTEGER_LEN)?;
+    write_preamble(out, INTEGER_LEN as u32, msg_id);
+    out[PREAMBLE_LEN..PREAMBLE_LEN + INTEGER_LEN].copy_from_slice(&value.to_be_bytes());
+    Ok(PREAMBLE_LEN + INTEGER_LEN)
+}
+
+fn serialize_request(
+    out: &mut [u8],
+    msg_id: MsgId,
+    request: &Request,
+) -> Result<usize, SerializeError> {
+    const TOTAL_LEN: usize = PREAMBLE_LEN + INTEGER_LEN * 3;
+    check_len(out, TOTAL_LEN)?;
+    write_preamble(out, (INTEGER_LEN * 3) as u32, msg_id);
+    request.serialize_unchecked_len(&mut out[PREAMBLE_LEN..]);
+    Ok(TOTAL_LEN)
+}
+
+fn serialize_hash_request(
+    out: &mut [u8],
+    msg_id: MsgId,
+    request: &HashRequest,
+) -> Result<usize, SerializeError> {
+    const TOTAL_LEN: usize = PREAMBLE_LEN + HASH_REQUEST_LEN;
+    check_len(out, TOTAL_LEN)?;
+    write_preamble(out, HASH_REQUEST_LEN as u32, msg_id);
+    request.serialize_unchecked_len(&mut out[PREAMBLE_LEN..]);
+    Ok(TOTAL_LEN)
+}
+
 impl Message<'_> {
-    #[expect(clippy::too_many_lines)]
     pub fn serialize(
         &self,
         out: &mut [u8],
         peer_extended_messages: &dyn Fn() -> PeerExtendedMessageIds,
     ) -> Result<usize, SerializeError> {
-        macro_rules! check_len {
-            ($l:expr) => {
-                if out.len() < $l {
-                    return Err(SerializeError::NoSpaceInBuffer);
-                }
-            };
-        }
-
-        macro_rules! write_preamble {
-            ($msg_len:expr, $msg_id:expr) => {
-                out[0..4].copy_from_slice(&(($msg_len + 1u32).to_be_bytes()));
-                out[4] = $msg_id;
-            };
-        }
-
         match self {
-            Message::Request(request)
-            | Message::Cancel(request)
-            | Message::RejectRequest(request) => {
-                const TOTAL_LEN: usize = PREAMBLE_LEN + INTEGER_LEN * 3;
-                check_len!(TOTAL_LEN);
-                let msg_id = match self {
-                    Message::Request(..) => MSGID_REQUEST,
-                    Message::Cancel(..) => MSGID_CANCEL,
-                    Message::RejectRequest(..) => MSGID_REJECT_REQUEST,
-                    _ => unsafe { unreachable_unchecked() },
-                };
-                write_preamble!((INTEGER_LEN * 3) as u32, msg_id);
-                request.serialize_unchecked_len(&mut out[PREAMBLE_LEN..]);
-                return Ok(TOTAL_LEN);
+            Message::Request(request) => serialize_request(out, MSGID_REQUEST, request),
+            Message::Cancel(request) => serialize_request(out, MSGID_CANCEL, request),
+            Message::RejectRequest(request) => {
+                serialize_request(out, MSGID_REJECT_REQUEST, request)
             }
             Message::Bitfield(b) => {
                 let block_len = b.as_ref().len();
                 let total_len: usize = PREAMBLE_LEN + block_len;
-                check_len!(total_len);
-                write_preamble!(block_len as u32, MSGID_BITFIELD);
+                check_len(out, total_len)?;
+                write_preamble(out, block_len as u32, MSGID_BITFIELD);
                 out[PREAMBLE_LEN..PREAMBLE_LEN + block_len].copy_from_slice(b.as_ref());
                 Ok(total_len)
             }
-            Message::Choke
-            | Message::Unchoke
-            | Message::Interested
-            | Message::NotInterested
-            | Message::HaveAll
-            | Message::HaveNone => {
-                check_len!(PREAMBLE_LEN);
-                let msg_id = match self {
-                    Message::Choke => MSGID_CHOKE,
-                    Message::Unchoke => MSGID_UNCHOKE,
-                    Message::Interested => MSGID_INTERESTED,
-                    Message::NotInterested => MSGID_NOT_INTERESTED,
-                    Message::HaveAll => MSGID_HAVE_ALL,
-                    Message::HaveNone => MSGID_HAVE_NONE,
-                    _ => unsafe { unreachable_unchecked() },
-                };
-                write_preamble!(0, msg_id);
-                return Ok(PREAMBLE_LEN);
-            }
+            Message::Choke => serialize_no_payload(out, MSGID_CHOKE),
+            Message::Unchoke => serialize_no_payload(out, MSGID_UNCHOKE),
+            Message::Interested => serialize_no_payload(out, MSGID_INTERESTED),
+            Message::NotInterested => serialize_no_payload(out, MSGID_NOT_INTERESTED),
+            Message::HaveAll => serialize_no_payload(out, MSGID_HAVE_ALL),
+            Message::HaveNone => serialize_no_payload(out, MSGID_HAVE_NONE),
             Message::Piece(p) => {
                 let block_len = p.len();
                 let payload_len = INTEGER_LEN * 2 + block_len;
                 let total_len = PREAMBLE_LEN + payload_len;
-                check_len!(total_len);
-                write_preamble!(payload_len as u32, MSGID_PIECE);
+                check_len(out, total_len)?;
+                write_preamble(out, payload_len as u32, MSGID_PIECE);
                 p.serialize_unchecked_len(&mut out[PREAMBLE_LEN..]);
                 Ok(total_len)
             }
             Message::KeepAlive => {
-                check_len!(4);
+                check_len(out, 4)?;
                 out[0..4].copy_from_slice(&0u32.to_be_bytes());
                 Ok(4)
             }
-            Message::Have(v) => {
-                check_len!(PREAMBLE_LEN + INTEGER_LEN);
-                write_preamble!(INTEGER_LEN as u32, MSGID_HAVE);
-                out[5..9].copy_from_slice(&v.to_be_bytes());
-                Ok(9)
-            }
+            Message::Have(v) => serialize_u32(out, MSGID_HAVE, *v),
             Message::Port(port) => {
-                check_len!(PREAMBLE_LEN + 2);
-                write_preamble!(2, MSGID_PORT);
+                check_len(out, PREAMBLE_LEN + 2)?;
+                write_preamble(out, 2, MSGID_PORT);
                 out[PREAMBLE_LEN..PREAMBLE_LEN + 2].copy_from_slice(&port.to_be_bytes());
-                return Ok(PREAMBLE_LEN + 2);
+                Ok(PREAMBLE_LEN + 2)
             }
-            Message::SuggestPiece(index) | Message::AllowedFast(index) => {
-                check_len!(PREAMBLE_LEN + INTEGER_LEN);
-                let msg_id = if matches!(self, Message::SuggestPiece(..)) {
-                    MSGID_SUGGEST_PIECE
-                } else {
-                    MSGID_ALLOWED_FAST
-                };
-                write_preamble!(INTEGER_LEN as u32, msg_id);
-                out[PREAMBLE_LEN..PREAMBLE_LEN + INTEGER_LEN].copy_from_slice(&index.to_be_bytes());
-                return Ok(PREAMBLE_LEN + INTEGER_LEN);
-            }
+            Message::SuggestPiece(index) => serialize_u32(out, MSGID_SUGGEST_PIECE, *index),
+            Message::AllowedFast(index) => serialize_u32(out, MSGID_ALLOWED_FAST, *index),
             Message::Extended(e) => {
-                check_len!(PREAMBLE_LEN + 2);
+                check_len(out, PREAMBLE_LEN + 2)?;
                 let msg_len = e.serialize(&mut out[PREAMBLE_LEN..], peer_extended_messages)?;
-                write_preamble!(msg_len as u32, MSGID_EXTENDED);
+                write_preamble(out, msg_len as u32, MSGID_EXTENDED);
                 Ok(PREAMBLE_LEN + msg_len)
             }
-            Message::HashRequest(request) | Message::HashReject(request) => {
-                const TOTAL_LEN: usize = PREAMBLE_LEN + HASH_REQUEST_LEN;
-                check_len!(TOTAL_LEN);
-                let msg_id = if matches!(self, Message::HashRequest(..)) {
-                    MSGID_HASH_REQUEST
-                } else {
-                    MSGID_HASH_REJECT
-                };
-                write_preamble!(HASH_REQUEST_LEN as u32, msg_id);
-                request.serialize_unchecked_len(&mut out[PREAMBLE_LEN..]);
-                return Ok(TOTAL_LEN);
+            Message::HashRequest(request) => {
+                serialize_hash_request(out, MSGID_HASH_REQUEST, request)
             }
+            Message::HashReject(request) => serialize_hash_request(out, MSGID_HASH_REJECT, request),
             Message::Hashes(hashes) => {
                 let payload_len = HASH_REQUEST_LEN + hashes.hash_count() * 32;
                 let total_len = PREAMBLE_LEN + payload_len;
-                check_len!(total_len);
-                write_preamble!(payload_len as u32, MSGID_HASHES);
+                check_len(out, total_len)?;
+                write_preamble(out, payload_len as u32, MSGID_HASHES);
                 hashes.serialize_unchecked_len(&mut out[PREAMBLE_LEN..]);
-                return Ok(total_len);
+                Ok(total_len)
             }
         }
     }
 }
 
+/// What `Message::deserialize` knows about the message being read, to check its length.
+#[derive(Clone, Copy)]
+struct MsgLenCheck {
+    msg_len: usize,
+    msg_id: MsgId,
+}
+
+impl MsgLenCheck {
+    fn incorrect(self, expected: usize) -> MessageDeserializeError {
+        MessageDeserializeError::IncorrectMsgLen {
+            received: self.msg_len as u32,
+            expected: expected as u32,
+            msg_id: MsgIdDebug(self.msg_id),
+        }
+    }
+
+    fn exact(self, expected: usize) -> Result<(), MessageDeserializeError> {
+        if self.msg_len != expected {
+            return Err(self.incorrect(expected));
+        }
+        Ok(())
+    }
+
+    fn at_least(self, min: usize) -> Result<(), MessageDeserializeError> {
+        if self.msg_len < min {
+            return Err(self.incorrect(min));
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_request(
+    buf: &mut DoubleBufHelper<'_>,
+    msg_id: MsgId,
+) -> Result<Message<'static>, MessageDeserializeError> {
+    const I32: usize = 4;
+    const I32_3: usize = I32 * 3;
+    let req = buf.consume::<I32_3>().unwrap();
+    let request = Request {
+        index: BE::read_u32(&req[0..I32]),
+        begin: BE::read_u32(&req[I32..I32 * 2]),
+        length: BE::read_u32(&req[I32 * 2..I32 * 3]),
+    };
+    Ok(match msg_id {
+        MSGID_REQUEST => Message::Request(request),
+        MSGID_REJECT_REQUEST => Message::RejectRequest(request),
+        _ => Message::Cancel(request),
+    })
+}
+
+fn deserialize_piece<'a>(
+    buf: &mut DoubleBufHelper<'a>,
+    check: MsgLenCheck,
+) -> Result<Message<'a>, MessageDeserializeError> {
+    const MIN_PAYLOAD: usize = 1;
+    const MIN_LENGTH: usize = INTEGER_LEN * 2 + MIN_PAYLOAD;
+    check.at_least(MIN_LENGTH)?;
+
+    let index = buf.read_u32_be().unwrap();
+    let begin = buf.read_u32_be().unwrap();
+
+    let block_len = check.msg_len - INTEGER_LEN * 2;
+    let (block_0, block_1) = buf.consume_variable(block_len).unwrap();
+
+    Ok(Message::Piece(Piece {
+        index,
+        begin,
+        block_0: block_0.into(),
+        block_1: block_1.into(),
+    }))
+}
+
+fn deserialize_hashes<'a>(
+    buf: &mut DoubleBufHelper<'a>,
+    check: MsgLenCheck,
+) -> Result<Message<'a>, MessageDeserializeError> {
+    check.at_least(HASH_REQUEST_LEN)?;
+    let request = HashRequest::from_bytes(&buf.consume::<HASH_REQUEST_LEN>().unwrap());
+    request.validate()?;
+    check.exact(HASH_REQUEST_LEN + request.hash_count() * 32)?;
+    let (data_0, data_1) = buf.consume_variable(request.hash_count() * 32).unwrap();
+    Ok(Message::Hashes(Hashes::from_parts(request, data_0, data_1)))
+}
+
 impl Message<'_> {
-    #[expect(clippy::too_many_lines)]
     pub fn deserialize<'a>(
         buf: &'a [u8],
         buf2: &'a [u8],
@@ -467,169 +539,82 @@ impl Message<'_> {
             ));
         }
 
-        macro_rules! check_msg_len {
-            ($expected:expr) => {{
-                if msg_len != $expected {
-                    return Err(MessageDeserializeError::IncorrectMsgLen {
-                        received: len_prefix - 1,
-                        expected: $expected,
-                        msg_id: MsgIdDebug(msg_id),
-                    });
-                }
-            }};
-            (min $expected:expr) => {{
-                if msg_len < $expected {
-                    return Err(MessageDeserializeError::IncorrectMsgLen {
-                        received: len_prefix - 1,
-                        expected: $expected,
-                        msg_id: MsgIdDebug(msg_id),
-                    });
-                }
-            }};
-        }
+        let check = MsgLenCheck { msg_len, msg_id };
 
-        // Like `check_msg_len!`, for expected lengths that are computed (as `usize`).
-        macro_rules! check_computed_msg_len {
-            ($expected:expr, $min:expr) => {{
-                let expected: usize = $expected;
-                if (if $min {
-                    msg_len < expected
-                } else {
-                    msg_len != expected
-                }) {
-                    return Err(MessageDeserializeError::IncorrectMsgLen {
-                        received: len_prefix - 1,
-                        expected: expected as u32,
-                        msg_id: MsgIdDebug(msg_id),
-                    });
-                }
-            }};
-        }
-
-        match msg_id {
+        let message = match msg_id {
             MSGID_CHOKE => {
-                check_msg_len!(0);
-                Ok((Message::Choke, total_len))
+                check.exact(0)?;
+                Message::Choke
             }
             MSGID_UNCHOKE => {
-                check_msg_len!(0);
-                Ok((Message::Unchoke, total_len))
+                check.exact(0)?;
+                Message::Unchoke
             }
             MSGID_INTERESTED => {
-                check_msg_len!(0);
-                Ok((Message::Interested, total_len))
+                check.exact(0)?;
+                Message::Interested
             }
             MSGID_NOT_INTERESTED => {
-                check_msg_len!(0);
-                Ok((Message::NotInterested, total_len))
+                check.exact(0)?;
+                Message::NotInterested
             }
             MSGID_HAVE => {
-                check_msg_len!(4);
-                let have = buf.read_u32_be().unwrap();
-                Ok((Message::Have(have), total_len))
+                check.exact(4)?;
+                Message::Have(buf.read_u32_be().unwrap())
             }
             MSGID_PORT => {
-                check_msg_len!(2);
-                let port = u16::from_be_bytes(buf.consume::<2>().unwrap());
-                return Ok((Message::Port(port), total_len));
+                check.exact(2)?;
+                Message::Port(u16::from_be_bytes(buf.consume::<2>().unwrap()))
             }
             MSGID_SUGGEST_PIECE | MSGID_ALLOWED_FAST => {
-                check_msg_len!(4);
+                check.exact(4)?;
                 let index = buf.read_u32_be().unwrap();
-                let message = if msg_id == MSGID_SUGGEST_PIECE {
+                if msg_id == MSGID_SUGGEST_PIECE {
                     Message::SuggestPiece(index)
                 } else {
                     Message::AllowedFast(index)
-                };
-                return Ok((message, total_len));
+                }
             }
             MSGID_HAVE_ALL => {
-                check_msg_len!(0);
-                return Ok((Message::HaveAll, total_len));
+                check.exact(0)?;
+                Message::HaveAll
             }
             MSGID_HAVE_NONE => {
-                check_msg_len!(0);
-                return Ok((Message::HaveNone, total_len));
+                check.exact(0)?;
+                Message::HaveNone
             }
             MSGID_BITFIELD => {
-                check_msg_len!(min 1);
+                check.at_least(1)?;
                 // In practice, as bitfield is always (almost) the first message, it should be contiguous.
                 let data = buf
                     .get_contiguous(msg_len)
                     .ok_or(MessageDeserializeError::NeedContiguous)?;
-                Ok((Message::Bitfield(ByteBuf::from(data)), total_len))
+                Message::Bitfield(ByteBuf::from(data))
             }
             MSGID_REQUEST | MSGID_CANCEL | MSGID_REJECT_REQUEST => {
-                check_msg_len!(12);
-                const I32: usize = 4;
-                const I32_3: usize = I32 * 3;
-                let req = buf.consume::<I32_3>().unwrap();
-                let request = Request {
-                    index: BE::read_u32(&req[0..I32]),
-                    begin: BE::read_u32(&req[I32..I32 * 2]),
-                    length: BE::read_u32(&req[I32 * 2..I32 * 3]),
-                };
-                let req = match msg_id {
-                    MSGID_REQUEST => Message::Request(request),
-                    MSGID_REJECT_REQUEST => Message::RejectRequest(request),
-                    _ => Message::Cancel(request),
-                };
-                return Ok((req, total_len));
+                check.exact(12)?;
+                deserialize_request(&mut buf, msg_id)?
             }
-            MSGID_PIECE => {
-                const MIN_PAYLOAD: usize = 1;
-                const MIN_LENGTH: usize = INTEGER_LEN * 2 + MIN_PAYLOAD;
-                if msg_len < MIN_LENGTH {
-                    return Err(MessageDeserializeError::IncorrectMsgLen {
-                        expected: MIN_LENGTH as u32,
-                        received: msg_len as u32,
-                        msg_id: MsgIdDebug(msg_id),
-                    });
-                }
-
-                let index = buf.read_u32_be().unwrap();
-                let begin = buf.read_u32_be().unwrap();
-
-                let block_len = msg_len - INTEGER_LEN * 2;
-                let (block_0, block_1) = buf.consume_variable(block_len).unwrap();
-
-                Ok((
-                    Message::Piece(Piece {
-                        index,
-                        begin,
-                        block_0: block_0.into(),
-                        block_1: block_1.into(),
-                    }),
-                    total_len,
-                ))
+            MSGID_PIECE => deserialize_piece(&mut buf, check)?,
+            MSGID_EXTENDED => {
+                return Ok((
+                    Message::Extended(ExtendedMessage::deserialize(buf.with_max_len(msg_len))?),
+                    PREAMBLE_LEN + msg_len,
+                ));
             }
-            MSGID_EXTENDED => Ok((
-                Message::Extended(ExtendedMessage::deserialize(buf.with_max_len(msg_len))?),
-                PREAMBLE_LEN + msg_len,
-            )),
             MSGID_HASH_REQUEST | MSGID_HASH_REJECT => {
-                check_computed_msg_len!(HASH_REQUEST_LEN, false);
+                check.exact(HASH_REQUEST_LEN)?;
                 let request = HashRequest::from_bytes(&buf.consume::<HASH_REQUEST_LEN>().unwrap());
-                let message = if msg_id == MSGID_HASH_REQUEST {
+                if msg_id == MSGID_HASH_REQUEST {
                     Message::HashRequest(request)
                 } else {
                     Message::HashReject(request)
-                };
-                return Ok((message, total_len));
+                }
             }
-            MSGID_HASHES => {
-                check_computed_msg_len!(HASH_REQUEST_LEN, true);
-                let request = HashRequest::from_bytes(&buf.consume::<HASH_REQUEST_LEN>().unwrap());
-                request.validate()?;
-                check_computed_msg_len!(HASH_REQUEST_LEN + request.hash_count() * 32, false);
-                let (data_0, data_1) = buf.consume_variable(request.hash_count() * 32).unwrap();
-                return Ok((
-                    Message::Hashes(Hashes::from_parts(request, data_0, data_1)),
-                    total_len,
-                ));
-            }
-            msg_id => Err(MessageDeserializeError::UnsupportedMessageId(msg_id)),
-        }
+            MSGID_HASHES => deserialize_hashes(&mut buf, check)?,
+            msg_id => return Err(MessageDeserializeError::UnsupportedMessageId(msg_id)),
+        };
+        Ok((message, total_len))
     }
 }
 

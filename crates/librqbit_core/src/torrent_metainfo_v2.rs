@@ -551,7 +551,6 @@ fn make_unique(
 /// `info_bytes` is the raw info dict (exactly what the info hashes are over). `piece_layers`
 /// is the `.torrent`'s top-level `piece layers`, or `None` for magnet metadata or a
 /// `.torrent` without any.
-#[expect(clippy::too_many_lines)]
 pub fn validate_v2_info(
     info_bytes: &[u8],
     piece_layers: Option<&PieceLayers<'_>>,
@@ -567,12 +566,7 @@ pub fn validate_v2_info(
     };
 
     // 1. `meta version` comes first: other failures may just be a newer format.
-    match dict_get(&info, b"meta version") {
-        Some(Value::Integer(2)) => {}
-        Some(Value::Integer(other)) => return Err(MetaV2Error::UnsupportedMetaVersion(*other)),
-        Some(_) => return Err(malformed("`meta version` is not an integer")),
-        None => return Err(MetaV2Error::MissingMetaVersion),
-    }
+    check_meta_version(&info)?;
     // BEP 52: reject, never repair. The info hash is over these exact bytes, so a reader that
     // is more lenient than the others would see a different torrent.
     bencode::canonical::check_canonical(info_bytes, MAX_INFO_DEPTH)?;
@@ -583,15 +577,7 @@ pub fn validate_v2_info(
         Some(_) => return Err(malformed("`name` is not a string")),
         None => return Err(MetaV2Error::MissingName),
     };
-    let piece_length = match dict_get(&info, b"piece length") {
-        Some(Value::Integer(length)) => *length,
-        Some(_) => return Err(malformed("`piece length` is not an integer")),
-        None => return Err(MetaV2Error::MissingPieceLength),
-    };
-    let piece_length_u64 = u64::try_from(piece_length)
-        .ok()
-        .filter(|len| len.is_power_of_two() && (MIN_PIECE_LENGTH..=MAX_PIECE_LENGTH).contains(len))
-        .ok_or(MetaV2Error::InvalidPieceLength(piece_length))?;
+    let piece_length_u64 = parse_piece_length(&info)?;
     let piece_length_u32 = piece_length_u64 as u32;
     let private = match dict_get(&info, b"private") {
         Some(Value::Integer(flag)) => *flag != 0,
@@ -607,7 +593,50 @@ pub fn validate_v2_info(
         return Err(MetaV2Error::NoFiles);
     }
 
-    // Sizes: how many pieces the aligned space has, and how big a single file may be.
+    let total_pieces = check_file_sizes(&raw_files, piece_length_u64)?;
+    check_same_root_same_length(&raw_files)?;
+    let files = make_safe_files(raw_files);
+
+    // 4. `piece layers`.
+    let layers = match piece_layers {
+        Some(piece_layers) => check_piece_layers(&files, piece_layers, piece_length_u64)?,
+        None => vec![None; files.len()],
+    };
+
+    return Ok(ValidatedTorrentMetaV2Info {
+        name: sanitize_component(&raw_name),
+        raw_name,
+        piece_length: piece_length_u32,
+        private,
+        files,
+        piece_layers: layers,
+        total_pieces: total_pieces as u64,
+    });
+}
+
+fn check_meta_version(info: &Dict<'_>) -> Result<(), MetaV2Error> {
+    match dict_get(info, b"meta version") {
+        Some(Value::Integer(2)) => Ok(()),
+        Some(Value::Integer(other)) => Err(MetaV2Error::UnsupportedMetaVersion(*other)),
+        Some(_) => Err(malformed("`meta version` is not an integer")),
+        None => Err(MetaV2Error::MissingMetaVersion),
+    }
+}
+
+fn parse_piece_length(info: &Dict<'_>) -> Result<u64, MetaV2Error> {
+    let piece_length = match dict_get(info, b"piece length") {
+        Some(Value::Integer(length)) => *length,
+        Some(_) => return Err(malformed("`piece length` is not an integer")),
+        None => return Err(MetaV2Error::MissingPieceLength),
+    };
+    u64::try_from(piece_length)
+        .ok()
+        .filter(|len| len.is_power_of_two() && (MIN_PIECE_LENGTH..=MAX_PIECE_LENGTH).contains(len))
+        .ok_or(MetaV2Error::InvalidPieceLength(piece_length))
+}
+
+/// Sizes: how many pieces the aligned space has (returned), and how big a single file may be.
+fn check_file_sizes(raw_files: &[RawFile], piece_length_u64: u64) -> Result<u128, MetaV2Error> {
     let mut total_pieces = 0u128;
     for file in raw_files
         .iter()
@@ -618,7 +647,7 @@ pub fn validate_v2_info(
     if total_pieces > MAX_TOTAL_PIECES {
         return Err(MetaV2Error::TooManyPieces(total_pieces));
     }
-    for file in &raw_files {
+    for file in raw_files {
         let span =
             (file.length as u128).div_ceil(piece_length_u64 as u128) * piece_length_u64 as u128;
         if span >= MAX_FILE_SPAN {
@@ -629,9 +658,12 @@ pub fn validate_v2_info(
             });
         }
     }
+    Ok(total_pieces)
+}
 
-    // Two files with the same root must be the same file. (Identical files are legitimate,
-    // and share one piece layer.)
+/// Two files with the same root must be the same file. (Identical files are legitimate, and
+/// share one piece layer.)
+fn check_same_root_same_length(raw_files: &[RawFile]) -> Result<(), MetaV2Error> {
     let mut by_root: HashMap<Hash, usize> = HashMap::new();
     for (index, file) in raw_files.iter().enumerate() {
         let Some(root) = file.pieces_root else {
@@ -650,8 +682,11 @@ pub fn validate_v2_info(
             }
         }
     }
+    Ok(())
+}
 
-    // Safe, unique paths.
+/// Safe, unique paths.
+fn make_safe_files(raw_files: Vec<RawFile>) -> Vec<V2File> {
     let mut used_files = HashSet::new();
     let mut used_dirs = HashSet::new();
     let mut files = Vec::with_capacity(raw_files.len());
@@ -670,82 +705,89 @@ pub fn validate_v2_info(
             symlink_path: raw.symlink_path,
         });
     }
+    files
+}
 
-    // 4. `piece layers`.
+/// Check the layer `bytes` of a file against its `root`, and return the layer.
+fn verify_piece_layer(
+    file: &V2File,
+    root: Hash,
+    bytes: &[u8],
+    piece_length_u64: u64,
+) -> Result<Vec<Hash>, MetaV2Error> {
+    let path = file.display_path();
+    if !bytes.len().is_multiple_of(32) {
+        return Err(MetaV2Error::PieceLayerNotMultipleOf32 {
+            path,
+            len: bytes.len(),
+        });
+    }
+    let layer: Vec<Hash> = bytes.as_chunks::<32>().0.to_vec();
+    let expected = merkle::piece_layer_len(file.length, piece_length_u64);
+    if layer.len() as u64 != expected {
+        return Err(MetaV2Error::InvalidPieceLayerSize {
+            path,
+            expected,
+            actual: layer.len() as u64,
+        });
+    }
+    let computed = merkle::root_from_piece_layer(&layer, file.length, piece_length_u64)
+        .map_err(|_| MetaV2Error::PieceLayerRootMismatch { path: path.clone() })?;
+    if computed != root {
+        return Err(MetaV2Error::PieceLayerRootMismatch { path });
+    }
+    Ok(layer)
+}
+
+/// Check the `piece layers` against the files, and return the layer of each file.
+fn check_piece_layers(
+    files: &[V2File],
+    piece_layers: &PieceLayers<'_>,
+    piece_length_u64: u64,
+) -> Result<Vec<Option<Vec<Hash>>>, MetaV2Error> {
     let mut layers: Vec<Option<Vec<Hash>>> = vec![None; files.len()];
-    if let Some(piece_layers) = piece_layers {
-        // Files that share a root share a layer: check it once.
-        let mut checked: HashMap<Hash, Vec<Hash>> = HashMap::new();
-        for (file, slot) in files.iter().zip(layers.iter_mut()) {
-            let Some(root) = file.pieces_root else {
-                continue;
-            };
-            if file.length <= piece_length_u64 {
-                continue;
-            }
-            let Some(bytes) = piece_layers.get(&root) else {
-                continue;
-            };
-            if let Some(layer) = checked.get(&root) {
-                *slot = Some(layer.clone());
-                continue;
-            }
-            let path = file.display_path();
-            if !bytes.len().is_multiple_of(32) {
-                return Err(MetaV2Error::PieceLayerNotMultipleOf32 {
-                    path,
-                    len: bytes.len(),
-                });
-            }
-            let layer: Vec<Hash> = bytes.as_chunks::<32>().0.to_vec();
-            let expected = merkle::piece_layer_len(file.length, piece_length_u64);
-            if layer.len() as u64 != expected {
-                return Err(MetaV2Error::InvalidPieceLayerSize {
-                    path,
-                    expected,
-                    actual: layer.len() as u64,
-                });
-            }
-            let computed = merkle::root_from_piece_layer(&layer, file.length, piece_length_u64)
-                .map_err(|_| MetaV2Error::PieceLayerRootMismatch { path: path.clone() })?;
-            if computed != root {
-                return Err(MetaV2Error::PieceLayerRootMismatch { path });
-            }
-            checked.insert(root, layer.clone());
-            *slot = Some(layer);
+    // Files that share a root share a layer: check it once.
+    let mut checked: HashMap<Hash, Vec<Hash>> = HashMap::new();
+    for (file, slot) in files.iter().zip(layers.iter_mut()) {
+        let Some(root) = file.pieces_root else {
+            continue;
+        };
+        if file.length <= piece_length_u64 {
+            continue;
         }
-
-        // Every entry has to belong to a file that needs one.
-        let mut known: HashSet<Hash> = HashSet::new();
-        for file in &files {
-            if let Some(root) = file.pieces_root
-                && file.length > piece_length_u64
-            {
-                known.insert(root);
-            }
+        let Some(bytes) = piece_layers.get(&root) else {
+            continue;
+        };
+        if let Some(layer) = checked.get(&root) {
+            *slot = Some(layer.clone());
+            continue;
         }
-        let mut unknown: Vec<&Hash> = piece_layers
-            .entries
-            .keys()
-            .filter(|root| !known.contains(*root))
-            .collect();
-        unknown.sort();
-        if let Some(root) = unknown.first() {
-            return Err(MetaV2Error::UnknownPieceLayerEntry {
-                root: Id32::new(**root).as_string(),
-            });
-        }
+        let layer = verify_piece_layer(file, root, bytes, piece_length_u64)?;
+        checked.insert(root, layer.clone());
+        *slot = Some(layer);
     }
 
-    return Ok(ValidatedTorrentMetaV2Info {
-        name: sanitize_component(&raw_name),
-        raw_name,
-        piece_length: piece_length_u32,
-        private,
-        files,
-        piece_layers: layers,
-        total_pieces: total_pieces as u64,
-    });
+    // Every entry has to belong to a file that needs one.
+    let mut known: HashSet<Hash> = HashSet::new();
+    for file in files {
+        if let Some(root) = file.pieces_root
+            && file.length > piece_length_u64
+        {
+            known.insert(root);
+        }
+    }
+    let mut unknown: Vec<&Hash> = piece_layers
+        .entries
+        .keys()
+        .filter(|root| !known.contains(*root))
+        .collect();
+    unknown.sort();
+    if let Some(root) = unknown.first() {
+        return Err(MetaV2Error::UnknownPieceLayerEntry {
+            root: Id32::new(**root).as_string(),
+        });
+    }
+    Ok(layers)
 }
 
 /// Check that the v1 and the v2 half of a hybrid torrent describe the same content.

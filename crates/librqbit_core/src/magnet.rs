@@ -1,6 +1,4 @@
 #![allow(clippy::needless_return)]
-// Lint baseline: nesting predates the limit; remove when refactored.
-#![expect(clippy::excessive_nesting)]
 
 use std::{collections::BTreeSet, net::SocketAddr, str::FromStr};
 
@@ -46,6 +44,36 @@ impl std::fmt::Display for MagnetPeer {
             MagnetPeer::Host(host, port) => write!(f, "{host}:{port}"),
         }
     }
+}
+
+/// Parse one comma separated `so` element: `N` or `A-B`. None if malformed or reversed.
+fn parse_select_only_range(file_desc: &str) -> Option<(usize, usize)> {
+    let (start_idx, end_idx) = if let Some((start, end)) = file_desc.split_once('-') {
+        (start.parse::<usize>().ok()?, end.parse::<usize>().ok()?)
+    } else {
+        let index = file_desc.parse::<usize>().ok()?;
+        (index, index)
+    };
+    (start_idx <= end_idx).then_some((start_idx, end_idx))
+}
+
+fn add_select_only_range(
+    files: &mut BTreeSet<usize>,
+    start_idx: usize,
+    end_idx: usize,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        end_idx - start_idx < MAX_SELECT_ONLY_ENTRIES,
+        "magnet select-only selection exceeds limit of {MAX_SELECT_ONLY_ENTRIES} entries"
+    );
+    for index in start_idx..=end_idx {
+        anyhow::ensure!(
+            files.len() < MAX_SELECT_ONLY_ENTRIES || files.contains(&index),
+            "magnet select-only selection exceeds limit of {MAX_SELECT_ONLY_ENTRIES} entries"
+        );
+        files.insert(index);
+    }
+    Ok(())
 }
 
 /// A parsed magnet link.
@@ -115,33 +143,30 @@ impl Magnet {
         })
     }
 
+    /// Parse a bare hex info hash (40 characters for v1, 64 for v2).
+    fn parse_bare_hash(url: &str) -> Option<Magnet> {
+        let (id20, id32) = if url.len() == 40 {
+            (Some(Id20::from_str(url).ok()?), None)
+        } else if url.len() == 64 {
+            // A bare 64 character hex string is a v2 info hash (a magnet with only a `btmh`).
+            (None, Some(Id32::from_str(url).ok()?))
+        } else {
+            return None;
+        };
+        Some(Magnet {
+            id20,
+            id32,
+            name: None,
+            trackers: vec![],
+            peers: vec![],
+            select_only: None,
+        })
+    }
+
     /// Parse a magnet link.
-    #[expect(clippy::too_many_lines)]
     pub fn parse(url: &str) -> anyhow::Result<Magnet> {
-        if url.len() == 40
-            && let Ok(id20) = Id20::from_str(url)
-        {
-            return Ok(Magnet {
-                id20: Some(id20),
-                id32: None,
-                name: None,
-                trackers: vec![],
-                peers: vec![],
-                select_only: None,
-            });
-        }
-        // A bare 64 character hex string is a v2 info hash (a magnet with only a `btmh`).
-        if url.len() == 64
-            && let Ok(id32) = Id32::from_str(url)
-        {
-            return Ok(Magnet {
-                id20: None,
-                id32: Some(id32),
-                name: None,
-                trackers: vec![],
-                peers: vec![],
-                select_only: None,
-            });
+        if let Some(magnet) = Self::parse_bare_hash(url) {
+            return Ok(magnet);
         }
         let url = url::Url::parse(url).context("magnet link must be a valid URL")?;
         if url.scheme() != "magnet" {
@@ -182,34 +207,10 @@ impl Magnet {
                 "dn" => {}
                 "so" => {
                     for file_desc in value.split(',') {
-                        let (start_idx, end_idx) =
-                            if let Some((start, end)) = file_desc.split_once('-') {
-                                let (Ok(start_idx), Ok(end_idx)) =
-                                    (start.parse::<usize>(), end.parse::<usize>())
-                                else {
-                                    continue;
-                                };
-                                (start_idx, end_idx)
-                            } else {
-                                let Ok(index) = file_desc.parse::<usize>() else {
-                                    continue;
-                                };
-                                (index, index)
-                            };
-                        if start_idx > end_idx {
+                        let Some((start_idx, end_idx)) = parse_select_only_range(file_desc) else {
                             continue;
-                        }
-                        anyhow::ensure!(
-                            end_idx - start_idx < MAX_SELECT_ONLY_ENTRIES,
-                            "magnet select-only selection exceeds limit of {MAX_SELECT_ONLY_ENTRIES} entries"
-                        );
-                        for index in start_idx..=end_idx {
-                            anyhow::ensure!(
-                                files.len() < MAX_SELECT_ONLY_ENTRIES || files.contains(&index),
-                                "magnet select-only selection exceeds limit of {MAX_SELECT_ONLY_ENTRIES} entries"
-                            );
-                            files.insert(index);
-                        }
+                        };
+                        add_select_only_range(&mut files, start_idx, end_idx)?;
                     }
                 }
                 _ => {}
