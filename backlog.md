@@ -1,0 +1,224 @@
+# Backlog
+
+<!-- SECTION: ENTRIES -->
+
+- [x] [P1] Set up commit-blocking linters (smells, clarity, duplication, file size) *(tags: infra lint, progress: 100, id: i-cdh9ul8c, created: 2026-12-30T16:53:15Z, updated: 2026-12-30T17:19:55Z)*
+  > Commit-blocking lint gate via devenv git-hooks (`devenv.nix`, `devenv.yaml`).
+  > 
+  > **Gate**
+  > - pre-commit: `rustfmt`; `cargo clippy --lib --bins --examples -- -D warnings` (production code, full clarity lints); `cargo clippy --tests -- -D warnings -A clippy::too_many_lines -A clippy::excessive_nesting` (scenario tests are long by nature).
+  > - pre-push: PMD CPD at 150 tokens over `crates/`, test fixtures excluded (0 findings today).
+  > - Workspace lints in `Cargo.toml`, thresholds in `clippy.toml` (100 lines, nesting 6). Every crate opts in with `[lints] workspace = true`.
+  > - Existing production offenders are baselined with `#[expect(clippy::too_many_lines)]` per function and `#![expect(clippy::excessive_nesting)]` per file, so each turns into a warning once fixed. The debt is tracked in its own item.
+  > 
+  > **Also fixed:** the 11 small clippy smells, and `crates/librqbit/examples/ubuntu.rs`, which had been broken since BEP 52 slice 3 (`TorrentMetadata.info`).
+  > 
+  > **Tools rejected**
+  > - lizard 1.24.1: Rust tokenizer bugs corrupt 29/220 files; `?`/`where` inflate complexity; duplication exits 0 with a fixed 70-token minimum; no file-size limit, no baseline.
+  > - Qlty 0.683 (BSL): `qlty smells` never fails, file-granular, no smell suppression, telemetry on by default, own Rust toolchain breaks the OpenSSL crates.
+  > - No tool enforces a Rust file-size limit; `too_many_lines` stands in for it.
+- [ ] [P2] Open items from TODO.md *(tags: todo-md, priority: P2, id: i-b18bdoim, created: 2026-12-30T17:08:00Z, updated: 2026-12-30T17:20:01Z)*
+  > Unchecked `- [ ]` entries from `TODO.md` (checked ones omitted).
+  - [ ] [P1] Per-file stats *(id: i-zwnzsgp3, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
+  - [ ] [P1] DHT: clean up announced peer cache *(tags: dht, id: i-2vspso5c, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
+    > Sub-item: only send a token to torrents really close to us.
+  - [ ] [P1] Desktop: write logs to files, set RUST_LOG through API *(tags: desktop, id: i-eqtt1lgd, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
+  - [ ] [P1] Persist total uploaded bytes across restarts *(tags: persistence, id: i-uapowk41, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
+  - [ ] [P1] Forget old peers once a torrent is completed *(tags: efficiency, id: i-ub57qew4, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
+  - [ ] [P1] .rqbit-session.json ends up 0 bytes when disk is full *(tags: persistence bug, id: i-32v5m20v, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
+    > Suspected `fs::rename` behaviour on disk full, seen on Linux; not reproducible on macOS.
+  - [ ] [P3] Nit: avoid open write/read/write on first start *(tags: storage, priority: P3, id: i-vpjkeutn, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
+  - [ ] [P1] File priority *(id: i-or40ckhx, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
+  - [ ] [P1] Start/end priority pieces per selected file, not per torrent *(id: i-mn0su61f, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
+  - [ ] [P1] Keepalive: send only if nothing was done recently *(tags: peers, id: i-htigps70, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:12:05Z)*
+    > Current keepalive is useless: rqbit sends keep-alives every 120 s but drops a peer after 10 s without a message, so mutually idle rqbit peers (e.g. an idle relay) disconnect every 10 s. `keep_alive_interval` is also never passed to torrent peer connections (only connect and read/write timeouts are). Found by the BEP 55 NAT test, which raises the read timeout to work around it. Pre-existing.
+  - [ ] [P1] Stop reopening files *(tags: storage, id: i-tmfvd532, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
+    > Even on Windows there should be no need to reopen them.
+- [ ] [P2] In-code TODO / FIXME comments *(tags: code-todo, priority: P2, id: i-ce4aclzm, created: 2026-12-30T17:08:00Z, updated: 2026-12-30T17:08:00Z)*
+  > Collected with `rg 'TODO|FIXME|XXX|HACK'` plus `todo!()`/`unimplemented!()`. Line numbers are as of 2026-12-30 and will drift.
+  - [ ] [P1] Replace polling in torrent_state/mod.rs ("this polling is horrible") *(tags: code-todo refactor, id: i-nz91tapr, created: 2026-12-30T17:08:27Z, updated: 2026-12-30T17:08:27Z)*
+    > `crates/librqbit/src/torrent_state/mod.rs:813` and `:837`.
+  - [ ] [P1] Remove `.expect("TODO")` on metadata.load_full() *(tags: code-todo robustness, id: i-shqrix2h, created: 2026-12-30T17:08:27Z, updated: 2026-12-30T17:08:27Z)*
+    > `crates/librqbit/src/torrent_state/mod.rs:676` and `crates/librqbit/src/session.rs:2110`. Both panic if metadata isn't resolved yet.
+  - [ ] [P1] Replace todo!()/unimplemented!() panics with real handling *(tags: code-todo robustness, id: i-jbiaibem, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
+    > - `crates/librqbit/src/dht_utils.rs:162`: `ReadMetainfoResult::ChannelClosed` => `todo!`
+    > - `crates/librqbit/src/read_buf.rs:512`: `unimplemented!("don't need this")`
+    > - `crates/librqbit/src/tests/e2e.rs:256-257`: `AlreadyManaged` / `ListOnly` => `todo!()`
+  - [ ] [P0] HTTP API: constant-time compare for auth *(tags: code-todo security, priority: P0, id: i-r05ssi49, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
+    > `crates/librqbit/src/http_api/mod.rs:71`.
+  - [ ] [P1] Listen: upgrade default to both TCP and uTP once uTP is stable *(tags: code-todo utp, id: i-5llthhh3, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
+    > `crates/librqbit/src/listen.rs:65`. Related: `stream_connect.rs:154` (validate other combinations; no way to disable TCP for now).
+  - [ ] [P1] Live torrent: wait for notifications instead of polling; send cancellations; make config knob *(tags: code-todo peers, id: i-1xxb50fw, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
+    > In `crates/librqbit/src/torrent_state/live/mod.rs`:
+    > - `:273` make a hard-coded value configurable
+    > - `:3242` wait for a notification of interest (selected files updated, new streams, etc.) instead of polling
+    > - `:3542` we might need to send cancellations here
+  - [ ] [P3] Streaming: remove locking *(tags: code-todo streaming, priority: P3, id: i-yp013dl2, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
+    > `crates/librqbit/src/torrent_state/streaming.rs:332`.
+  - [ ] [P3] Chunk tracker: file-based list of needed pieces; simplify a block *(tags: code-todo, priority: P3, id: i-u7m4nhzy, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
+    > `crates/librqbit/src/chunk_tracker.rs:176` (priority list based on needed files) and `:399` ("is there a better way to write this?").
+  - [ ] [P1] Session persistence: Postgres flush async; key by info_hash first *(tags: code-todo persistence, id: i-xmor1zfg, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
+    > - `crates/librqbit/src/session_persistence/postgres.rs:228`: make flush async and don't spawn, to avoid allocations and capture the result
+    > - `crates/librqbit/src/session_persistence/mod.rs:95`: make it info_hash first, ID second
+  - [ ] [P1] DHT: re-query question, configuration, persist socket address *(tags: code-todo dht, id: i-0whe4ani, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
+    > - `crates/dht/src/lib.rs:28`: not sure whether we should re-query
+    > - `crates/dht/src/dht.rs:96`: move hard-coded value to configuration
+    > - `crates/dht/src/persistence.rs:1`: persistence stores only the routing table; also needs at least the same socket address
+  - [ ] [P3] UPnP: IPv6 support (untested, no hardware) *(tags: code-todo upnp, priority: P3, id: i-fpoltnvb, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
+    > `crates/upnp/src/lib.rs:342`. Also `crates/upnp-serve/examples/upnp-stub-server.rs:26`: remove the vec provider from core code.
+  - [ ] [P3] Small leftovers: lengths test, create_torrent heuristic, api_error boxing, playlist EXTINF *(tags: code-todo, priority: P3, id: i-czki5x9m, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
+    > - `crates/librqbit_core/src/lengths.rs:162`: add a test
+    > - `crates/librqbit/src/create_torrent_file.rs:190`: "make this smarter or smth"
+    > - `crates/librqbit/src/api_error.rs:105`: consider boxing all other errors into anyhow (CLAUDE.md prefers typed errors, so reconsider)
+    > - `crates/librqbit/src/http_api/handlers/playlist.rs:61`: add `#EXTINF:{duration}` and maybe codecs
+- [ ] [P2] BEP and protocol follow-ups *(tags: protocol, priority: P2, id: i-88tw28uj, created: 2026-12-30T17:11:20Z, updated: 2026-12-30T17:20:01Z)*
+  > Open follow-ups found while implementing the BEP phases (details in `PROTOCOL-TESTING.md`). Completed entries were not imported.
+  - [ ] [P1] BEP 16: superseed stalls on late availability *(tags: bep16 bug, id: i-7cwxarw7, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T17:11:43Z)*
+    > A peer whose first bitfield already has a piece (relayed before its seed connection opened) earns no redistribution credit for it, so the outstanding grant never clears and no replacement grant is issued when the other owner disconnects.
+  - [ ] [P2] BEP 16: stop relying on the oracle workaround in superseed interop *(tags: bep16 interop, priority: P2, id: i-184380rr, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T17:11:43Z)*
+    > Superseed interop runs libtorrent with `close_redundant_connections=false` to dodge its final-HAVE bug. Behaviour against default-config libtorrent peers is unproven.
+  - [ ] [P3] BEP 6: allowed-fast set on IPv6 *(tags: bep6 ipv6, priority: P3, id: i-11kk7kpl, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T17:11:43Z)*
+    > Fast negotiates on IPv6, but no allowed-fast set is generated (the spec only defines IPv4).
+  - [ ] [P3] BEP 21: UDP tracker `paused` event *(tags: bep21 tracker, priority: P3, id: i-c2g3706l, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T17:11:43Z)*
+    > BEP 15 has no paused event number; partial seeds signal `paused` over HTTP only (UDP sends event 0).
+  - [ ] [P3] BEP 54: lt_donthave sender is never used *(tags: bep54, priority: P3, id: i-xvs0op1n, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T17:11:43Z)*
+    > The codec exists, but the engine never evicts verified pieces, so the message is never sent.
+  - [ ] [P2] BEP 5/32: widen the DHT interop matrix *(tags: bep5 interop dht, priority: P2, id: i-7pxtg2e3, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T17:11:43Z)*
+    > Independent-client DHT covers IPv4 TCP only; add IPv6 and DHT+uTP cases.
+  - [ ] [P2] BEP 31: end-to-end test of retry expiry *(tags: bep31 tests, priority: P2, id: i-cvryfs8j, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T17:11:43Z)*
+    > One-minute retry expiry/recovery is only unit-tested with controlled state; E2Es don't wait it out. Needs a fake clock in E2E.
+  - [ ] [P2] BEP 7/24/31/34: independent-client conformance tests *(tags: interop tests, priority: P2, id: i-g7flt5kw, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T17:11:43Z)*
+    > Source binding, external-IP, retry and DNS-preference policies are only tested against our own fixtures.
+  - [ ] [P3] BEP 34: Windows name-server discovery is untested *(tags: bep34 windows, priority: P3, id: i-5b2yebjc, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T17:11:43Z)*
+    > Implemented but never run; acceptance was Linux only.
+  - [ ] [P2] BEP 31: persist retry embargoes *(tags: bep31 persistence, priority: P2, id: i-7122cw4y, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T17:11:43Z)*
+    > Embargoes (including the permanent `never`) live in memory and reset on process restart.
+  - [ ] [P2] Listener teardown repeatability: keep watching *(tags: flake tests, priority: P2, id: i-nyap37qp, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T17:11:43Z)*
+    > The full-library 15 s cleanup failure stopped after the `task_listener` fix, but stability is backed only by repeated runs.
+  - [ ] [P2] BEP 55: IPv6 holepunch scenarios and end-to-end interop *(tags: bep55 interop ipv6, priority: P2, id: i-94soaxrb, created: 2026-12-30T17:11:44Z, updated: 2026-12-30T17:11:44Z)*
+    > No IPv6 holepunch scenarios, and no independent-client transfer through a holepunched connection (interop stops at the uTP SYN).
+  - [ ] [P1] No duplicate-connection resolution by peer ID *(tags: peers bug, id: i-ku8mpiba, created: 2026-12-30T17:11:44Z, updated: 2026-12-30T17:11:44Z)*
+    > Peers are keyed by socket address, so two rqbit sessions that dial each other keep two connections (one per direction). More likely now that sessions advertise BEP 10 `p` and PEX works for incoming peers. BEP 55's simultaneous-open tie-break covers only holepunch dials; libtorrent applies the greater-peer-ID rule to every duplicate.
+  - [ ] [P1] BEP 55: intermittent simultaneous-open loss *(tags: bep55 flake, id: i-cn0vzwbz, created: 2026-12-30T17:11:44Z, updated: 2026-12-30T17:11:44Z)*
+    > `simultaneous_open_keeps_one_connection_for_both_peer_id_orders` failed once in ~35 runs (about 1 in 200 dial crossings; seed ID 0x20 vs downloader 0x30): both holepunch dials were lost and the transfer completed only through a later TCP retry. Not reproduced in 20 traced repetitions (`RQBIT_HOLEPUNCH_TRACE=1`); the race is not yet identified.
+  - [ ] [P3] BEP 47: symlinks and `h` attribute not applied on Windows *(tags: bep47 windows, priority: P3, id: i-86fe04qv, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > Untested platform; both are logged no-ops.
+  - [ ] [P3] BEP 47: `sha1` hint is unused *(tags: bep47, priority: P3, id: i-l32753ac, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > Exposed as `FileInfo::sha1_hint` for BEP 38 local reuse; never used for integrity.
+  - [ ] [P2] BEP 47: `rqbit share` info hash depends on filesystem order *(tags: bep47 create, priority: P2, id: i-0yft11qv, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > Creation keeps walkdir order, so a multi-file info hash depends on filesystem directory order. Sorting would change existing hashes.
+  - [ ] [P2] BEP 47: independent-client interop for padded/symlinked torrents *(tags: bep47 interop, priority: P2, id: i-a2vocnyx, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > Tested against our own fixtures only; add a libtorrent-created padded torrent to the interop suite.
+  - [ ] [P1] Postgres persistence `get` query uses invalid placeholder syntax *(tags: persistence bug, id: i-5tprjj3w, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > `session_persistence/postgres.rs` uses `WHERE id = ?`, which isn't valid placeholder syntax for Postgres in sqlx. Untested; needs a Postgres-backed test. Also untested: the `torrent_bytes` upsert.
+  - [ ] [P3] BEP 52: hybrid creation has no tail pad after the last file *(tags: bep52 create, priority: P3, id: i-ln57n3ra, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > The reference creator and libtorrent add one. Valid either way; revisit if any client rejects rqbit hybrids.
+  - [ ] [P2] BEP 52 hashes: untested per-peer request cap and upload rate limiting *(tags: bep52 tests, priority: P2, id: i-f2xidbpf, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > No integration test for the per-peer outstanding hash-request cap or for upload rate limiting of `hashes`.
+  - [ ] [P2] BEP 52: use leaf hashes to blame the bad block of a failed piece *(tags: bep52, priority: P2, id: i-vpeh0gxw, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > Leaf-layer hashes are served but not used to find which block of a failed piece is bad (libtorrent does this to ban the sender).
+  - [ ] [P3] BEP 52: hybrid without a file's piece layer rejects leaf requests needing a higher proof *(tags: bep52, priority: P3, id: i-npctq3hy, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > Even right after serving a chunk; a narrow deviation from the spec's MUST NOT.
+  - [ ] [P1] `http-api` + `upnp-serve-adapter` without `tracing-subscriber-utils` does not compile *(tags: build bug, id: i-8kwr17p2, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > `api_log_lines_stream` needs that feature. Pre-existing.
+  - [ ] [P2] BEP 52 v2-only: magnet `so` indices differ from API file indices *(tags: bep52 api, priority: P2, id: i-wl530cwb, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > Magnet `so` counts only data files, but API `only_files` and file lists for v2-only torrents include the virtual gap pads. Consider hiding virtual pads from the API's user-facing indices. libtorrent's file indexes also include pads; interop selection resolves files by path.
+  - [ ] [P3] BEP 52: live peer transiently reports `protocol_v2=false` *(tags: bep52, priority: P3, id: i-sgec6ot3, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > Reported briefly before the handshake is processed; tests judge the settled state.
+  - [ ] [P1] Flake: `protocol_phase4_dht::metainfo_nodes_bootstraps_empty_dht_and_transfers_without_other_discovery` *(tags: flake tests, id: i-r46bx78f, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > Failed once ("routing_table_size == 0 (1 vs 0)"; the node learns a peer before the precondition check); passed on rerun.
+  - [ ] [P1] Flake: `tracker_comms_udp::phase3_tests::local_default_dualstack_client_accepts_ipv4_response` *(tags: flake tests, id: i-ftkpwfeh, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > Failed once in a combined run, passed alone. Pre-existing.
+  - [ ] [P3] MSE/PE (protocol encryption) is not implemented *(tags: feature mse, priority: P3, id: i-mcol5sl3, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+    > No Message Stream Encryption for v1 or v2; libtorrent falls back to plaintext with it. Work: DH key exchange, RC4 stream on TCP and uTP, required/preferred/off policy, matching incoming SKEY hashes against every 20-byte protocol id of a hybrid. Not a BEP; mainly useful against ISP throttling.
+- [ ] [P2] Pay down the clippy clarity baseline *(tags: lint refactor, priority: P2, id: i-rpxzn1dd, created: 2026-12-30T17:19:55Z, updated: 2026-12-30T17:19:55Z)*
+  > Find every baselined site with `rg 'expect\(clippy::(too_many_lines|excessive_nesting)\)'`. Delete the attribute when the code is fixed; the build warns about an unfulfilled `expect` if you forget.
+  > 
+  > **Functions over 100 lines (27)**
+  > - `session.rs`: `new_with_opts` (380), `add_torrent` (146), `add_torrent_internal` (265)
+  > - `torrent_state/live/mod.rs`: `new`, `on_received_message` (194), `on_peer_died_inner`, `task_peer_chunk_requester`, `on_received_piece` (197), nested `write_to_disk`
+  > - `torrent_state/mod.rs`: `start` and nested `_start`
+  > - `rqbit/src/main.rs`: `async_main` (380)
+  > - `peer_connection.rs`: `manage_peer` (294)
+  > - `create_torrent_file.rs`: `create_torrent_raw` (229)
+  > - `dht.rs`: `on_received_message` (210); `peer_binary_protocol/lib.rs`: `serialize`, `deserialize` (175)
+  > - `tracker_comms`: `client.rs` `announce_route_inner`, `tracker_comms.rs` `run` (171), `tracker_comms_udp.rs` `request_with_timing`
+  > - `librqbit_core`: `magnet.rs` `parse`, `torrent_metainfo_v2.rs` `validate_v2_info` (168)
+  > - `torrent_state/initializing.rs`: `check`
+  > 
+  > **Files with nesting deeper than 6 (11):** `magnet.rs`, `dht/dht.rs`, `dht/persistence.rs`, `upnp-serve/subscriptions.rs`, `tracker_comms/client.rs`, `tracker_comms/tracker_comms.rs`, `create_torrent_file.rs`, `peer_connection.rs`, `session.rs`, `torrent_state/live/hashes.rs`, `torrent_state/mod.rs`.
+  > 
+  > Test targets are exempt from both lints by design (see the hooks in `devenv.nix`).
+
+<!-- SECTION: HISTORY -->
+
+| Timestamp | Item ID | Action | Details |
+|-----------|---------|--------|---------|
+| 2026-12-30T17:20:01.731Z | i-88tw28uj | item_edited | body |
+| 2026-12-30T17:20:01.706Z | i-b18bdoim | item_edited | body |
+| 2026-12-30T17:19:55.961Z | i-rpxzn1dd | item_created | Pay down the clippy clarity baseline |
+| 2026-12-30T17:19:55.935Z | i-cdh9ul8c | item_edited | body |
+| 2026-12-30T17:19:55.935Z | i-cdh9ul8c | status_changed | in-progress → done |
+| 2026-12-30T17:12:05.929Z | i-htigps70 | item_edited | body |
+| 2026-12-30T17:12:05.870Z | i-mcol5sl3 | item_created | MSE/PE (protocol encryption) is not implemented |
+| 2026-12-30T17:12:05.808Z | i-ftkpwfeh | item_created | Flake: `tracker_comms_udp::phase3_tests::local_default_dualstack_client_accepts_ipv4_response` |
+| 2026-12-30T17:12:05.750Z | i-r46bx78f | item_created | Flake: `protocol_phase4_dht::metainfo_nodes_bootstraps_empty_dht_and_transfers_without_other_discovery` |
+| 2026-12-30T17:12:05.691Z | i-sgec6ot3 | item_created | BEP 52: live peer transiently reports `protocol_v2=false` |
+| 2026-12-30T17:12:05.633Z | i-wl530cwb | item_created | BEP 52 v2-only: magnet `so` indices differ from API file indices |
+| 2026-12-30T17:12:05.575Z | i-8kwr17p2 | item_created | `http-api` + `upnp-serve-adapter` without `tracing-subscriber-utils` does not compile |
+| 2026-12-30T17:12:05.517Z | i-npctq3hy | item_created | BEP 52: hybrid without a file's piece layer rejects leaf requests needing a higher proof |
+| 2026-12-30T17:12:05.466Z | i-vpeh0gxw | item_created | BEP 52: use leaf hashes to blame the bad block of a failed piece |
+| 2026-12-30T17:12:05.413Z | i-f2xidbpf | item_created | BEP 52 hashes: untested per-peer request cap and upload rate limiting |
+| 2026-12-30T17:12:05.355Z | i-ln57n3ra | item_created | BEP 52: hybrid creation has no tail pad after the last file |
+| 2026-12-30T17:12:05.301Z | i-5tprjj3w | item_created | Postgres persistence `get` query uses invalid placeholder syntax |
+| 2026-12-30T17:12:05.242Z | i-a2vocnyx | item_created | BEP 47: independent-client interop for padded/symlinked torrents |
+| 2026-12-30T17:12:05.188Z | i-0yft11qv | item_created | BEP 47: `rqbit share` info hash depends on filesystem order |
+| 2026-12-30T17:12:05.129Z | i-l32753ac | item_created | BEP 47: `sha1` hint is unused |
+| 2026-12-30T17:12:05.106Z | i-86fe04qv | item_created | BEP 47: symlinks and `h` attribute not applied on Windows |
+| 2026-12-30T17:11:44.190Z | i-cn0vzwbz | item_created | BEP 55: intermittent simultaneous-open loss |
+| 2026-12-30T17:11:44.115Z | i-ku8mpiba | item_created | No duplicate-connection resolution by peer ID |
+| 2026-12-30T17:11:44.051Z | i-94soaxrb | item_created | BEP 55: IPv6 holepunch scenarios and end-to-end interop |
+| 2026-12-30T17:11:43.987Z | i-nyap37qp | item_created | Listener teardown repeatability: keep watching |
+| 2026-12-30T17:11:43.949Z | i-7122cw4y | item_created | BEP 31: persist retry embargoes |
+| 2026-12-30T17:11:43.847Z | i-5b2yebjc | item_created | BEP 34: Windows name-server discovery is untested |
+| 2026-12-30T17:11:43.821Z | i-g7flt5kw | item_created | BEP 7/24/31/34: independent-client conformance tests |
+| 2026-12-30T17:11:43.759Z | i-cvryfs8j | item_created | BEP 31: end-to-end test of retry expiry |
+| 2026-12-30T17:11:43.668Z | i-7pxtg2e3 | item_created | BEP 5/32: widen the DHT interop matrix |
+| 2026-12-30T17:11:43.595Z | i-xvs0op1n | item_created | BEP 54: lt_donthave sender is never used |
+| 2026-12-30T17:11:43.531Z | i-c2g3706l | item_created | BEP 21: UDP tracker `paused` event |
+| 2026-12-30T17:11:43.466Z | i-11kk7kpl | item_created | BEP 6: allowed-fast set on IPv6 |
+| 2026-12-30T17:11:43.426Z | i-184380rr | item_created | BEP 16: stop relying on the oracle workaround in superseed interop |
+| 2026-12-30T17:11:43.373Z | i-7cwxarw7 | item_created | BEP 16: superseed stalls on late availability |
+| 2026-12-30T17:11:20.845Z | i-88tw28uj | item_created | BEP and protocol follow-ups |
+| 2026-12-30T17:08:28.560Z | i-czki5x9m | item_created | Small leftovers: lengths test, create_torrent heuristic, api_error boxing, playlist EXTINF |
+| 2026-12-30T17:08:28.506Z | i-fpoltnvb | item_created | UPnP: IPv6 support (untested, no hardware) |
+| 2026-12-30T17:08:28.454Z | i-0whe4ani | item_created | DHT: re-query question, configuration, persist socket address |
+| 2026-12-30T17:08:28.397Z | i-xmor1zfg | item_created | Session persistence: Postgres flush async; key by info_hash first |
+| 2026-12-30T17:08:28.340Z | i-u7m4nhzy | item_created | Chunk tracker: file-based list of needed pieces; simplify a block |
+| 2026-12-30T17:08:28.282Z | i-yp013dl2 | item_created | Streaming: remove locking |
+| 2026-12-30T17:08:28.225Z | i-1xxb50fw | item_created | Live torrent: wait for notifications instead of polling; send cancellations; make config knob |
+| 2026-12-30T17:08:28.169Z | i-5llthhh3 | item_created | Listen: upgrade default to both TCP and uTP once uTP is stable |
+| 2026-12-30T17:08:28.112Z | i-r05ssi49 | item_created | HTTP API: constant-time compare for auth |
+| 2026-12-30T17:08:28.053Z | i-jbiaibem | item_created | Replace todo!()/unimplemented!() panics with real handling |
+| 2026-12-30T17:08:27.997Z | i-shqrix2h | item_created | Remove `.expect("TODO")` on metadata.load_full() |
+| 2026-12-30T17:08:27.981Z | i-nz91tapr | item_created | Replace polling in torrent_state/mod.rs ("this polling is horrible") |
+| 2026-12-30T17:08:10.926Z | i-tmfvd532 | item_created | Stop reopening files |
+| 2026-12-30T17:08:10.872Z | i-htigps70 | item_created | Keepalive: send only if nothing was done recently |
+| 2026-12-30T17:08:10.861Z | i-mn0su61f | item_created | Start/end priority pieces per selected file, not per torrent |
+| 2026-12-30T17:08:10.848Z | i-or40ckhx | item_created | File priority |
+| 2026-12-30T17:08:10.837Z | i-vpjkeutn | item_created | Nit: avoid open write/read/write on first start |
+| 2026-12-30T17:08:10.780Z | i-32v5m20v | item_created | .rqbit-session.json ends up 0 bytes when disk is full |
+| 2026-12-30T17:08:10.767Z | i-ub57qew4 | item_created | Forget old peers once a torrent is completed |
+| 2026-12-30T17:08:10.755Z | i-uapowk41 | item_created | Persist total uploaded bytes across restarts |
+| 2026-12-30T17:08:10.743Z | i-eqtt1lgd | item_created | Desktop: write logs to files, set RUST_LOG through API |
+| 2026-12-30T17:08:10.686Z | i-2vspso5c | item_created | DHT: clean up announced peer cache |
+| 2026-12-30T17:08:10.669Z | i-zwnzsgp3 | item_created | Per-file stats |
+| 2026-12-30T17:08:00.585Z | i-ce4aclzm | item_created | In-code TODO / FIXME comments |
+| 2026-12-30T17:08:00.571Z | i-b18bdoim | item_created | Open items from TODO.md |
+| 2026-12-30T16:55:16.602Z | i-cdh9ul8c | item_edited | body |
+| 2026-12-30T16:55:16.602Z | i-cdh9ul8c | progress_changed | 0% → 40% |
+| 2026-12-30T16:53:15.826Z | i-cdh9ul8c | item_created | Set up commit-blocking linters (smells, clarity, duplication, file size) |
+
+<!-- SECTION: INTEGRITY -->
+
+<!-- saved: 2026-12-30T17:20:01Z | checksum: sha256:44ca0a1a55bf30a7d6d222d5e3328426c59ddfc58f3db91d88ffdce24c8f5326 | entries: 57 | history: 64 -->
