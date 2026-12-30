@@ -1972,6 +1972,7 @@ impl Session {
                     only_files,
                 }),
                 state_change_notify: Notify::new(),
+                pending_start: Default::default(),
                 shared: minfo,
                 metadata: ArcSwapOption::new(Some(metadata.clone())),
             });

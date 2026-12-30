@@ -410,9 +410,18 @@ impl ManagedTorrentShared {
     }
 }
 
+/// What the latest `start` call asked for, while the torrent is still being checked.
+pub(crate) struct PendingStart {
+    peer_rx: Option<PeerStream>,
+    start_paused: bool,
+}
+
 pub struct ManagedTorrent {
     // Static torrent configuration that doesn't change.
     pub shared: Arc<ManagedTorrentShared>,
+    /// Set while the initial check runs after a `start`: the latest request wins when it ends,
+    /// so that an `unpause` during the check is not lost to the paused start that began it.
+    pub(crate) pending_start: parking_lot::Mutex<Option<PendingStart>>,
     // Torrent metadata. Maybe be None when the magnet is resolving (not implemented yet)
     pub metadata: ArcSwapOption<TorrentMetadata>,
     pub(crate) state_change_notify: Notify,
@@ -564,6 +573,20 @@ impl ManagedTorrent {
                     bail!("torrent is already live");
                 }
                 ManagedTorrentState::Initializing(init) => {
+                    // One check runs per initialization. A `start` that arrives while it runs
+                    // replaces what the one that began it asked for (an `unpause` after an add
+                    // with `paused`), and the check applies the latest request when it ends.
+                    {
+                        let mut pending = t.pending_start.lock();
+                        let running = pending.is_some();
+                        *pending = Some(PendingStart {
+                            peer_rx,
+                            start_paused,
+                        });
+                        if running {
+                            return Ok(());
+                        }
+                    }
                     let init = init.clone();
                     let t = t.clone();
                     let span = t.shared().span.clone();
@@ -584,6 +607,7 @@ impl ManagedTorrent {
                             match init.check().await {
                                 Ok(paused) => {
                                     let mut g = t.locked.write();
+                                    let request = t.pending_start.lock().take();
                                     if let ManagedTorrentState::Initializing(_) = &g.state {
                                     } else {
                                         debug!(
@@ -594,10 +618,15 @@ impl ManagedTorrent {
 
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
+                                    let (peer_rx, start_paused) = match request {
+                                        Some(request) => (request.peer_rx, request.start_paused),
+                                        None => (None, true),
+                                    };
                                     _start(&t, peer_rx, start_paused, session, Some(g), token)
                                 }
                                 Err(err) => {
                                     let result = anyhow::anyhow!("{:?}", err);
+                                    t.pending_start.lock().take();
                                     t.locked.write().state = ManagedTorrentState::Error(err);
                                     t.state_change_notify.notify_waiters();
                                     Err(result)
