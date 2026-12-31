@@ -1617,6 +1617,35 @@ async fn the_bare_client_of_a_session_refuses_redirects_to_metadata_addresses() 
 }
 
 #[tokio::test]
+async fn the_old_client_follows_redirects_that_pass_and_refuses_the_others() {
+    // Until the web seed worker calls `send_range`, it sends its requests with this client.
+    let server = server_at(LOOPBACK, 1).await;
+    let http = client(global_loopback());
+    server.set_path_fault(&["a.bin"], WebSeedFault::Redirect("/0".to_owned()));
+    let response = http
+        .client()
+        .get(server.file_url(&["a.bin"]))
+        .header(RANGE, RANGE_HEADER)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 206);
+    assert_eq!(response.url().path(), "/0");
+
+    server.set_path_fault(&["a.bin"], WebSeedFault::Redirect("/a.bin".to_owned()));
+    let error = http
+        .client()
+        .get(server.file_url(&["a.bin"]))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        WebSeedHttpError::from(error).blocked(),
+        Some(UrlBlocked::RedirectLoop { .. })
+    ));
+}
+
+#[tokio::test]
 async fn a_session_with_a_proxy_on_localhost_still_reaches_web_seeds_through_it() {
     // The proxy is configured by name and resolves to loopback: the name is the operator's, so
     // it is not filtered (and a web seed's name that resolved there would be).
