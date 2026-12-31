@@ -1,6 +1,6 @@
 //! Basic authentication of the HTTP API, through a real server and real requests.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 
 use base64::Engine;
 use librqbit_dualstack_sockets::TcpListener;
@@ -16,8 +16,8 @@ const USER: &str = "alice";
 const PASS: &str = "se:cret";
 
 /// Starts an HTTP API on a free loopback port that wants `alice:se:cret`. The caller aborts the
-/// returned server task.
-async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+/// returned server task and stops the session.
+async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>, Arc<Session>) {
     let session = Session::new_with_opts(
         std::env::temp_dir().join("does_not_exist"),
         SessionOptions {
@@ -31,7 +31,7 @@ async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     .await
     .unwrap();
     let api = Api::new(
-        session,
+        session.clone(),
         None,
         #[cfg(feature = "tracing-subscriber-utils")]
         None,
@@ -49,7 +49,7 @@ async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let server = tokio::spawn(async move {
         let _ = http_api.make_http_api_and_run(listener, None).await;
     });
-    return (addr, server);
+    return (addr, server, session);
 }
 
 fn basic(credentials: &[u8]) -> String {
@@ -71,7 +71,7 @@ async fn status(addr: SocketAddr, authorization: Option<&str>) -> (StatusCode, b
 
 #[tokio::test]
 async fn the_api_answers_only_the_configured_credentials() {
-    let (addr, server) = start_server().await;
+    let (addr, server, session) = start_server().await;
 
     // No header: rejected, with a challenge so a browser asks for credentials.
     assert_eq!(status(addr, None).await, (StatusCode::UNAUTHORIZED, true));
@@ -111,4 +111,5 @@ async fn the_api_answers_only_the_configured_credentials() {
     }
 
     server.abort();
+    session.stop().await;
 }
