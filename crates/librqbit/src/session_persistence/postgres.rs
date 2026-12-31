@@ -25,6 +25,7 @@ struct TorrentsTableRecord {
     info_hash_v2: Option<Vec<u8>>,
     torrent_bytes: Vec<u8>,
     trackers: Vec<String>,
+    web_seeds: Vec<String>,
     output_folder: String,
     only_files: Option<Vec<i32>>,
     is_paused: bool,
@@ -42,6 +43,7 @@ impl TorrentsTableRecord {
                 },
                 torrent_bytes: self.torrent_bytes.into(),
                 trackers: self.trackers.into_iter().collect(),
+                web_seeds: self.web_seeds,
                 output_folder: PathBuf::from(self.output_folder),
                 only_files: self
                     .only_files
@@ -90,6 +92,10 @@ impl PostgresSessionStorage {
         // BEP 52: the full v2 info hash of v2 and hybrid torrents (`info_hash` stays the primary
         // 20-byte hash). Older rqbit ignores the column.
         exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS info_hash_v2 BYTEA");
+        // BEP 19 web seeds of the torrent. Rows written before have none.
+        exec!(
+            "ALTER TABLE torrents ADD COLUMN IF NOT EXISTS web_seeds TEXT[] NOT NULL DEFAULT '{}'"
+        );
 
         Ok(Self { pool })
     }
@@ -97,8 +103,8 @@ impl PostgresSessionStorage {
     /// Inserts the torrent, or, when `id` already exists, replaces only its `.torrent` bytes
     /// (they change when a BEP 52 torrent fetches its missing piece layers).
     async fn store_row(&self, id: TorrentId, torrent: &SerializedTorrent) -> anyhow::Result<()> {
-        let q = "INSERT INTO torrents (id, info_hash, info_hash_v2, torrent_bytes, trackers, output_folder, only_files, is_paused)
-        VALUES($1, $2, $3, $4, $5, $6, $7, $8)
+        let q = "INSERT INTO torrents (id, info_hash, info_hash_v2, torrent_bytes, trackers, output_folder, only_files, is_paused, web_seeds)
+        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)
         ON CONFLICT(id) DO UPDATE SET torrent_bytes = EXCLUDED.torrent_bytes";
         sqlx::query(q)
             .bind::<i32>(id.try_into()?)
@@ -119,6 +125,7 @@ impl PostgresSessionStorage {
                     .collect::<Vec<i32>>()
             }))
             .bind(torrent.is_paused)
+            .bind(&torrent.web_seeds)
             .execute(&self.pool)
             .await
             .context("error executing INSERT INTO torrents")?;
@@ -152,6 +159,12 @@ impl SessionPersistenceStore for PostgresSessionStorage {
                 .trackers
                 .iter()
                 .map(|t| t.to_string())
+                .collect(),
+            web_seeds: torrent
+                .shared()
+                .web_seeds
+                .iter()
+                .map(|u| u.to_string())
                 .collect(),
             output_folder: torrent.shared().options.output_folder.clone(),
             only_files: torrent.only_files(),
@@ -462,6 +475,7 @@ mod tests {
             info_hash_v2: None,
             torrent_bytes: Bytes::from_static(b"original torrent bytes"),
             trackers: HashSet::from(["http://tracker.example/announce".to_owned()]),
+            web_seeds: vec!["http://mirror.example/files/".to_owned()],
             output_folder: PathBuf::from("/downloads/x"),
             only_files: Some(vec![0, 2]),
             is_paused: true,
@@ -483,6 +497,7 @@ mod tests {
         assert_eq!(actual.info_hash_v2, expected.info_hash_v2);
         assert_eq!(actual.torrent_bytes, expected.torrent_bytes);
         assert_eq!(actual.trackers, expected.trackers);
+        assert_eq!(actual.web_seeds, expected.web_seeds);
         assert_eq!(actual.output_folder, expected.output_folder);
         assert_eq!(actual.only_files, expected.only_files);
         assert_eq!(actual.is_paused, expected.is_paused);
@@ -559,6 +574,7 @@ mod tests {
         let updated = SerializedTorrent {
             torrent_bytes: Bytes::from_static(b"bytes with the fetched piece layers"),
             trackers: HashSet::new(),
+            web_seeds: Vec::new(),
             only_files: None,
             is_paused: false,
             ..original.clone()

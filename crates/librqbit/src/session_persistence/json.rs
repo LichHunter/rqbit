@@ -191,6 +191,12 @@ impl JsonSessionPersistenceStore {
                 .iter()
                 .map(|u| u.to_string())
                 .collect(),
+            web_seeds: torrent
+                .shared()
+                .web_seeds
+                .iter()
+                .map(|u| u.to_string())
+                .collect(),
             info_hash: torrent.info_hash(),
             info_hash_v2: torrent.info_hashes().v2(),
             // we don't serialize this here, but to a file instead.

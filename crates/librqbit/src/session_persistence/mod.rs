@@ -38,6 +38,11 @@ pub struct SerializedTorrent {
     #[serde(skip)]
     torrent_bytes: Bytes,
     trackers: HashSet<String>,
+    /// All the web seeds the torrent uses: those its `.torrent` file lists and those it was
+    /// given. A magnet that has found its metadata has no file that lists any, so they are
+    /// kept here. Absent in files written before web seeds were supported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    web_seeds: Vec<String>,
     output_folder: PathBuf,
     only_files: Option<Vec<usize>>,
     is_paused: bool,
@@ -117,6 +122,8 @@ impl SerializedTorrent {
             // magnet carries them already; for a saved file they are added to the file's own
             // (the ones it lists are not repeated).
             trackers: (!trackers.is_empty()).then_some(trackers),
+            // Merged with the file's own `url-list`, without repeating what it lists.
+            web_seeds: (!self.web_seeds.is_empty()).then_some(self.web_seeds),
             ..Default::default()
         };
 
@@ -201,6 +208,7 @@ mod tests {
             info_hash_v2: None,
             torrent_bytes: Bytes::new(),
             trackers: HashSet::from(["http://tracker.example/announce".to_owned()]),
+            web_seeds: Vec::new(),
             output_folder: PathBuf::from("/downloads/x"),
             only_files: Some(vec![0, 2]),
             is_paused: false,
@@ -259,6 +267,30 @@ mod tests {
         assert_eq!(st.info_hash_v2.unwrap().as_string(), V2_HEX);
         assert_eq!(st.info_hashes(), InfoHashes::hybrid(id20(), id32()));
         assert_eq!(serde_json::to_string(&st).unwrap(), json);
+    }
+
+    #[test]
+    fn web_seeds_are_stored_and_given_back_when_the_torrent_is_restored() {
+        let st = SerializedTorrent {
+            web_seeds: vec!["http://mirror.example/files/".to_owned()],
+            ..v1_torrent()
+        };
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(
+            json.contains(r#""web_seeds":["http://mirror.example/files/"]"#),
+            "{json}"
+        );
+
+        let loaded: SerializedTorrent = serde_json::from_str(&json).unwrap();
+        let (_, opts) = loaded.into_add_torrent().unwrap();
+        assert_eq!(
+            opts.web_seeds,
+            Some(vec!["http://mirror.example/files/".to_owned()])
+        );
+
+        // Nothing stored, nothing given.
+        let (_, opts) = v1_torrent().into_add_torrent().unwrap();
+        assert_eq!(opts.web_seeds, None);
     }
 
     #[test]

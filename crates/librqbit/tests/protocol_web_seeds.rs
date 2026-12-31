@@ -13,7 +13,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use common::{LocalSession, completed};
-use librqbit::{AddTorrent, AddTorrentOptions, ListenerMode, ManagedTorrent};
+use librqbit::{
+    AddTorrent, AddTorrentOptions, ListenerMode, ManagedTorrent, Session, SessionOptions,
+    SessionPersistenceConfig, api::TorrentIdOrHash,
+};
 use librqbit_protocol_test_support::{
     content::deterministic_bytes,
     fixtures::{Bep47Entry, Bep47TorrentFixture, TorrentFixture},
@@ -94,6 +97,19 @@ async fn a_single_file_torrent_downloads_from_a_web_seed_alone() -> Result<()> {
     ensure!(
         bytes_sent_for(&requests, &[&fixture.name]) == fixture.content.len() as u64,
         "{requests:?}"
+    );
+    // The bytes are in the torrent's download counters, which the speed is made from, and in
+    // the session's.
+    let fetched = download
+        .handle
+        .stats()
+        .live
+        .context("the torrent is not live")?
+        .snapshot
+        .fetched_bytes;
+    ensure!(
+        fetched == fixture.content.len() as u64,
+        "{fetched} bytes counted"
     );
     download.session.shutdown().await?;
     return Ok(());
@@ -267,5 +283,122 @@ async fn a_web_seed_that_ignores_range_is_dropped_after_one_request() -> Result<
     fixture.verify(&std::fs::read(download.root.path().join(&fixture.name))?)?;
     ensure!(greedy.request_count() == 1, "{:?}", greedy.requests());
     download.session.shutdown().await?;
+    return Ok(());
+}
+
+fn web_seeds_of(handle: &ManagedTorrent) -> Vec<String> {
+    return handle
+        .shared()
+        .web_seeds
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+}
+
+/// Web seeds that the caller adds are used next to the ones the file lists, each once, and the
+/// ones that are not usable URLs are left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn given_web_seeds_are_added_to_the_ones_in_the_file_without_repeats() -> Result<()> {
+    let fixture = TorrentFixture::single_file("merged.bin", 36, 2 * PIECE_LENGTH, PIECE_LENGTH)?
+        .with_url_list(vec!["http://one.example/files/".to_owned()]);
+    let root = TempDir::new()?;
+    let session = LocalSession::new(root.path(), ListenerMode::TcpOnly, false).await?;
+    let handle = session
+        .add_torrent(
+            AddTorrent::from_bytes(fixture.metainfo.clone()),
+            Some(AddTorrentOptions {
+                paused: true,
+                disable_trackers: true,
+                web_seeds: Some(vec![
+                    "http://one.example/files/".to_owned(),
+                    "https://two.example/".to_owned(),
+                    "ftp://three.example/".to_owned(),
+                    "not a url".to_owned(),
+                ]),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("the torrent was not added")?;
+
+    ensure!(
+        web_seeds_of(&handle) == ["http://one.example/files/", "https://two.example/"],
+        "{:?}",
+        web_seeds_of(&handle)
+    );
+    session.shutdown().await?;
+    return Ok(());
+}
+
+/// What a torrent was given is still there after a restart, for a magnet link too, whose
+/// metadata has no web seeds of its own. Not only listed: the restarted torrent downloads from
+/// them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_seeds_survive_a_restart_and_are_used_after_it() -> Result<()> {
+    let fixture = TorrentFixture::single_file("restart.bin", 37, 6 * PIECE_LENGTH, PIECE_LENGTH)?;
+    let server = WebSeedServer::single_file(&fixture, &[]).await?;
+    let given = server.base_url(&[]);
+
+    let root = TempDir::new()?;
+    let downloads = root.path().join("downloads");
+    let persistence = root.path().join("session");
+    std::fs::create_dir_all(&downloads)?;
+    std::fs::create_dir_all(&persistence)?;
+    let start = || async {
+        let session = Session::new_with_opts(
+            downloads.clone(),
+            SessionOptions {
+                dht: None,
+                persistence: Some(SessionPersistenceConfig::Json {
+                    folder: Some(persistence.clone()),
+                }),
+                listen: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        session.wait_for_restore().await;
+        anyhow::Ok(session)
+    };
+
+    let first = start().await?;
+    let handle = first
+        .add_torrent(
+            AddTorrent::from_bytes(fixture.metainfo.clone()),
+            Some(AddTorrentOptions {
+                paused: true,
+                disable_trackers: true,
+                web_seeds: Some(vec![given.clone()]),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("the torrent was not added")?;
+    let id = handle.id();
+    ensure!(web_seeds_of(&handle) == std::slice::from_ref(&given));
+    first.stop().await;
+
+    let second = start().await?;
+    let handle = second
+        .get(TorrentIdOrHash::Id(id))
+        .context("the torrent is not listed after the restart")?;
+    ensure!(
+        web_seeds_of(&handle) == [given.clone()],
+        "after the restart: {:?}",
+        web_seeds_of(&handle)
+    );
+
+    second.unpause(&handle).await?;
+    completed(&handle).await?;
+    fixture.verify(&std::fs::read(downloads.join(&fixture.name))?)?;
+    ensure!(
+        !server.requests().is_empty(),
+        "the web seed was not asked after the restart"
+    );
+    second.stop().await;
     return Ok(());
 }

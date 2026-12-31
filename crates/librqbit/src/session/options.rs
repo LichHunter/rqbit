@@ -95,6 +95,10 @@ pub struct AddTorrentOptions {
 
     // Custom trackers
     pub trackers: Option<Vec<String>>,
+
+    /// BEP 19 web seeds (`http://` or `https://` URLs) to use in addition to the ones the
+    /// `.torrent` file lists in its `url-list`. Invalid URLs are ignored.
+    pub web_seeds: Option<Vec<String>>,
 }
 
 pub struct ListOnlyResponse {

@@ -46,6 +46,14 @@ fn parse_tracker(tracker: &[u8]) -> Option<url::Url> {
         .and_then(|tracker| url::Url::parse(tracker).ok())
 }
 
+/// The web seeds that the caller gave, as the raw entries that a `url-list` has.
+fn given_web_seeds(opts: &AddTorrentOptions) -> impl Iterator<Item = &[u8]> {
+    opts.web_seeds
+        .iter()
+        .flatten()
+        .map(|web_seed| web_seed.as_bytes())
+}
+
 /// The tracker tiers of a `.torrent`: its `announce-list`, or else its `announce`, plus the
 /// custom trackers as a tier of their own.
 fn tracker_tiers_of(
@@ -159,7 +167,8 @@ impl Session {
             info_hashes,
             tracker_tiers: vec![trackers.clone()],
             trackers,
-            web_seeds: Vec::new(),
+            // The metadata that is found later lists none: only the caller's count.
+            web_seeds: crate::web_seed::parse_web_seeds(given_web_seeds(opts)),
             metadata: None,
             name: magnet.name,
             only_files_from_magnet_so,
@@ -192,8 +201,15 @@ impl Session {
 
         let tracker_tiers = tracker_tiers_of(&torrent, opts.trackers.as_deref());
         let trackers = tracker_tiers.iter().flatten().cloned().unique().collect();
-        let web_seeds =
-            crate::web_seed::parse_web_seeds(torrent.top.url_list.iter().map(|url| url.as_ref()));
+        // The file's own web seeds, then those the caller added.
+        let web_seeds = crate::web_seed::parse_web_seeds(
+            torrent
+                .top
+                .url_list
+                .iter()
+                .map(|url| url.as_ref())
+                .chain(given_web_seeds(opts)),
+        );
 
         let (metadata, info_hashes) = torrent.into_metadata()?;
         Ok(InternalAddResult {
