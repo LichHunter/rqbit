@@ -64,6 +64,9 @@ struct OracleOptions {
     only_files: Option<Vec<usize>>,
     additional_peers: Vec<SocketAddr>,
     defer_completion_recheck: bool,
+    /// Ask for a `recheck_deferred` message when the completion recheck waits for a tracker
+    /// announce in flight (`--report-deferred-recheck`).
+    report_deferred_recheck: bool,
     scrape_only: bool,
     superseed_leecher: bool,
     dht_bootstrap: Vec<SocketAddr>,
@@ -195,6 +198,9 @@ impl Oracle {
         }
         if options.plaintext {
             command.arg("--plaintext");
+        }
+        if options.report_deferred_recheck {
+            command.arg("--report-deferred-recheck");
         }
         if options.scrape_only {
             command.arg("--scrape-only");

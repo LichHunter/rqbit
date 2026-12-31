@@ -443,6 +443,12 @@ def run(arguments, deadline):
         parameters.file_priorities = priorities
     if arguments.defer_completion_recheck and arguments.mode != "download":
         raise OracleError("--defer-completion-recheck requires --mode download")
+    if arguments.report_deferred_recheck and (
+        arguments.mode != "download" or not arguments.allow_local_trackers
+    ):
+        raise OracleError(
+            "--report-deferred-recheck requires --mode download and --allow-local-trackers"
+        )
     if arguments.superseed_leecher and (
         arguments.mode != "download"
         or arguments.transport != "tcp"
@@ -593,6 +599,7 @@ def run(arguments, deadline):
         ready = False
         completed = False
         completion_recheck_started = False
+        recheck_deferral_reported = False
         finished_reported = False
         dht_bootstrapped = False
         metadata_reported = not metadata_mode
@@ -733,6 +740,9 @@ def run(arguments, deadline):
                         checked = False
                         completion_recheck_started = True
                         handle.force_recheck()
+                    elif arguments.report_deferred_recheck and not recheck_deferral_reported:
+                        emit({"recheck_deferred": True})
+                        recheck_deferral_reported = True
                 else:
                     emit({"completed": True, **completion})
                     completed = True
@@ -843,6 +853,11 @@ def main():
         "--allow-local-trackers",
         action="store_true",
         help="opt in to HTTP/UDP torrent trackers with numeric IPv4 loopback addresses only",
+    )
+    parser.add_argument(
+        "--report-deferred-recheck",
+        action="store_true",
+        help="emit {\"recheck_deferred\": true} once when the completion recheck waits for a tracker announce in flight; requires --mode download --allow-local-trackers",
     )
     parser.add_argument(
         "--scrape-only",

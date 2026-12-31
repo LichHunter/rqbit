@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 pub const MAX_REQUEST_BYTES: usize = 16_384;
@@ -122,6 +122,8 @@ struct TrackerState {
     requests: Vec<RequestObservation>,
     announces: Vec<AnnounceObservation>,
     scrapes: Vec<ScrapeObservation>,
+    /// Answers to announces with this event wait while the flag is `true`.
+    hold: Option<(AnnounceEvent, watch::Receiver<bool>)>,
 }
 
 impl TrackerState {
@@ -139,6 +141,7 @@ impl TrackerState {
             requests: Vec::new(),
             announces: Vec::new(),
             scrapes: Vec::new(),
+            hold: None,
         });
     }
 
@@ -205,6 +208,23 @@ pub struct Phase3HttpTracker {
     address: SocketAddr,
     state: Arc<Mutex<TrackerState>>,
     task: BackgroundTask,
+}
+
+/// Answers held by [`Phase3HttpTracker::hold_responses`]; released on [`Self::release`] or drop.
+pub struct ResponseHold {
+    sender: watch::Sender<bool>,
+}
+
+impl ResponseHold {
+    pub fn release(self) {
+        drop(self);
+    }
+}
+
+impl Drop for ResponseHold {
+    fn drop(&mut self) {
+        self.sender.send_replace(false);
+    }
 }
 
 pub struct Phase3UdpTracker {
@@ -299,6 +319,16 @@ impl Phase3HttpTracker {
 
     pub fn url(&self) -> String {
         return format!("http://{}/announce", self.address);
+    }
+
+    /// Withholds the answer to every announce with `event` until the returned hold is released
+    /// or dropped. The announce is recorded when it arrives, so a test can see that the client's
+    /// request is in flight. The tracker serves one connection at a time, so everything behind a
+    /// held answer waits too.
+    pub fn hold_responses(&self, event: AnnounceEvent) -> ResponseHold {
+        let (sender, flag) = watch::channel(true);
+        self.state.lock().unwrap().hold = Some((event, flag));
+        return ResponseHold { sender };
     }
 
     pub fn set_announce_body(&self, body: Vec<u8>) -> Result<()> {
@@ -689,6 +719,7 @@ async fn serve_http(listener: TcpListener, state: Arc<Mutex<TrackerState>>) -> R
                 continue;
             }
         }
+        let mut held = None;
         let reply = {
             let mut state = state.lock().unwrap();
             ensure!(
@@ -705,6 +736,11 @@ async fn serve_http(listener: TcpListener, state: Arc<Mutex<TrackerState>>) -> R
                         )
                     });
                     let body = announce_body(&state, &observation.info_hash);
+                    held = state
+                        .hold
+                        .as_ref()
+                        .filter(|(event, _)| *event == observation.event)
+                        .map(|(_, flag)| flag.clone());
                     state.announces.push(observation);
                     (RequestKind::Announce, None, body)
                 }
@@ -741,6 +777,10 @@ async fn serve_http(listener: TcpListener, state: Arc<Mutex<TrackerState>>) -> R
                     })
             }
         };
+        if let Some(mut flag) = held {
+            // The announce is recorded; its answer waits for the test. A dropped hold releases.
+            let _ = flag.wait_for(|held| !*held).await;
+        }
         if let HttpReply::Response { status, body } = reply {
             let response = format!(
                 "HTTP/1.1 {status} Fixture\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

@@ -31,7 +31,7 @@ use librqbit_core::{
     torrent_metainfo_v2::split_torrent_file,
 };
 use librqbit_protocol_test_support::tracker_phase3::{
-    AnnounceEvent, AnnounceObservation, Phase3HttpTracker, Phase3UdpTracker,
+    AnnounceEvent, AnnounceObservation, Phase3HttpTracker, Phase3UdpTracker, ResponseHold,
 };
 use tempfile::TempDir;
 use tokio::{
@@ -69,6 +69,14 @@ impl Tracker {
             Kind::Http => Self::Http(Phase3HttpTracker::bind(LOCALHOST.into(), Vec::new()).await?),
             Kind::Udp => Self::Udp(Phase3UdpTracker::bind(LOCALHOST.into(), Vec::new()).await?),
         });
+    }
+
+    /// Withholds the answers to `completed` announces (HTTP only).
+    fn hold_completed_answers(&self) -> Result<ResponseHold> {
+        return match self {
+            Self::Http(tracker) => Ok(tracker.hold_responses(AnnounceEvent::Completed)),
+            Self::Udp(_) => anyhow::bail!("only the HTTP tracker can hold answers"),
+        };
     }
 
     fn url(&self) -> String {
@@ -309,6 +317,9 @@ struct Scenario {
     version: TorrentVersion,
     private: bool,
     rqbit_downloads: bool,
+    /// libtorrent downloads, and the tracker holds the answer to its `completed` announce until
+    /// libtorrent reports that it is waiting for it (`recheck_deferred`).
+    hold_completed: bool,
 }
 
 /// rqbit's own log of the tracker scenarios, to stderr: `RQBIT_INTEROP_TRACE=<env-filter>`, for
@@ -332,8 +343,13 @@ async fn tracker_swarm(scenario: Scenario) -> Result<()> {
         kind,
         private,
         rqbit_downloads,
+        hold_completed,
         ..
     } = scenario;
+    ensure!(
+        !hold_completed || (kind == Kind::Http && !rqbit_downloads),
+        "an answer can only be held for libtorrent downloading over HTTP"
+    );
     let version = if private {
         TorrentVersion::Hybrid
     } else {
@@ -345,6 +361,11 @@ async fn tracker_swarm(scenario: Scenario) -> Result<()> {
     tokio::fs::create_dir_all(&download_root).await?;
     let tracker = Tracker::bind(kind).await?;
     tracker.set_interval(1)?;
+    let hold = if hold_completed {
+        Some(tracker.hold_completed_answers()?)
+    } else {
+        None
+    };
     let dht = RecordingDhtRoot::start().await?;
     let made = if private {
         make_private_hybrid(&seed_root, vec![tracker.url()]).await?
@@ -376,6 +397,7 @@ async fn tracker_swarm(scenario: Scenario) -> Result<()> {
         return OracleOptions {
             allow_local_trackers: true,
             plaintext: true,
+            report_deferred_recheck: hold_completed,
             ..Default::default()
         };
     };
@@ -460,6 +482,17 @@ async fn tracker_swarm(scenario: Scenario) -> Result<()> {
     let watch = PeerWatch::start(handle.clone());
     completed(&handle).await?;
     if !rqbit_downloads {
+        if let Some(hold) = hold {
+            // libtorrent's `completed` announce is in flight and unanswered. A recheck now would
+            // make it drop the `stopped` the recheck triggers, and every announce after it: the
+            // oracle has to say that it waits, and only then does the answer go out.
+            let deferred = oracle.message().await?;
+            ensure!(
+                deferred["recheck_deferred"] == true,
+                "libtorrent rechecked with its `completed` announce unanswered: {deferred}"
+            );
+            hold.release();
+        }
         let result = oracle.message().await?;
         ensure!(result["completed"] == true, "libtorrent failed: {result}");
     }
@@ -674,6 +707,7 @@ macro_rules! tracker_tests {
                     version: TorrentVersion::$version,
                     private: $private,
                     rqbit_downloads: $down,
+                    hold_completed: false,
                 })
                 .await;
             }
@@ -694,4 +728,21 @@ tracker_tests! {
     http_private_hybrid_libtorrent_downloads_from_rqbit: Http, Hybrid, true, false;
     udp_private_hybrid_rqbit_downloads_from_libtorrent: Udp, Hybrid, true, true;
     udp_private_hybrid_libtorrent_downloads_from_rqbit: Udp, Hybrid, true, false;
+}
+
+/// libtorrent downloads over HTTP and the answer to its `completed` announce is late. Its own
+/// recheck right after completion used to meet that announce in flight, which made it drop the
+/// `stopped` of the recheck and every announce after, down to the final one. The oracle now waits
+/// for the answer; the scenario ends by checking that libtorrent said `stopped` under every id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_hybrid_libtorrent_downloads_from_rqbit_with_its_completed_answer_held() -> Result<()>
+{
+    return tracker_swarm(Scenario {
+        kind: Kind::Http,
+        version: TorrentVersion::Hybrid,
+        private: false,
+        rqbit_downloads: false,
+        hold_completed: true,
+    })
+    .await;
 }
