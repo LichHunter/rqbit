@@ -640,6 +640,24 @@ impl Handshake {
         }
     }
 
+    /// Whether `b`, the first bytes of a stream (any number of them, even none), can still be
+    /// the start of a handshake: the length byte and as much of the protocol string as there is
+    /// are right. It says no at the first byte that is wrong, so that a stream that is not a
+    /// handshake (an encrypted one, say) is known to be one before 68 bytes have come.
+    pub fn check_prefix(b: &[u8]) -> Result<(), MessageDeserializeError> {
+        if let Some(&length) = b.first()
+            && length as usize != PSTR_BT1.len()
+        {
+            return Err(MessageDeserializeError::HandshakePstrWrongLength(length));
+        }
+        let known = b.get(1..).unwrap_or_default();
+        let known = &known[..known.len().min(PSTR_BT1.len())];
+        if known != &PSTR_BT1.as_bytes()[..known.len()] {
+            return Err(MessageDeserializeError::HandshakePstrWrongContent);
+        }
+        Ok(())
+    }
+
     pub fn deserialize(b: &[u8]) -> Result<(Handshake, usize), MessageDeserializeError> {
         const LEN: usize = 1 + PSTR_BT1.len() + 8 + 20 + 20;
         if b.len() < LEN {
@@ -719,6 +737,73 @@ impl Handshake {
         buf[28..48].copy_from_slice(&self.info_hash.0);
         buf[48..68].copy_from_slice(&self.peer_id.0);
         68
+    }
+}
+
+#[cfg(test)]
+mod handshake_prefix_tests {
+    use super::*;
+
+    fn handshake_bytes() -> [u8; 68] {
+        let mut bytes = [0; 68];
+        let handshake = Handshake::new(Id20::new([1; 20]), Id20::new([2; 20]));
+        assert_eq!(handshake.serialize_unchecked_len(&mut bytes), 68);
+        bytes
+    }
+
+    /// Every prefix of a real handshake, from nothing to all of it, can still be one.
+    #[test]
+    fn every_prefix_of_a_handshake_is_a_possible_handshake() {
+        let bytes = handshake_bytes();
+        for len in 0..=bytes.len() {
+            assert!(
+                Handshake::check_prefix(&bytes[..len]).is_ok(),
+                "a prefix of {len} bytes was refused"
+            );
+        }
+    }
+
+    /// A wrong first byte, or a wrong byte of the protocol string, is known at once, however
+    /// few bytes there are.
+    #[test]
+    fn a_wrong_start_is_known_from_the_first_wrong_byte() {
+        assert!(matches!(
+            Handshake::check_prefix(&[0x12]),
+            Err(MessageDeserializeError::HandshakePstrWrongLength(0x12))
+        ));
+        assert!(matches!(
+            Handshake::check_prefix(&[0]),
+            Err(MessageDeserializeError::HandshakePstrWrongLength(0))
+        ));
+        let mut bytes = handshake_bytes();
+        for index in 1..20 {
+            let mut changed = bytes;
+            changed[index] ^= 0x01;
+            assert!(
+                matches!(
+                    Handshake::check_prefix(&changed[..=index]),
+                    Err(MessageDeserializeError::HandshakePstrWrongContent)
+                ),
+                "a wrong byte at {index} was not noticed"
+            );
+            // The bytes before it are fine.
+            assert!(Handshake::check_prefix(&changed[..index]).is_ok());
+        }
+        // What follows the protocol string is not looked at: it is any reserved bits, info
+        // hash and peer id.
+        bytes[20..].fill(0xff);
+        assert!(Handshake::check_prefix(&bytes).is_ok());
+    }
+
+    /// An MSE key exchange starts with 96 bytes of a Diffie-Hellman key: the first byte is
+    /// not 19 in all but about 1 in 256 of them, and a key that starts with 19 goes on with
+    /// bytes that are not the protocol string.
+    #[test]
+    fn the_start_of_an_mse_key_is_not_a_handshake() {
+        let mut key = [0xA5u8; 96];
+        assert!(Handshake::check_prefix(&key).is_err());
+        key[0] = 19;
+        assert!(Handshake::check_prefix(&key).is_err());
     }
 }
 

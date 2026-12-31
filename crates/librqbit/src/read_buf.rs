@@ -118,26 +118,44 @@ impl ReadBuf {
         }
     }
 
-    // Read the BT handshake.
-    // This MUST be run as the first operation on the buffer.
+    /// Read the BT handshake.
+    /// This MUST be run as the first operation on the buffer.
+    ///
+    /// The handshake may come in as many reads as the network makes of it: reading goes on until
+    /// all 68 bytes are there, and the bytes that follow it in the same reads stay in the buffer.
+    /// The whole wait is bounded by `timeout`. A stream that is not a handshake is refused at the
+    /// first byte that shows it, without waiting for the rest (see [`Handshake::check_prefix`]).
     pub async fn read_handshake(
         &mut self,
         conn: &mut BoxAsyncReadVectored,
         timeout: Duration,
     ) -> Result<Handshake> {
-        self.len = with_timeout(
-            "reading",
-            timeout,
-            conn.read(&mut *self.buf).map_err(Error::ReadHandshake),
-        )
-        .await?;
-        if self.len == 0 {
-            return Err(Error::PeerDisconnectedReadingHandshake);
-        }
-        let (h, size) =
-            Handshake::deserialize(&self.buf[..self.len]).map_err(Error::DeserializeHandshake)?;
-        self.advance(size);
-        Ok(h)
+        with_timeout("reading", timeout, async {
+            self.start = 0;
+            self.len = 0;
+            loop {
+                let read = conn
+                    .read(&mut self.buf[self.len..])
+                    .map_err(Error::ReadHandshake)
+                    .await?;
+                if read == 0 {
+                    return Err(Error::PeerDisconnectedReadingHandshake);
+                }
+                self.len += read;
+                match Handshake::deserialize(&self.buf[..self.len]) {
+                    Ok((handshake, size)) => {
+                        self.advance(size);
+                        return Ok(handshake);
+                    }
+                    Err(MessageDeserializeError::NotEnoughData(..)) => {
+                        Handshake::check_prefix(&self.buf[..self.len])
+                            .map_err(Error::DeserializeHandshake)?;
+                    }
+                    Err(error) => return Err(Error::DeserializeHandshake(error)),
+                }
+            }
+        })
+        .await
     }
 
     fn is_contiguous(&self) -> bool {
@@ -496,6 +514,164 @@ mod tests {
         };
 
         tokio::join!(reader, writer);
+    }
+
+    /// A stream that gives `step` bytes of `data` per read, then `end`.
+    struct Dribble {
+        data: Vec<u8>,
+        at: usize,
+        step: usize,
+        end: End,
+    }
+
+    enum End {
+        /// The end of the stream.
+        Eof,
+        /// Nothing more, ever, and no end either.
+        Silence,
+    }
+
+    impl AsyncRead for Dribble {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let left = this.data.len() - this.at;
+            if left == 0 {
+                return match this.end {
+                    End::Eof => Poll::Ready(Ok(())),
+                    End::Silence => Poll::Pending,
+                };
+            }
+            let n = this.step.min(left).min(buf.remaining());
+            buf.put_slice(&this.data[this.at..this.at + n]);
+            this.at += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn dribble(data: Vec<u8>, step: usize, end: End) -> BoxAsyncReadVectored {
+        use crate::vectored_traits::AsyncReadVectoredIntoCompat;
+        Box::new(
+            Dribble {
+                data,
+                at: 0,
+                step,
+                end,
+            }
+            .into_vectored_compat(),
+        )
+    }
+
+    fn handshake() -> (peer_binary_protocol::Handshake, Vec<u8>) {
+        use librqbit_core::hash_id::Id20;
+        let handshake =
+            peer_binary_protocol::Handshake::new(Id20::new([7; 20]), Id20::new([9; 20]))
+                .with_fast(true);
+        let mut bytes = vec![0u8; 68];
+        assert_eq!(handshake.serialize_unchecked_len(&mut bytes), 68);
+        (handshake, bytes)
+    }
+
+    const READ: Duration = Duration::from_secs(2);
+
+    /// However the network cuts the handshake, it is the same handshake.
+    #[tokio::test]
+    async fn a_handshake_that_arrives_in_pieces_is_read() {
+        let (expected, bytes) = handshake();
+        for step in [1, 2, 7, 19, 20, 21, 48, 67, 68, 1000] {
+            let mut conn = dribble(bytes.clone(), step, End::Silence);
+            let got = ReadBuf::new()
+                .read_handshake(&mut conn, READ)
+                .await
+                .unwrap_or_else(|e| panic!("{step} bytes per read: {e:#}"));
+            assert_eq!(got, expected, "{step} bytes per read");
+        }
+    }
+
+    /// What comes after the handshake in the same reads is not lost.
+    #[tokio::test]
+    async fn the_bytes_after_a_handshake_stay_in_the_buffer() {
+        let (expected, mut bytes) = handshake();
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+        for step in [1, 5, 69, 70, 1000] {
+            let mut conn = dribble(bytes.clone(), step, End::Eof);
+            let mut rb = ReadBuf::new();
+            assert_eq!(
+                rb.read_handshake(&mut conn, READ).await.unwrap(),
+                expected,
+                "{step} bytes per read"
+            );
+            let message = rb.read_message(&mut conn, READ).await.unwrap();
+            assert!(
+                matches!(message, Message::KeepAlive),
+                "{step} bytes per read: {message:?}"
+            );
+        }
+    }
+
+    /// A peer that goes away in the middle of its handshake is a disconnect, not a handshake
+    /// that is not valid.
+    #[tokio::test]
+    async fn a_stream_that_ends_inside_a_handshake_is_a_disconnect() {
+        let (_, bytes) = handshake();
+        for cut in [0, 1, 19, 20, 67] {
+            let mut conn = dribble(bytes[..cut].to_vec(), 5, End::Eof);
+            let error = ReadBuf::new()
+                .read_handshake(&mut conn, READ)
+                .await
+                .expect_err("a cut handshake was accepted");
+            assert!(
+                matches!(error, crate::Error::PeerDisconnectedReadingHandshake),
+                "cut at {cut}: {error:#}"
+            );
+        }
+    }
+
+    /// A stream that does not start like a handshake is refused when the byte that shows it
+    /// arrives, without waiting for 68 bytes that may never come: the listener tells an
+    /// obfuscated stream from a plain one with this.
+    #[tokio::test]
+    async fn a_stream_that_does_not_start_like_a_handshake_is_refused_at_once() {
+        let (_, good) = handshake();
+        let mut wrong_length = good.clone();
+        wrong_length[0] = 20;
+        let mut wrong_text = good.clone();
+        wrong_text[10] ^= 1;
+        for (name, bytes) in [("length", wrong_length), ("text", wrong_text)] {
+            // Up to the wrong byte and nothing after it: no end of stream either.
+            let end = if name == "length" { 1 } else { 11 };
+            let mut conn = dribble(bytes[..end].to_vec(), 3, End::Silence);
+            let error = ReadBuf::new()
+                .read_handshake(&mut conn, READ)
+                .await
+                .expect_err("a wrong handshake was accepted");
+            // Not "not enough data": the wrong byte itself is the reason.
+            assert!(
+                matches!(
+                    error,
+                    crate::Error::DeserializeHandshake(
+                        peer_binary_protocol::MessageDeserializeError::HandshakePstrWrongLength(_)
+                            | peer_binary_protocol::MessageDeserializeError::HandshakePstrWrongContent
+                    )
+                ),
+                "wrong {name}: {error:#}"
+            );
+        }
+    }
+
+    /// A handshake that stops short and stays silent times out.
+    #[tokio::test]
+    async fn a_handshake_that_stops_short_and_stays_silent_times_out() {
+        let (_, bytes) = handshake();
+        let mut conn = dribble(bytes[..30].to_vec(), 4, End::Silence);
+        let error = ReadBuf::new()
+            .read_handshake(&mut conn, Duration::from_millis(50))
+            .await
+            .expect_err("a short handshake was accepted");
+        assert!(matches!(error, crate::Error::Timeout(_)), "{error:#}");
     }
 
     /// A test to prove that unsafe usage in read_buf is not UB.
