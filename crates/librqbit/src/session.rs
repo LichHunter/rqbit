@@ -42,8 +42,11 @@ use futures::future::BoxFuture;
 use librqbit_core::spawn_utils::spawn_with_cancel;
 use librqbit_lsd::LocalServiceDiscovery;
 use parking_lot::RwLock;
-use tokio_util::sync::{CancellationToken, DropGuard};
-use tracing::debug;
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::TaskTracker,
+};
+use tracing::{Instrument, debug};
 use tracker_comms::{
     ScrapeResponse, TrackerClient, TrackerControl, TrackerDnsResolver, TrackerExternalAddress,
 };
@@ -101,6 +104,10 @@ pub struct Session {
     // Lifecycle management
     cancellation_token: CancellationToken,
     _cancellation_token_drop_guard: DropGuard,
+    /// Work that must run to the end even when the session is stopped, such as writing
+    /// persistent state: unlike the tasks `spawn` starts, the cancellation token does not drop
+    /// it, and `stop` waits for it.
+    must_finish: TaskTracker,
 
     // Runtime settings
     output_folder: PathBuf,
@@ -177,11 +184,35 @@ impl Session {
         spawn_with_cancel(span, name, self.cancellation_token.clone(), fut);
     }
 
+    /// Spawn a task that the session's cancellation does not drop: `stop` waits for it.
+    ///
+    /// For work that would leave things half done if it were cut short, like saving state.
+    #[track_caller]
+    pub(crate) fn spawn_must_finish(
+        &self,
+        span: tracing::Span,
+        name: impl Into<Cow<'static, str>>,
+        fut: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) {
+        let name = name.into();
+        self.must_finish.spawn(
+            async move {
+                if let Err(e) = fut.await {
+                    tracing::error!("{name} finished with error: {e:#}");
+                }
+            }
+            .instrument(span),
+        );
+    }
+
     pub(crate) fn rs(&self) -> Option<tracing::Id> {
         self.root_span.as_ref().and_then(|s| s.id())
     }
 
     /// Stop the session and all managed tasks.
+    ///
+    /// Returns once the work that must not be cut short, such as writing persistent state, has
+    /// finished.
     pub async fn stop(&self) {
         let controls: Vec<_> = self
             .tracker_controls
@@ -203,6 +234,8 @@ impl Session {
             }
         }
         self.cancellation_token.cancel();
+        self.must_finish.close();
+        self.must_finish.wait().await;
     }
 
     /// Run a callback given the currently managed torrents.

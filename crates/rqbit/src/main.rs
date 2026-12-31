@@ -853,7 +853,10 @@ async fn run_server(
     )
     .await?;
 
-    http_api_fut.await
+    let result = http_api_fut.await;
+    // Let the session finish writing its state before the runtime goes away.
+    session.stop().await;
+    result
 }
 
 /// The "download" and "share" subcommands are ephemeral, so they disable all persistence.

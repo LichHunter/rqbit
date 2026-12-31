@@ -1442,6 +1442,25 @@ async fn hybrid_libtorrent_downloads_selected_files_from_rqbit() -> Result<()> {
 // Scenario 5: restart from persistence
 // -------------------------------------------------------------------------------------------
 
+/// Every file in `folder` with its size, and the text of `session.json`, for failure messages.
+fn describe_folder(folder: &Path) -> String {
+    let mut files: Vec<String> = std::fs::read_dir(folder)
+        .map(|entries| {
+            return entries
+                .flatten()
+                .map(|entry| {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    return format!("{} ({size} bytes)", entry.file_name().to_string_lossy());
+                })
+                .collect();
+        })
+        .unwrap_or_default();
+    files.sort();
+    let session = std::fs::read_to_string(folder.join("session.json"))
+        .unwrap_or_else(|error| format!("<unreadable: {error}>"));
+    return format!("{files:?}; session.json: {session}");
+}
+
 /// rqbit resolves a `btmh` magnet from libtorrent, restarts with libtorrent gone, rechecks what
 /// it has (the piece layers are persisted, not refetched), and then serves a fresh libtorrent
 /// that knows only the hashes.
@@ -1473,32 +1492,23 @@ async fn restart_from_persistence(version: TorrentVersion) -> Result<()> {
         completed(&handle).await?;
         assert_rqbit_view(&handle, &made, version)?;
         verify_dataset(&download_root, None)?;
-        wait_until("the torrent to be persisted", || {
-            std::fs::read_dir(persistence.path())
-                .map(|entries| {
-                    return entries
-                        .flatten()
-                        .any(|e| return e.path().extension().is_some_and(|ext| ext == "torrent"));
-                })
-                .unwrap_or(false)
-        })
-        .await?;
+        // `stop` returns once the session has written everything it was writing, the torrent
+        // file with the piece layers included: nothing else to wait for.
         session.stop().await;
     }
     seed.shutdown().await?;
 
     // libtorrent is gone: whatever completes now completes from disk and the saved metadata.
     let session = persistent_session(&download_root, persistence.path()).await?;
-    let handle = timeout(DEADLINE, async {
-        loop {
-            if let Some(handle) = session.with_torrents(|t| t.map(|(_, t)| t.clone()).next()) {
-                return handle;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .context("the torrent was not restored")?;
+    // The session restores its torrents before it is returned.
+    let handle = session
+        .with_torrents(|t| t.map(|(_, t)| t.clone()).next())
+        .with_context(|| {
+            format!(
+                "the torrent was not restored; persistence folder: {}",
+                describe_folder(persistence.path())
+            )
+        })?;
     completed(&handle).await?;
     assert_rqbit_view(&handle, &made, version)?;
     verify_dataset(&download_root, None)?;

@@ -12,7 +12,7 @@ use librqbit_core::{crate_version, peer_id::generate_azereus_style};
 use librqbit_lsd::{LocalServiceDiscovery, LocalServiceDiscoveryOptions};
 use librqbit_utp::BindDevice;
 use parking_lot::RwLock;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{Instrument, debug_span, error, info, warn};
 use tracker_comms::{TrackerClient, TrackerDnsResolver, TrackerRoute, UdpTrackerClient};
 
@@ -138,6 +138,7 @@ async fn start_dht(
 async fn persistence_factory(
     opts: &SessionOptions,
     spawner: BlockingSpawner,
+    must_finish: TaskTracker,
 ) -> anyhow::Result<(
     Option<Arc<dyn SessionPersistenceStore>>,
     Arc<dyn BitVFactory>,
@@ -160,7 +161,7 @@ async fn persistence_factory(
             };
 
             let s = Arc::new(
-                JsonSessionPersistenceStore::new(folder, spawner)
+                JsonSessionPersistenceStore::new(folder, spawner, must_finish)
                     .await
                     .context("error initializing JsonSessionPersistenceStore")?,
             );
@@ -397,9 +398,11 @@ impl Session {
             opts.runtime_worker_threads
                 .unwrap_or(DEFAULT_BLOCKING_THREADS_IF_NOT_SET),
         );
-        let (persistence, bitv_factory) = persistence_factory(&opts, spawner.clone())
-            .await
-            .context("error initializing session persistence store")?;
+        let must_finish = TaskTracker::new();
+        let (persistence, bitv_factory) =
+            persistence_factory(&opts, spawner.clone(), must_finish.clone())
+                .await
+                .context("error initializing session persistence store")?;
 
         let proxy_config =
             parse_proxy_config(opts.connect.as_ref().and_then(|s| s.proxy_url.as_ref()))?;
@@ -445,6 +448,7 @@ impl Session {
             db: RwLock::new(Default::default()),
             _cancellation_token_drop_guard: token.clone().drop_guard(),
             cancellation_token: token,
+            must_finish,
             announce_port: network.listen.as_ref().and_then(|l| l.announce_port),
             listen_addr: network.listen.as_ref().map(|l| l.addr),
             default_storage_factory: opts.default_storage_factory,

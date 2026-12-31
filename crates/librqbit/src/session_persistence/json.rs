@@ -1,4 +1,8 @@
-use std::{any::TypeId, collections::HashMap, path::PathBuf};
+use std::{
+    any::TypeId,
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     api::TorrentIdOrHash,
@@ -16,10 +20,52 @@ use futures::{StreamExt, stream::BoxStream};
 use itertools::Itertools;
 use librqbit_core::Id20;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::io::Write;
+use tokio::io::AsyncReadExt;
+use tokio_util::task::TaskTracker;
 use tracing::{debug, trace, warn};
 
 use super::{SerializedTorrent, SessionPersistenceStore};
+
+/// Writes `contents` to `path` so that `path` holds either what it held before or all of
+/// `contents`, never a part of it, whatever happens to the caller meanwhile.
+///
+/// The whole write is one blocking task on `tasks`, so dropping the returned future (the
+/// session stopping) cannot cut it between two steps, and `TaskTracker::wait` waits for it. The
+/// bytes go to a sibling `.tmp` file that is renamed over `path` once written, so a crash cannot
+/// leave a partial file either. Writing in place (open with truncate, then write) leaves an
+/// empty file when interrupted between the two, which a restart reads as "no torrent bytes".
+async fn write_atomically(
+    tasks: &TaskTracker,
+    path: PathBuf,
+    contents: impl AsRef<[u8]> + Send + 'static,
+) -> anyhow::Result<()> {
+    tasks
+        .spawn_blocking(move || write_atomically_blocking(&path, contents.as_ref()))
+        .await
+        .context("the write task did not finish")?
+}
+
+fn write_atomically_blocking(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    let mut tmp_path = path.as_os_str().to_owned();
+    tmp_path.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_path);
+    let result = (|| {
+        let mut tmp = std::fs::File::create(&tmp_path)
+            .with_context(|| format!("error creating {tmp_path:?}"))?;
+        tmp.write_all(contents)
+            .with_context(|| format!("error writing {tmp_path:?}"))?;
+        tmp.sync_all()
+            .with_context(|| format!("error syncing {tmp_path:?}"))?;
+        drop(tmp);
+        std::fs::rename(&tmp_path, path)
+            .with_context(|| format!("error renaming {tmp_path:?} to {path:?}"))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
+}
 
 #[derive(Serialize, Deserialize, Default)]
 struct SerializedSessionDatabase {
@@ -31,6 +77,8 @@ pub struct JsonSessionPersistenceStore {
     db_filename: PathBuf,
     db_content: tokio::sync::RwLock<SerializedSessionDatabase>,
     spawner: BlockingSpawner,
+    /// Where the writes run: the session waits for them when it stops.
+    tasks: TaskTracker,
 }
 
 impl std::fmt::Debug for JsonSessionPersistenceStore {
@@ -40,7 +88,11 @@ impl std::fmt::Debug for JsonSessionPersistenceStore {
 }
 
 impl JsonSessionPersistenceStore {
-    pub async fn new(output_folder: PathBuf, spawner: BlockingSpawner) -> anyhow::Result<Self> {
+    pub async fn new(
+        output_folder: PathBuf,
+        spawner: BlockingSpawner,
+        tasks: TaskTracker,
+    ) -> anyhow::Result<Self> {
         let db_filename = output_folder.join("session.json");
         tokio::fs::create_dir_all(&output_folder)
             .await
@@ -67,6 +119,7 @@ impl JsonSessionPersistenceStore {
             output_folder,
             db_content: tokio::sync::RwLock::new(db),
             spawner,
+            tasks,
         })
     }
 
@@ -98,28 +151,13 @@ impl JsonSessionPersistenceStore {
     async fn flush(&self) -> anyhow::Result<()> {
         // we don't need the write lock technically, but we need to stop concurrent modifications
         let db_content = self.db_content.write().await;
-        let tmp_filename = format!("{}.tmp", self.db_filename.to_str().unwrap());
-        let mut tmp = tokio::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp_filename)
-            .await
-            .with_context(|| format!("error opening {tmp_filename:?}"))?;
-        trace!(?tmp_filename, "opened temp file");
-
         let mut buf = Vec::new();
         serde_json::to_writer(&mut buf, &*db_content).context("error serializing")?;
+        trace!(filename=?self.db_filename, "serialized DB as JSON");
 
-        trace!(?tmp_filename, "serialized DB as JSON");
-        tmp.write_all(&buf)
+        write_atomically(&self.tasks, self.db_filename.clone(), buf)
             .await
-            .with_context(|| format!("error writing {tmp_filename:?}"))?;
-        trace!(?tmp_filename, "wrote to temp file");
-
-        tokio::fs::rename(&tmp_filename, &self.db_filename)
-            .await
-            .context("error renaming persistence file")?;
+            .context("error writing the session database")?;
         trace!(filename=?self.db_filename, "wrote persistence");
         Ok(())
     }
@@ -171,21 +209,10 @@ impl JsonSessionPersistenceStore {
 
         if write_torrent_file && !torrent_bytes.is_empty() {
             let torrent_bytes_file = self.torrent_bytes_filename(&torrent.info_hash());
-            match tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&torrent_bytes_file)
-                .await
+            if let Err(e) =
+                write_atomically(&self.tasks, torrent_bytes_file.clone(), torrent_bytes).await
             {
-                Ok(mut f) => {
-                    if let Err(e) = f.write_all(&torrent_bytes).await {
-                        warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
-                    }
-                }
-                Err(e) => {
-                    warn!(error=?e, file=?torrent_bytes_file, "error opening torrent bytes file")
-                }
+                warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
             }
         }
 
@@ -229,20 +256,9 @@ impl BitVFactory for JsonSessionPersistenceStore {
     ) -> anyhow::Result<Box<dyn BitV>> {
         let h = self.to_hash(id).await?;
         let filename = self.bitv_filename(&h);
-        let tmp_filename = format!("{}.tmp", filename.to_str().context("bug")?);
-        let mut dst = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_filename)
+        write_atomically(&self.tasks, filename.clone(), b.as_raw_slice().to_vec())
             .await
-            .with_context(|| format!("error opening {filename:?}"))?;
-        tokio::io::copy(&mut b.as_raw_slice(), &mut dst)
-            .await
-            .context("error writing bitslice to {filename:?}")?;
-        tokio::fs::rename(&tmp_filename, &filename)
-            .await
-            .with_context(|| format!("error renaming {tmp_filename:?} to {filename:?}"))?;
+            .with_context(|| format!("error writing the bitfield to {filename:?}"))?;
         trace!(?filename, "stored initial check bitfield");
         Ok(DiskBackedBitV::new(filename.clone(), self.spawner.clone())
             .await
@@ -343,5 +359,72 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
         torrent: &ManagedTorrentHandle,
     ) -> anyhow::Result<()> {
         self.update_db(id, torrent, false).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio_util::task::TaskTracker;
+
+    use super::write_atomically;
+
+    #[tokio::test]
+    async fn writes_the_contents_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = TaskTracker::new();
+        let path = dir.path().join("a.torrent");
+        write_atomically(&tasks, path.clone(), b"contents")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"contents");
+        assert!(!dir.path().join("a.torrent.tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn replaces_existing_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = TaskTracker::new();
+        let path = dir.path().join("a.torrent");
+        std::fs::write(&path, b"old").unwrap();
+        write_atomically(&tasks, path.clone(), b"new contents")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new contents");
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_keeps_the_previous_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = TaskTracker::new();
+        let path = dir.path().join("a.torrent");
+        std::fs::write(&path, b"old").unwrap();
+        // A directory where the temp file must go makes the write fail.
+        std::fs::create_dir(dir.path().join("a.torrent.tmp")).unwrap();
+        write_atomically(&tasks, path.clone(), b"new contents")
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    }
+
+    /// The future of a write is dropped when the session is cancelled. The write must still be
+    /// carried out, whole, and the tracker must wait for it: the file is never left empty or
+    /// partial, which writing in several async steps (open with truncate, then write) allowed.
+    #[tokio::test]
+    async fn a_dropped_write_still_finishes_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = TaskTracker::new();
+        let path = dir.path().join("a.torrent");
+        std::fs::write(&path, vec![1u8; 1000]).unwrap();
+        let new = vec![2u8; 256 * 1024];
+
+        let mut write = Box::pin(write_atomically(&tasks, path.clone(), new.clone()));
+        // The first poll hands the write to the tracker; the drop is after that.
+        let _ = futures::poll!(write.as_mut());
+        drop(write);
+
+        tasks.close();
+        tasks.wait().await;
+        assert_eq!(std::fs::read(&path).unwrap(), new);
+        assert!(!dir.path().join("a.torrent.tmp").exists());
     }
 }

@@ -1033,13 +1033,17 @@ impl TorrentStateLive {
     /// persisted and a restart does not fetch them again.
     fn spawn_layers_finalization(self: &Arc<Self>) {
         let state = self.clone();
-        self.spawn(
+        let Some(session) = self.shared.session.upgrade() else {
+            return;
+        };
+        // Not a torrent task: stopping or pausing the torrent must not cut the saving short.
+        // `Session::stop` waits for it.
+        let task_session = session.clone();
+        session.spawn_must_finish(
             tracing::debug_span!(parent: self.shared.span.clone(), "layers_finalization"),
             format!("[{}]layers_finalization", self.shared.id),
             async move {
-                let Some(session) = state.shared.session.upgrade() else {
-                    return Ok(());
-                };
+                let session = task_session;
                 let Some(handle) = session.get(TorrentIdOrHash::Id(state.shared.id)) else {
                     return Ok(());
                 };
