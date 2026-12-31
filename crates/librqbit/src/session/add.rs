@@ -28,6 +28,8 @@ pub(super) struct InternalAddResult {
     pub metadata: Option<TorrentMetadata>,
     pub trackers: Vec<url::Url>,
     pub tracker_tiers: Vec<Vec<url::Url>>,
+    /// BEP 19 web seeds: the `url-list` of a `.torrent`.
+    pub web_seeds: Vec<url::Url>,
     pub name: Option<String>,
     /// `opts.only_files` came from the magnet link's `so` (BEP 53), see
     /// [`super::magnet::magnet_select_only_to_file_indices`].
@@ -157,6 +159,7 @@ impl Session {
             info_hashes,
             tracker_tiers: vec![trackers.clone()],
             trackers,
+            web_seeds: Vec::new(),
             metadata: None,
             name: magnet.name,
             only_files_from_magnet_so,
@@ -189,6 +192,8 @@ impl Session {
 
         let tracker_tiers = tracker_tiers_of(&torrent, opts.trackers.as_deref());
         let trackers = tracker_tiers.iter().flatten().cloned().unique().collect();
+        let web_seeds =
+            crate::web_seed::parse_web_seeds(torrent.top.url_list.iter().map(|url| url.as_ref()));
 
         let (metadata, info_hashes) = torrent.into_metadata()?;
         Ok(InternalAddResult {
@@ -196,6 +201,7 @@ impl Session {
             metadata: Some(metadata),
             trackers,
             tracker_tiers,
+            web_seeds,
             name: None,
             only_files_from_magnet_so: false,
         })

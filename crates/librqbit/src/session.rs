@@ -96,6 +96,7 @@ pub struct Session {
     // Resolver for hostnames in magnet `x.pe`; None means the OS resolver (no bind device).
     peer_dns_resolver: Option<TrackerDnsResolver>,
     reqwest_client: reqwest::Client,
+    web_seed_client: reqwest::Client,
     tracker_client: TrackerClient,
     tracker_external_addresses: RwLock<Vec<TrackerExternalAddress>>,
     local_addresses: LocalAddressTracker,
@@ -207,6 +208,11 @@ impl Session {
             }
             .instrument(span),
         );
+    }
+
+    /// The HTTP client for web seeds.
+    pub(crate) fn web_seed_client(&self) -> &reqwest::Client {
+        &self.web_seed_client
     }
 
     pub(crate) fn rs(&self) -> Option<tracing::Id> {

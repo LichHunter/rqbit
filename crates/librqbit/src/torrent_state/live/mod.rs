@@ -62,6 +62,7 @@ pub mod stats;
 mod superseed;
 mod swarm_peers;
 mod upload;
+mod web_seed;
 
 use std::{
     borrow::Cow,

@@ -218,6 +218,35 @@ impl HttpClientFactory {
     }
 
     fn build(&self, source: Option<IpAddr>) -> anyhow::Result<reqwest::Client> {
+        self.builder(source)?
+            .build()
+            .context("error building HTTP(S) client")
+    }
+
+    /// The client for web seeds (BEP 19): the same proxy, device and resolver, and redirects
+    /// that are followed a few times and never from https down to http.
+    fn build_web_seed_client(&self) -> anyhow::Result<reqwest::Client> {
+        const MAX_REDIRECTS: usize = 5;
+        self.builder(None)?
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= MAX_REDIRECTS {
+                    return attempt.error("too many redirects");
+                }
+                let downgrade = attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|from| from.scheme() == "https")
+                    && attempt.url().scheme() != "https";
+                if downgrade {
+                    return attempt.error("redirect from https to http");
+                }
+                attempt.follow()
+            }))
+            .build()
+            .context("error building the web seed HTTP(S) client")
+    }
+
+    fn builder(&self, source: Option<IpAddr>) -> anyhow::Result<reqwest::ClientBuilder> {
         let builder = if let Some(proxy_url) = self.proxy_url.as_ref() {
             let proxy =
                 reqwest::Proxy::all(proxy_url).context("error creating socks5 proxy for HTTP")?;
@@ -238,10 +267,7 @@ impl HttpClientFactory {
         } else {
             builder
         };
-        return builder
-            .user_agent(&self.user_agent)
-            .build()
-            .context("error building HTTP(S) client");
+        return Ok(builder.user_agent(&self.user_agent));
     }
 }
 
@@ -454,6 +480,7 @@ impl Session {
             listen_addr: network.listen.as_ref().map(|l| l.addr),
             default_storage_factory: opts.default_storage_factory,
             reqwest_client,
+            web_seed_client: http.build_web_seed_client()?,
             connector: stream_connector,
             peer_dns_resolver,
             root_span: opts.root_span,

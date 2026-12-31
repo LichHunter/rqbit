@@ -14,7 +14,7 @@ use crate::{
     piece_tracker::{AcquireRequest, AcquireResult},
 };
 
-use super::{PeerHandler, TorrentStateLocked};
+use super::{PeerHandler, TorrentStateLive, TorrentStateLocked};
 
 /// What happened to one chunk of a piece the requester went through.
 enum ChunkRequest {
@@ -373,18 +373,7 @@ impl PeerHandler {
     }
 
     async fn wait_for_download_ratelimits(&self, length: u32) -> crate::Result<()> {
-        self.state
-            .ratelimits
-            .prepare_for_download(NonZeroU32::new(length).unwrap())
-            .await?;
-
-        if let Some(session) = self.state.torrent().session.upgrade() {
-            session
-                .ratelimits
-                .prepare_for_download(NonZeroU32::new(length).unwrap())
-                .await?;
-        }
-        Ok(())
+        self.state.wait_for_download_ratelimits(length).await
     }
 
     fn requested_inflight_count(&self) -> Option<usize> {
@@ -437,5 +426,23 @@ impl PeerHandler {
         if let Some(notify) = self.request_slots_changed() {
             notify.notify_waiters();
         }
+    }
+}
+
+impl TorrentStateLive {
+    /// Waits until `length` more bytes may be downloaded, under the limits of the torrent and
+    /// of the session. `length` is at most one chunk.
+    pub(super) async fn wait_for_download_ratelimits(&self, length: u32) -> crate::Result<()> {
+        self.ratelimits
+            .prepare_for_download(NonZeroU32::new(length).unwrap())
+            .await?;
+
+        if let Some(session) = self.torrent().session.upgrade() {
+            session
+                .ratelimits
+                .prepare_for_download(NonZeroU32::new(length).unwrap())
+                .await?;
+        }
+        Ok(())
     }
 }

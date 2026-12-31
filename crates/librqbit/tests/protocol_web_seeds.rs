@@ -1,0 +1,190 @@
+#![allow(clippy::needless_return)]
+
+//! BEP 19 web seeds, the downloading side: pieces come from an HTTP server that lists no peers
+//! and no trackers, with `Range` requests, and are checked like any other piece.
+//!
+//! The server is the support crate's `WebSeedServer`, which records every request. Its URL
+//! layout was checked against an independent client (libtorrent) by the interop tests.
+
+#[allow(dead_code)]
+mod common;
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result, ensure};
+use common::{LocalSession, completed};
+use librqbit::{AddTorrent, AddTorrentOptions, ListenerMode, ManagedTorrent};
+use librqbit_protocol_test_support::{
+    content::deterministic_bytes,
+    fixtures::{Bep47Entry, Bep47TorrentFixture, TorrentFixture},
+    web_seed::{WebSeedRequest, WebSeedServer},
+};
+use tempfile::TempDir;
+
+const PIECE_LENGTH: usize = 16384;
+
+struct Download {
+    session: LocalSession,
+    root: TempDir,
+    handle: Arc<ManagedTorrent>,
+}
+
+/// Adds the torrent to a session that has no tracker, no DHT and no peers.
+async fn add(
+    metainfo: Vec<u8>,
+    initial_peers: Option<Vec<std::net::SocketAddr>>,
+) -> Result<Download> {
+    let root = TempDir::new()?;
+    let session = LocalSession::new(root.path(), ListenerMode::TcpOnly, false).await?;
+    let handle = session
+        .add_torrent(
+            AddTorrent::from_bytes(metainfo),
+            Some(AddTorrentOptions {
+                disable_trackers: true,
+                initial_peers,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("the torrent was not added")?;
+    return Ok(Download {
+        session,
+        root,
+        handle,
+    });
+}
+
+fn bytes_sent_for(requests: &[WebSeedRequest], path: &[&str]) -> u64 {
+    return requests
+        .iter()
+        .filter(|request| request.path == path)
+        .map(|request| request.bytes_sent)
+        .sum();
+}
+
+/// Every request is a ranged read of real content that was answered with 206.
+fn ensure_only_ranged_reads(requests: &[WebSeedRequest]) -> Result<()> {
+    ensure!(!requests.is_empty(), "the web seed was never asked");
+    for request in requests {
+        ensure!(request.method == "GET", "{request:?}");
+        ensure!(request.range.is_some(), "no Range: {request:?}");
+        ensure!(request.status == Some(206), "not 206: {request:?}");
+        ensure!(request.fault.is_none(), "{request:?}");
+        ensure!(!request.padding, "padding was asked for: {request:?}");
+    }
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_file_torrent_downloads_from_a_web_seed_alone() -> Result<()> {
+    // Four pieces, the last one short.
+    let fixture =
+        TorrentFixture::single_file("seeded.bin", 31, 3 * PIECE_LENGTH + 700, PIECE_LENGTH)?;
+    let server = WebSeedServer::single_file(&fixture, &[]).await?;
+    let fixture = fixture.with_url_list(vec![server.base_url(&[])]);
+
+    let download = add(fixture.metainfo.clone(), None).await?;
+    completed(&download.handle).await?;
+
+    fixture.verify(&std::fs::read(download.root.path().join(&fixture.name))?)?;
+    let requests = server.requests();
+    ensure_only_ranged_reads(&requests)?;
+    // Each piece was asked for once, so exactly the file was sent.
+    ensure!(
+        bytes_sent_for(&requests, &[&fixture.name]) == fixture.content.len() as u64,
+        "{requests:?}"
+    );
+    download.session.shutdown().await?;
+    return Ok(());
+}
+
+/// Files that start and end in the middle of pieces, names that need percent-encoding, and
+/// padding that must never be asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_torrent_downloads_file_by_file_and_never_asks_for_padding() -> Result<()> {
+    let first = deterministic_bytes(1, 20000);
+    let second = deterministic_bytes(2, 30000);
+    let last = deterministic_bytes(3, 9000);
+    let fixture = Bep47TorrentFixture::new(
+        "my album",
+        vec![
+            Bep47Entry::File {
+                path: vec!["disc one".to_owned(), "b\u{fc}cher & 100%.bin".to_owned()],
+                content: first.clone(),
+                executable: false,
+            },
+            Bep47Entry::File {
+                path: vec!["second.bin".to_owned()],
+                content: second.clone(),
+                executable: false,
+            },
+            // Up to the end of the fourth piece: 50000 + 15536 = 4 * 16384.
+            Bep47Entry::Padding {
+                length: 4 * PIECE_LENGTH - 50000,
+                with_path: true,
+            },
+            Bep47Entry::File {
+                path: vec!["the end.txt".to_owned()],
+                content: last.clone(),
+                executable: false,
+            },
+        ],
+        PIECE_LENGTH,
+    )?;
+    let server = WebSeedServer::bep47(&fixture, &[]).await?;
+    let fixture = fixture.with_url_list(vec![server.base_url(&[])]);
+
+    let download = add(fixture.metainfo.clone(), None).await?;
+    completed(&download.handle).await?;
+
+    let folder = download.root.path().join("my album");
+    ensure!(std::fs::read(folder.join("disc one").join("b\u{fc}cher & 100%.bin"))? == first);
+    ensure!(std::fs::read(folder.join("second.bin"))? == second);
+    ensure!(std::fs::read(folder.join("the end.txt"))? == last);
+
+    let requests = server.requests();
+    ensure_only_ranged_reads(&requests)?;
+    // The pieces that hold the end of one file and the start of the next are two requests, and
+    // each byte of each file was sent once.
+    for (path, length) in [
+        (
+            vec!["my album", "disc one", "b\u{fc}cher & 100%.bin"],
+            first.len(),
+        ),
+        (vec!["my album", "second.bin"], second.len()),
+        (vec!["my album", "the end.txt"], last.len()),
+    ] {
+        ensure!(
+            bytes_sent_for(&requests, &path) == length as u64,
+            "{path:?}: {requests:?}"
+        );
+    }
+    download.session.shutdown().await?;
+    return Ok(());
+}
+
+/// A web seed next to a peer: whoever is faster gets pieces, and what comes out is the torrent.
+///
+/// Which of the two sent which piece is up to timing, so this checks the result only; that the
+/// web seed does send pieces is shown by the tests above, where it is the only source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_web_seed_and_a_peer_finish_the_torrent_together() -> Result<()> {
+    let fixture = TorrentFixture::single_file("both.bin", 32, 40 * PIECE_LENGTH, PIECE_LENGTH)?;
+    let server = WebSeedServer::single_file(&fixture, &[]).await?;
+    let fixture = fixture.with_url_list(vec![server.base_url(&[])]);
+
+    let seed_root = TempDir::new()?;
+    fixture.write_seed(seed_root.path())?;
+    let seed = LocalSession::new(seed_root.path(), ListenerMode::TcpOnly, false).await?;
+    seed.seed(&fixture).await?;
+
+    let seed_address = seed.listen_addr().context("the seed is not listening")?;
+    let download = add(fixture.metainfo.clone(), Some(vec![seed_address])).await?;
+    completed(&download.handle).await?;
+
+    fixture.verify(&std::fs::read(download.root.path().join(&fixture.name))?)?;
+    download.session.shutdown().await?;
+    seed.shutdown().await?;
+    return Ok(());
+}

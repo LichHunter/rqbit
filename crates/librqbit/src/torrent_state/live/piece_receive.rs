@@ -97,7 +97,14 @@ impl PeerHandler {
     }
 }
 
-fn write_to_disk(
+/// The piece that was just completed did not match its hash.
+///
+/// Whoever sent it is to blame: a peer is disconnected, a web seed gets a strike.
+#[derive(Debug, thiserror::Error)]
+#[error("i am probably a bogus peer. dying.")]
+pub(super) struct CorruptPiece;
+
+pub(super) fn write_to_disk(
     state: &TorrentStateLive,
     addr: PeerHandle,
     counters: &AtomicPeerCounters,
@@ -305,5 +312,5 @@ fn reject_corrupt_piece(
         .get_pieces_mut()?
         .mark_piece_hash_failed(chunk_info.piece_index);
     state.new_pieces_notify.notify_waiters();
-    anyhow::bail!("i am probably a bogus peer. dying.")
+    Err(CorruptPiece.into())
 }

@@ -391,6 +391,8 @@ pub struct ManagedTorrentShared {
     pub info_hashes: InfoHashes,
     pub(crate) spawner: BlockingSpawner,
     pub trackers: HashSet<url::Url>,
+    /// BEP 19 web seeds: HTTP servers that have the torrent's files.
+    pub web_seeds: Vec<url::Url>,
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,

@@ -116,6 +116,7 @@ struct NewTorrent {
     info_hash: Id20,
     info_hashes: InfoHashes,
     trackers: Vec<url::Url>,
+    web_seeds: Vec<url::Url>,
     storage_factory: BoxStorageFactory,
     magnet_name: Option<String>,
     output_folder: PathBuf,
@@ -155,6 +156,7 @@ impl Session {
             metadata,
             trackers,
             tracker_tiers,
+            web_seeds,
             name,
             only_files_from_magnet_so,
         } = add_res;
@@ -248,6 +250,7 @@ impl Session {
             info_hash,
             info_hashes,
             trackers,
+            web_seeds,
             storage_factory,
             magnet_name: name,
             output_folder,
@@ -536,6 +539,7 @@ impl Session {
             info_hash,
             info_hashes,
             trackers,
+            web_seeds,
             storage_factory,
             magnet_name,
             output_folder,
@@ -563,6 +567,7 @@ impl Session {
             info_hash,
             info_hashes,
             trackers: trackers.into_iter().collect(),
+            web_seeds,
             spawner: self.spawner.clone(),
             peer_id: self.peer_id,
             storage_factory,
@@ -621,6 +626,7 @@ impl Session {
                 .trackers()
                 .filter_map(|tracker| url::Url::parse(tracker).ok())
                 .collect(),
+            web_seeds: Vec::new(),
             spawner: self.spawner.clone(),
             peer_id: self.peer_id,
             storage_factory: FilesystemStorageFactory::default().boxed(),

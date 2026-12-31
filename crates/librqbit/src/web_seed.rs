@@ -3,9 +3,6 @@
 //!
 //! Everything here is pure. Fetching is somewhere else.
 
-// Nothing calls this yet: the worker that fetches from web seeds comes next.
-#![allow(dead_code)]
-
 use std::ops::Range;
 
 use librqbit_core::torrent_metainfo::MAX_WEB_SEEDS;
@@ -190,6 +187,7 @@ pub(crate) enum Segment {
 }
 
 impl Segment {
+    #[cfg(test)]
     pub(crate) fn len(&self) -> u64 {
         match self {
             Segment::File { range_in_file, .. } => range_in_file.end - range_in_file.start,
