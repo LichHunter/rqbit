@@ -520,6 +520,7 @@ def run(arguments, deadline):
 
     peers = arguments.peer
 
+    trace_trackers = bool(os.environ.get("RQBIT_ORACLE_TRACKER_TRACE"))
     categories = lt.alert.category_t
     settings = {
         "listen_interfaces": "[::1]:0" if ipv6 else "127.0.0.1:0",
@@ -552,6 +553,8 @@ def run(arguments, deadline):
     if arguments.scrape_only:
         settings["alert_mask"] |= categories.tracker_notification
         settings["ssrf_mitigation"] = False
+    elif trace_trackers:
+        settings["alert_mask"] |= categories.tracker_notification
     if arguments.dht_bootstrap:
         settings["enable_dht"] = True
         settings["dht_bootstrap_nodes"] = ",".join(
@@ -614,6 +617,8 @@ def run(arguments, deadline):
                     port = alert.port
                 if alert.category() & categories.error_notification:
                     print(f"protocol oracle: {alert.message()}", file=sys.stderr, flush=True)
+                if trace_trackers:
+                    trace_tracker_alert(lt, alert)
             if not handle.is_valid():
                 raise OracleError("torrent handle became invalid")
             status = handle.status()
@@ -731,11 +736,37 @@ def run(arguments, deadline):
                 return
     finally:
         try:
+            if trace_trackers:
+                trace_tracker_event(lt, session, "stop requested")
             session.pause()
+            if trace_trackers:
+                trace_tracker_event(lt, session, "session paused")
             if handle is not None and handle.is_valid():
                 session.remove_torrent(handle)
+            if trace_trackers:
+                trace_tracker_event(lt, session, "torrent removed")
         finally:
             del session
+            if trace_trackers:
+                trace_line("session destroyed")
+
+
+def trace_line(text):
+    """With RQBIT_ORACLE_TRACKER_TRACE set: one line about the tracker traffic, to stderr."""
+    print(f"protocol oracle trace {time.time():.3f} pid={os.getpid()}: {text}", file=sys.stderr, flush=True)
+
+
+def trace_tracker_alert(lt, alert):
+    trace_line(f"{type(alert).__name__}: {alert.message()}")
+
+
+def trace_tracker_event(lt, session, label, wait_ms=0):
+    """Logs `label`, then the tracker alerts that are queued (waiting up to `wait_ms` for more)."""
+    trace_line(label)
+    if wait_ms:
+        session.wait_for_alert(wait_ms)
+    for alert in session.pop_alerts():
+        trace_tracker_alert(lt, alert)
 
 
 def main():

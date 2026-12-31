@@ -654,8 +654,9 @@ async fn tracker_swarm(scenario: Scenario) -> Result<()> {
         if kind == Kind::Http {
             ensure!(
                 events.last() == Some(&AnnounceEvent::Stopped),
-                "libtorrent did not end with `stopped` under {}: {events:?}",
-                hex::encode(id)
+                "libtorrent did not end with `stopped` under {}: {events:?} (tracker {}, libtorrent port {oracle_port})",
+                hex::encode(id),
+                tracker.url()
             );
         }
     }

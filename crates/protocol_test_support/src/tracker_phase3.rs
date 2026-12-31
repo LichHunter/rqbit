@@ -654,9 +654,22 @@ async fn read_http(stream: &mut TcpStream, output: &mut Vec<u8>) -> Result<()> {
     }
 }
 
+/// With `RQBIT_TRACKER_TRACE` set: one line about the HTTP tracker's traffic, to stderr.
+fn trace(text: impl FnOnce() -> String) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("RQBIT_TRACKER_TRACE").is_some()) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+        eprintln!("tracker trace {now:.3}: {}", text());
+    }
+}
+
 async fn serve_http(listener: TcpListener, state: Arc<Mutex<TrackerState>>) -> Result<()> {
+    let tracker = listener.local_addr()?;
     loop {
         let (mut stream, source) = listener.accept().await?;
+        trace(|| format!("{tracker} accepted {source}"));
         ensure!(source.ip().is_loopback(), "non-loopback HTTP source");
         let mut raw = Vec::new();
         match tokio::time::timeout(IO_TIMEOUT, read_http(&mut stream, &mut raw)).await {
@@ -666,6 +679,7 @@ async fn serve_http(listener: TcpListener, state: Arc<Mutex<TrackerState>>) -> R
                     Ok(Err(error)) => error.to_string(),
                     _ => "HTTP header timeout".to_owned(),
                 };
+                trace(|| format!("{tracker} request from {source} unreadable: {error}"));
                 state.lock().unwrap().record(RequestObservation {
                     source,
                     raw_request: raw,
@@ -683,6 +697,13 @@ async fn serve_http(listener: TcpListener, state: Arc<Mutex<TrackerState>>) -> R
             );
             let (kind, error, default_body) = match parse_http(source, &raw) {
                 Ok(ParsedHttp::Announce(observation)) => {
+                    trace(|| {
+                        format!(
+                            "{tracker} announce from {source}: {:?} {:02x?}",
+                            observation.event,
+                            &observation.info_hash[..3]
+                        )
+                    });
                     let body = announce_body(&state, &observation.info_hash);
                     state.announces.push(observation);
                     (RequestKind::Announce, None, body)
