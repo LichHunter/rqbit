@@ -1033,3 +1033,37 @@ IPv6 trackers/DHT with libtorrent as the peer.
 | Interop job, merged tree | 135 passed |
 | Linux namespace job, merged tree | 5 passed |
 | `dual_family` tracker test, 10 repeats after a port clash during parallel runs | 10 passed |
+
+## BEP 19: web seeds
+
+A torrent's `url-list` (a string or a list) and `AddTorrentOptions::web_seeds` name HTTP
+servers that have the torrent's files. Each one gets a task that reserves pieces from the
+piece tracker as a peer would (under a made-up address, so stealing and releasing work), reads
+them with `Range` requests and hands them to the code that handles a peer's chunks, which
+writes them and checks the hash. Private torrents may use web seeds.
+
+| Requirement | Implementation | Test |
+| --- | --- | --- |
+| URLs: single file as is, or with the name when the URL ends in `/`; folder = URL + name + path, percent-encoded from the raw bytes of the metainfo | `web_seed.rs` (`file_url`, `WebSeedLayout`) | unit tests; libtorrent 2.1.2 requests the same paths (`protocol_interop/web_seeds.rs`) |
+| A piece may span files; padding (BEP 47, v2 gaps) is zero-filled and never requested | `web_seed.rs` (`segments`) | `a_folder_torrent_downloads_file_by_file_and_never_asks_for_padding`; libtorrent never asks for padding either |
+| Only `206` with the `Content-Range` that was asked for and the file size of the torrent is used | `torrent_state/live/web_seed.rs` | unit tests; `a_web_seed_that_ignores_range_is_dropped_after_one_request` |
+| Wrong bytes: the piece fails its hash, three strikes and the web seed is not used again, the pieces go back | `CorruptPiece` in `piece_receive.rs` | `a_web_seed_that_sends_wrong_bytes_is_banned_after_three_pieces` (without the ban the bad seed was asked 211 times, not 3) |
+| `404` skips the file, `401`/`403` or a server that ignores `Range` drops the web seed, other failures back off (1 s doubling to 60 s) | `FetchError::remedy` | `each_failure_has_the_remedy_that_fits_it` (fails if an ignored range becomes a retry) |
+| Download limits and counters | `wait_for_download_ratelimits`, fetched bytes of the torrent and the session | `a_single_file_torrent_downloads_from_a_web_seed_alone` |
+| Options and restarts | `AddTorrentOptions::web_seeds`, `SerializedTorrent::web_seeds` (JSON; Postgres column `web_seeds`) | `web_seeds_survive_a_restart_and_are_used_after_it` (fails with `[]` if the list is not stored) |
+
+The test server (`librqbit_protocol_test_support::web_seed::WebSeedServer`) records every
+request and injects faults (ignored range, 404, 403, 500, wrong bytes, truncation, redirect,
+held responses).
+
+Not covered: v2-only and hybrid downloads end to end, redirects, timeouts and the backoff
+timing, the Postgres column against a real database, the magnet `ws=` parameter, and any
+protection against web seed URLs on private addresses. These are in the backlog.
+
+### Recorded runs (2026-12-31)
+
+| Check | Result |
+| --- | --- |
+| Whole workspace with the Linux and interop features | 1482 passed, 0 failed, 6 ignored |
+| `protocol_web_seeds` | 8 passed |
+| libtorrent 2.1.2 downloading from the test server alone | 7 scenarios passed |
