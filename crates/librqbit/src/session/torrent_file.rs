@@ -287,11 +287,17 @@ pub(super) fn metadata_from_info_bytes(
 
 #[cfg(test)]
 mod tests {
-    use buffers::ByteBuf;
+    use buffers::{ByteBuf, ByteBufOwned};
     use itertools::Itertools;
-    use librqbit_core::torrent_metainfo::{TorrentMetaV1, torrent_from_bytes};
+    use librqbit_core::{
+        info_hash::InfoHashes,
+        torrent_metainfo::{TorrentMetaV1, torrent_from_bytes},
+    };
 
-    use super::{torrent_file_from_info_bytes, torrent_from_bytes as parse_torrent};
+    use super::{
+        malformed_cases, metadata_from_info_bytes, torrent_file_from_info_bytes,
+        torrent_from_bytes as parse_torrent,
+    };
 
     #[test]
     fn test_torrent_file_from_info_and_bytes() {
@@ -324,4 +330,73 @@ mod tests {
         let urls: Vec<&[u8]> = parsed.top.url_list.iter().map(|u| u.as_ref()).collect();
         assert_eq!(urls, [&b"http://a.test/x"[..]]);
     }
+
+    /// The info dict of the `d4:info<info>e` torrents of the shared table.
+    fn info_of(torrent: &[u8]) -> ByteBufOwned {
+        let info = torrent
+            .strip_prefix(b"d4:info")
+            .and_then(|rest| rest.strip_suffix(b"e"))
+            .expect("a table torrent is `d4:info<info>e`");
+        return ByteBufOwned::from(info);
+    }
+
+    /// What a magnet link fetches (BEP 9) is a bare info dict from a stranger: it goes through
+    /// the same validation as a `.torrent` file.
+    #[test]
+    fn fetched_metadata_goes_through_the_same_validation_as_a_file() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let mut failures = Vec::new();
+        for case in malformed_cases::malformed() {
+            let info = info_of(&case.torrent);
+            let hashes = InfoHashes::from_info_bytes(info.as_ref(), true, None).unwrap();
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                metadata_from_info_bytes(&info, &hashes, &[])
+            }));
+            match outcome {
+                Ok(Err(_)) => {}
+                Ok(Ok(_)) => failures.push(format!("{}: accepted", case.name)),
+                Err(_) => failures.push(format!("{}: PANICKED", case.name)),
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+
+        for case in malformed_cases::accepted() {
+            let info = info_of(&case.torrent);
+            let hashes = InfoHashes::from_info_bytes(info.as_ref(), true, None).unwrap();
+            metadata_from_info_bytes(&info, &hashes, &[])
+                .unwrap_or_else(|e| panic!("{}: {e:#}", case.name));
+        }
+    }
+
+    /// The same table through the `.torrent` file path, up to the metadata (the part of adding
+    /// that does not need a session).
+    #[test]
+    fn a_torrent_file_goes_through_the_same_validation_as_fetched_metadata() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let mut failures = Vec::new();
+        for case in malformed_cases::malformed() {
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                parse_torrent(case.torrent.clone().into()).and_then(|t| t.into_metadata())
+            }));
+            match outcome {
+                Ok(Err(_)) => {}
+                Ok(Ok(_)) => failures.push(format!("{}: accepted", case.name)),
+                Err(_) => failures.push(format!("{}: PANICKED", case.name)),
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+
+        for case in malformed_cases::accepted() {
+            parse_torrent(case.torrent.clone().into())
+                .and_then(|t| t.into_metadata())
+                .unwrap_or_else(|e| panic!("{}: {e:#}", case.name));
+        }
+    }
 }
+
+/// The table of hostile `.torrent` files that `librqbit_core`'s own tests use.
+#[cfg(test)]
+#[path = "../../../librqbit_core/tests/malformed_v1/cases.rs"]
+mod malformed_cases;

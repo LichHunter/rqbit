@@ -318,7 +318,7 @@ fn v2_file_infos(v2: &ValidatedTorrentMetaV2Info) -> anyhow::Result<(Lengths, Fi
         v2.files.iter().map(|f| LayoutFile::new(f.length, f.attrs)),
     )?;
     let lengths = Lengths::new(aligned.total_length(), v2.piece_length)
-        .context("the v2 torrent has no data")?;
+        .context("the piece space of the v2 torrent is not valid")?;
 
     // The v2 files, with a padding file in front of each file that starts after a gap.
     let mut entries: Vec<(LayoutFile, Option<&V2File>)> = Vec::new();
