@@ -85,6 +85,7 @@ pub mod upnp_server_adapter;
 mod vectored_traits;
 #[cfg(feature = "watch")]
 pub mod watch;
+mod web_seed;
 
 pub use error::{Error, Result};
 
