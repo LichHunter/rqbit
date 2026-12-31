@@ -9,8 +9,11 @@
 //!
 //! - [`classify`] sorts an address into [`AddressClass`]: global, local network (allowed, with
 //!   restrictions), or blocked (never allowed, with a [`BlockReason`]).
-//! - [`AddressPolicy::check_url`] judges a URL before a request is made.
-//! - [`redirect_decision`] judges one redirect, for `reqwest::redirect::Policy::custom`.
+//! - [`AddressPolicy::inspect`] judges a URL before a request is made (what does not need a
+//!   lookup), [`AddressPolicy::reach_of_answer`] judges the answer of a lookup, and
+//!   [`AddressPolicy::admit`] applies the rules that depend on where the request came from.
+//! - [`check_redirect`] judges the structure of a redirect: the limit, loops, the scheme, https
+//!   to http. ([`redirect_decision`] is the older form of it, for `reqwest::redirect::Policy`.)
 //! - [`FilteringResolver`] wraps a DNS resolver and removes the addresses that are not allowed,
 //!   so that a connection is only ever made to an address that passed (a second lookup is
 //!   filtered again, so DNS rebinding does not help).
@@ -31,23 +34,32 @@
 //! Redirects have rules of their own that do not depend on addresses: at most
 //! [`MAX_REDIRECTS`], no loops, never from https to http.
 //!
-//! # What can and can not be enforced
+//! # Host names
 //!
-//! The URL rules need the address that a URL names, so they are exact for IP literals. For a
-//! host name the address is only known when it is resolved, which happens inside the connector,
-//! out of reach of a redirect policy:
+//! The URL rules need the address that a URL names. For an IP literal that is the URL itself.
+//! For a host name it is the answer of a lookup, so the caller resolves every name before it
+//! sends the request and hands the answer to [`AddressPolicy::reach_of_answer`], which gives the
+//! [`Reach`] of the name (a name with a global address among its answers is global: that is
+//! the address it is connected to). [`AddressPolicy::admit`] then applies the query-string and
+//! redirect rules to that reach, for names and literals alike.
 //!
-//! - Blocked addresses are always refused, for names too: [`FilteringResolver`] removes them,
-//!   and the names that mean this machine (`localhost`, `*.localhost`) are refused before
-//!   the lookup.
-//! - A name that resolves to both global and local-network addresses keeps the global ones.
-//! - The query-string rule and the global-to-local redirect rule cannot be applied to a name
-//!   that resolves to a local-network address. A redirect from a name (class unknown) to a
-//!   local-network IP literal is refused, as the safe side of that.
+//! Between that lookup and the connection there is another lookup, and a name can change its
+//! answer (DNS rebinding). The connection is therefore pinned to the class that was judged: a
+//! [`FilteringResolver::public_only`] resolver, used for the requests to names (and literals)
+//! that are global, gives public addresses only, so a name that moved into a private network
+//! fails the connection. Requests to local-network hops use the other resolver, which gives
+//! global addresses first and local-network ones if there is no global one. Blocked addresses
+//! are removed by both. The caller keeps one HTTP client (one connection pool) per resolver,
+//! so a connection made for one class is never reused for the other.
 //!
-//! The HTTP client must not use a proxy that resolves names itself (`socks5h`, an HTTP proxy):
-//! it connects to the proxy, and the proxy to whatever the name resolves to. See
-//! `WebSeedHttp` for how rqbit configures its client.
+//! A name that does not resolve (or answers nothing) when it is judged is treated as global:
+//! the connection then uses the public-only resolver, which decides at connect time.
+//!
+//! What is not covered: a proxy that resolves names itself (`socks5h`, an HTTP proxy). The client
+//! connects to the proxy and the proxy to whatever the name means to it, so neither the
+//! answer judged here nor the connection can be pinned. IP literals, redirects and every rule
+//! that does not need a lookup still apply. See `WebSeedHttp` for how rqbit configures its
+//! client.
 
 use std::{
     collections::HashSet,
@@ -248,6 +260,13 @@ pub(crate) enum UrlBlocked {
         host: String,
         rejected: Vec<(IpAddr, BlockReason)>,
     },
+    /// A lookup for a connection that may only use public addresses gave local-network ones:
+    /// the name had a public address when it was judged, and has moved since (DNS rebinding),
+    /// or never had one.
+    #[error(
+        "{host:?} resolves to the local network address {ip}, and this connection may only use public addresses"
+    )]
+    LocalNetworkNotAllowed { host: String, ip: IpAddr },
     #[error("the URL is on the local network address {ip}, where a query string is not allowed")]
     QueryOnLocalNetwork { ip: IpAddr },
     #[error("a redirect from a public address (or a name) to the local network address {ip}")]
@@ -276,24 +295,19 @@ fn list_rejected(rejected: &[(IpAddr, BlockReason)]) -> String {
 
 impl UrlBlocked {
     /// Whether asking again can not help: the answer comes from the URL, or from the server's
-    /// way of redirecting, and does not change. Only a lookup that gave nothing allowed can
+    /// way of redirecting, and does not change. Only the lookups that gave nothing allowed can
     /// change, because DNS records do.
     ///
     /// A caller that drops a web seed for good on a permanent error retries on the others.
-    #[allow(
-        dead_code,
-        reason = "the web seed worker calls it once it moves off web_seed_client"
-    )]
     pub(crate) fn is_permanent(&self) -> bool {
-        !matches!(self, UrlBlocked::NoPermittedAddress { .. })
+        !matches!(
+            self,
+            UrlBlocked::NoPermittedAddress { .. } | UrlBlocked::LocalNetworkNotAllowed { .. }
+        )
     }
 
-    /// The policy error that caused `error`, looking through its `source()`s: the redirect
-    /// policy and the resolver of the client report theirs inside a `reqwest::Error`.
-    #[allow(
-        dead_code,
-        reason = "the web seed worker calls it once it moves off web_seed_client"
-    )]
+    /// The policy error that caused `error`, looking through its `source()`s: the resolver of
+    /// a client reports its refusals inside a `reqwest::Error`.
     pub(crate) fn in_chain<'a>(
         error: &'a (dyn std::error::Error + 'static),
     ) -> Option<&'a UrlBlocked> {
@@ -326,13 +340,24 @@ pub(crate) struct AddressPolicy {
     overrides: Vec<(IpAddr, AddressClass)>,
 }
 
+/// Where a request ends up, for the rules that are about where it came from: the class of the
+/// address that it is connected to, with the blocked ones already out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Reach {
+    /// A public address.
+    Global,
+    /// A private network, at this address.
+    LocalNetwork { ip: IpAddr },
+}
+
 /// What a URL names.
 #[derive(Debug, Eq, PartialEq)]
-enum Target {
+pub(crate) enum Target {
     /// A host name: the address is only known when it is resolved.
     Name,
-    /// An IP literal, with its class (never blocked).
-    Ip(IpAddr, AddressClass),
+    /// An IP literal and where it leads (never blocked). With a policy that does not enforce,
+    /// always global: nothing is judged.
+    Ip(Reach),
 }
 
 impl AddressPolicy {
@@ -382,17 +407,10 @@ impl AddressPolicy {
         classify(ip)
     }
 
-    /// Whether a request to `url` may be made: before the first request, and for every URL a
-    /// redirect names.
-    #[allow(
-        dead_code,
-        reason = "called by WebSeedHttp::get, which the worker does not call yet"
-    )]
-    pub(crate) fn check_url(&self, url: &Url) -> Result<(), UrlBlocked> {
-        self.inspect(url).map(drop)
-    }
-
-    fn inspect(&self, url: &Url) -> Result<Target, UrlBlocked> {
+    /// What a request to `url` needs before it may be made, without a lookup: the scheme, the
+    /// names that mean this machine, and an IP literal (blocked, or on the local network
+    /// with a query string). For every URL of a request, and every URL a redirect names.
+    pub(crate) fn inspect(&self, url: &Url) -> Result<Target, UrlBlocked> {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(UrlBlocked::Scheme(url.scheme().to_owned()));
         }
@@ -407,25 +425,83 @@ impl AddressPolicy {
             Host::Ipv4(ip) => IpAddr::V4(ip),
             Host::Ipv6(ip) => IpAddr::V6(ip),
         };
-        let class = self.classify(ip);
         if !self.enforce {
-            return Ok(Target::Ip(ip, class));
+            return Ok(Target::Ip(Reach::Global));
         }
-        match class {
+        match self.classify(ip) {
             AddressClass::Blocked(reason) => Err(UrlBlocked::Address { ip, reason }),
             AddressClass::LocalNetwork if url.query().is_some() => {
                 Err(UrlBlocked::QueryOnLocalNetwork { ip })
             }
-            _ => Ok(Target::Ip(ip, class)),
+            AddressClass::LocalNetwork => Ok(Target::Ip(Reach::LocalNetwork { ip })),
+            AddressClass::Global => Ok(Target::Ip(Reach::Global)),
         }
     }
 
-    /// The class of the IP literal in `url`; `None` for a name.
-    fn literal_class(&self, url: &Url) -> Option<AddressClass> {
-        match url.host()? {
-            Host::Domain(_) => None,
-            Host::Ipv4(ip) => Some(self.classify(IpAddr::V4(ip))),
-            Host::Ipv6(ip) => Some(self.classify(IpAddr::V6(ip))),
+    /// [`Self::inspect`] without what it found; for the tests of the rules.
+    #[cfg(test)]
+    pub(crate) fn check_url(&self, url: &Url) -> Result<(), UrlBlocked> {
+        self.inspect(url).map(drop)
+    }
+
+    /// The rules for a URL whose [`Reach`] is known (an IP literal, or a name that was
+    /// resolved): on a local network a URL may not have a query string, and a request that
+    /// came from a public address (`from`, `None` for the first request) may not be
+    /// redirected to one.
+    pub(crate) fn admit(
+        &self,
+        url: &Url,
+        reach: Reach,
+        from: Option<Reach>,
+    ) -> Result<(), UrlBlocked> {
+        if !self.enforce {
+            return Ok(());
+        }
+        if let Reach::LocalNetwork { ip } = reach {
+            if url.query().is_some() {
+                return Err(UrlBlocked::QueryOnLocalNetwork { ip });
+            }
+            if from == Some(Reach::Global) {
+                return Err(UrlBlocked::RedirectToLocalNetwork { ip });
+            }
+        }
+        Ok(())
+    }
+
+    fn partition(&self, addresses: Vec<SocketAddr>) -> Partition {
+        let mut parts = Partition::default();
+        for address in addresses {
+            match self.classify(address.ip()) {
+                AddressClass::Global => parts.global.push(address),
+                AddressClass::LocalNetwork => parts.local.push(address),
+                AddressClass::Blocked(reason) => parts.rejected.push((address.ip(), reason)),
+            }
+        }
+        parts
+    }
+
+    /// The [`Reach`] of a name, from the answer of a lookup of it: global if there is a global
+    /// address (the address that it is connected to), else local network if there is a
+    /// local-network address. An answer of blocked addresses only is an error. Nothing to judge
+    /// (an empty answer, or a policy that does not enforce) is global.
+    pub(crate) fn reach_of_answer(
+        &self,
+        host: &str,
+        addresses: &[SocketAddr],
+    ) -> Result<Reach, UrlBlocked> {
+        if !self.enforce || addresses.is_empty() {
+            return Ok(Reach::Global);
+        }
+        let parts = self.partition(addresses.to_vec());
+        if !parts.global.is_empty() {
+            return Ok(Reach::Global);
+        }
+        match parts.local.first() {
+            Some(address) => Ok(Reach::LocalNetwork { ip: address.ip() }),
+            None => Err(UrlBlocked::NoPermittedAddress {
+                host: host.to_owned(),
+                rejected: parts.rejected,
+            }),
         }
     }
 
@@ -442,27 +518,53 @@ impl AddressPolicy {
         if !self.enforce || addresses.is_empty() {
             return Ok(addresses);
         }
-        let mut global = Vec::new();
-        let mut local = Vec::new();
-        let mut rejected = Vec::new();
-        for address in addresses {
-            match self.classify(address.ip()) {
-                AddressClass::Global => global.push(address),
-                AddressClass::LocalNetwork => local.push(address),
-                AddressClass::Blocked(reason) => rejected.push((address.ip(), reason)),
-            }
+        let parts = self.partition(addresses);
+        if !parts.global.is_empty() {
+            return Ok(parts.global);
         }
-        if !global.is_empty() {
-            return Ok(global);
-        }
-        if !local.is_empty() {
-            return Ok(local);
+        if !parts.local.is_empty() {
+            return Ok(parts.local);
         }
         Err(UrlBlocked::NoPermittedAddress {
             host: host.to_owned(),
-            rejected,
+            rejected: parts.rejected,
         })
     }
+
+    /// The addresses of an answer for a connection that may only go to public addresses: the
+    /// global ones. Local-network addresses alone are [`UrlBlocked::LocalNetworkNotAllowed`],
+    /// blocked ones alone [`UrlBlocked::NoPermittedAddress`].
+    pub(crate) fn filter_public_addresses(
+        &self,
+        host: &str,
+        addresses: Vec<SocketAddr>,
+    ) -> Result<Vec<SocketAddr>, UrlBlocked> {
+        if !self.enforce || addresses.is_empty() {
+            return Ok(addresses);
+        }
+        let parts = self.partition(addresses);
+        if !parts.global.is_empty() {
+            return Ok(parts.global);
+        }
+        match parts.local.first() {
+            Some(address) => Err(UrlBlocked::LocalNetworkNotAllowed {
+                host: host.to_owned(),
+                ip: address.ip(),
+            }),
+            None => Err(UrlBlocked::NoPermittedAddress {
+                host: host.to_owned(),
+                rejected: parts.rejected,
+            }),
+        }
+    }
+}
+
+/// The addresses of an answer, by class.
+#[derive(Default)]
+struct Partition {
+    global: Vec<SocketAddr>,
+    local: Vec<SocketAddr>,
+    rejected: Vec<(IpAddr, BlockReason)>,
 }
 
 fn same_place(a: &Url, b: &Url) -> bool {
@@ -473,46 +575,59 @@ fn same_place(a: &Url, b: &Url) -> bool {
     a == b
 }
 
-/// Whether to follow the redirect to `next`, after the requests to `previous` (the first one
-/// first, the one that answered with the redirect last, as `reqwest::redirect::Attempt` gives
-/// them).
+/// The rules of a redirect that do not depend on addresses, for the redirect to `next` after
+/// the requests to `previous` (the first one first, the one that answered with the redirect
+/// last).
 ///
-/// In this order: at most [`MAX_REDIRECTS`]; the scheme; no loops (the same URL again); never
-/// from https to http; then, if the policy is [enforcing](AddressPolicy::enforcing), the rules
-/// for the address `next` names (see the module). Relative `Location`s are resolved by reqwest:
-/// `next` is absolute.
-pub(crate) fn redirect_decision(previous: &[Url], next: &Url, policy: &AddressPolicy) -> Decision {
+/// In this order: at most [`MAX_REDIRECTS`]; the scheme; no loops (the same URL again, the
+/// fragment ignored); never from https to http. `next` is absolute (`Url::join` resolves a
+/// relative `Location`).
+pub(crate) fn check_redirect(previous: &[Url], next: &Url) -> Result<(), UrlBlocked> {
     if previous.len() > MAX_REDIRECTS {
-        return Decision::Refuse(UrlBlocked::TooManyRedirects);
+        return Err(UrlBlocked::TooManyRedirects);
     }
     if !matches!(next.scheme(), "http" | "https") {
-        return Decision::Refuse(UrlBlocked::Scheme(next.scheme().to_owned()));
+        return Err(UrlBlocked::Scheme(next.scheme().to_owned()));
     }
     if previous.iter().any(|seen| same_place(seen, next)) {
-        return Decision::Refuse(UrlBlocked::RedirectLoop {
+        return Err(UrlBlocked::RedirectLoop {
             host: next.host_str().unwrap_or_default().to_owned(),
         });
     }
-    let last = previous.last();
-    if last.is_some_and(|from| from.scheme() == "https") && next.scheme() == "http" {
-        return Decision::Refuse(UrlBlocked::HttpsDowngrade);
+    if previous.last().is_some_and(|from| from.scheme() == "https") && next.scheme() == "http" {
+        return Err(UrlBlocked::HttpsDowngrade);
+    }
+    Ok(())
+}
+
+/// Whether to follow the redirect to `next`, for `reqwest::redirect::Policy::custom`, which
+/// can only judge what the URLs say: [`check_redirect`], then the address rules for an IP
+/// literal. A name has no address here, so a redirect from a name to a local-network literal is
+/// refused (the safe side).
+///
+/// This is how the client of the web seeds followed redirects before it did them itself
+/// (`WebSeedHttp::send_range`, which resolves names too); it stays for the bare client until the
+/// web seed worker has moved to `send_range`.
+pub(crate) fn redirect_decision(previous: &[Url], next: &Url, policy: &AddressPolicy) -> Decision {
+    if let Err(error) = check_redirect(previous, next) {
+        return Decision::Refuse(error);
     }
     let target = match policy.inspect(next) {
         Ok(target) => target,
         Err(error) => return Decision::Refuse(error),
     };
-    if let Target::Ip(ip, AddressClass::LocalNetwork) = target
-        && policy.is_enforcing()
-    {
-        // Only a request that is on a local-network address already may go to another one.
-        let from_local = last
-            .and_then(|from| policy.literal_class(from))
-            .is_some_and(|class| class == AddressClass::LocalNetwork);
-        if !from_local {
-            return Decision::Refuse(UrlBlocked::RedirectToLocalNetwork { ip });
-        }
+    let Target::Ip(reach) = target else {
+        return Decision::Follow;
+    };
+    // Only a request that is on a local-network literal already may go to another one.
+    let from = match previous.last().map(|from| policy.inspect(from)) {
+        Some(Ok(Target::Ip(reach))) => reach,
+        _ => Reach::Global,
+    };
+    match policy.admit(next, reach, Some(from)) {
+        Ok(()) => Decision::Follow,
+        Err(error) => Decision::Refuse(error),
     }
-    Decision::Follow
 }
 
 /// A DNS resolver that only gives the addresses that the policy allows.
@@ -524,12 +639,15 @@ pub(crate) fn redirect_decision(previous: &[Url], next: &Url, policy: &AddressPo
 /// IP literals do not go through the resolver in the connector (hyper-util's `call_async`
 /// parses the host first), so the URL checks of [`AddressPolicy`] are needed as well. They
 /// do go through it when a SOCKS proxy that resolves locally is used; they are filtered then.
+#[derive(Clone)]
 pub(crate) struct FilteringResolver {
     inner: Arc<dyn Resolve>,
     policy: AddressPolicy,
     /// Names that are not filtered (lowercase): the hosts of proxies that the operator
     /// configured. The client resolves the proxy's name with the same resolver.
     trusted: Arc<HashSet<String>>,
+    /// Only global addresses are given ([`AddressPolicy::filter_public_addresses`]).
+    public_only: bool,
 }
 
 impl FilteringResolver {
@@ -542,7 +660,15 @@ impl FilteringResolver {
             inner,
             policy,
             trusted: Arc::new(trusted),
+            public_only: false,
         }
+    }
+
+    /// The resolver for connections that were judged to go to public addresses: a name that
+    /// has moved into a private network since fails here.
+    pub(crate) fn public_only(mut self) -> Self {
+        self.public_only = true;
+        self
     }
 }
 
@@ -558,9 +684,14 @@ impl Resolve for FilteringResolver {
         }
         let lookup = self.inner.resolve(name);
         let policy = self.policy.clone();
+        let public_only = self.public_only;
         Box::pin(async move {
             let answer: Vec<SocketAddr> = lookup.await?.collect();
-            let allowed = policy.filter_addresses(&host, answer)?;
+            let allowed = if public_only {
+                policy.filter_public_addresses(&host, answer)?
+            } else {
+                policy.filter_addresses(&host, answer)?
+            };
             Ok::<Addrs, BoxError>(Box::new(allowed.into_iter()))
         })
     }

@@ -232,7 +232,7 @@ impl HttpClientFactory {
     /// [`crate::url_policy`].
     fn build_web_seed_http(&self) -> anyhow::Result<WebSeedHttp> {
         WebSeedHttp::build(
-            self.builder_without_resolver(None)?,
+            || self.builder_without_resolver(None),
             Arc::new(self.resolver.clone()),
             proxy_hosts(self.proxy_url.as_deref(), |name| std::env::var(name).ok()),
             AddressPolicy::new(self.allow_local_web_seeds),

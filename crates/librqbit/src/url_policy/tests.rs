@@ -11,8 +11,8 @@ use url::Url;
 
 use super::{
     AddressClass::{self, Blocked, Global, LocalNetwork},
-    AddressPolicy, BlockReason, Decision, FilteringResolver, MAX_REDIRECTS, UrlBlocked, classify,
-    is_local_hostname, redirect_decision,
+    AddressPolicy, BlockReason, Decision, FilteringResolver, MAX_REDIRECTS, Reach, Target,
+    UrlBlocked, check_redirect, classify, is_local_hostname, redirect_decision,
 };
 
 type Answer = Result<Vec<IpAddr>, String>;
@@ -636,6 +636,14 @@ fn only_a_lookup_that_gave_nothing_allowed_is_not_permanent() {
         !UrlBlocked::NoPermittedAddress {
             host: "a".into(),
             rejected: vec![(ip("127.0.0.1"), BlockReason::Loopback)],
+        }
+        .is_permanent()
+    );
+    // The name may be back on a public address the next time.
+    assert!(
+        !UrlBlocked::LocalNetworkNotAllowed {
+            host: "a".into(),
+            ip: ip("10.0.0.1"),
         }
         .is_permanent()
     );
@@ -1505,5 +1513,290 @@ async fn the_resolver_uses_the_overrides_of_the_policy() {
     assert_eq!(
         lookup(&resolver, "seed.test").await.unwrap(),
         sockets(&["127.0.0.1"])
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// the judgement of names: reach_of_answer, admit, the public-only resolver
+// ---------------------------------------------------------------------------------------------
+
+fn local(text: &str) -> Reach {
+    Reach::LocalNetwork { ip: ip(text) }
+}
+
+#[test]
+fn inspect_says_what_a_url_names() {
+    let policy = AddressPolicy::enforcing();
+    assert_eq!(policy.inspect(&url("http://seed.test/a")), Ok(Target::Name));
+    assert_eq!(
+        policy.inspect(&url("http://8.8.8.8/a?q=1")),
+        Ok(Target::Ip(Reach::Global))
+    );
+    assert_eq!(
+        policy.inspect(&url("http://[2606:4700::1]/a")),
+        Ok(Target::Ip(Reach::Global))
+    );
+    assert_eq!(
+        policy.inspect(&url("http://10.1.2.3/a")),
+        Ok(Target::Ip(local("10.1.2.3")))
+    );
+    assert_eq!(
+        policy.inspect(&url("http://[fd00::1]/a")),
+        Ok(Target::Ip(local("fd00::1")))
+    );
+    // A policy that does not enforce judges no address, whatever it is.
+    let off = AddressPolicy::disabled();
+    for text in ["http://127.0.0.1/a", "http://10.1.2.3/a?q", "http://[::1]/"] {
+        assert_eq!(
+            off.inspect(&url(text)),
+            Ok(Target::Ip(Reach::Global)),
+            "{text}"
+        );
+    }
+    assert_eq!(off.inspect(&url("http://localhost/")), Ok(Target::Name));
+    // The scheme is checked by every policy.
+    assert_eq!(
+        off.inspect(&url("ftp://seed.test/a")),
+        Err(UrlBlocked::Scheme("ftp".into()))
+    );
+}
+
+#[test]
+fn the_reach_of_a_name_follows_its_answer() {
+    let policy = AddressPolicy::enforcing();
+    let reach = |texts: &[&str]| policy.reach_of_answer("seed.test", &sockets(texts));
+    assert_eq!(reach(&["8.8.8.8"]), Ok(Reach::Global));
+    assert_eq!(reach(&["10.0.0.5"]), Ok(local("10.0.0.5")));
+    // The first local-network address is the one named in a refusal.
+    assert_eq!(
+        reach(&["fd00::2", "10.0.0.5"]),
+        Ok(local("fd00::2")),
+        "all local network"
+    );
+    // A global address among the answers is where it is connected to.
+    assert_eq!(reach(&["10.0.0.5", "8.8.8.8"]), Ok(Reach::Global));
+    assert_eq!(reach(&["127.0.0.1", "8.8.8.8"]), Ok(Reach::Global));
+    // Blocked addresses do not count.
+    assert_eq!(reach(&["127.0.0.1", "10.0.0.5"]), Ok(local("10.0.0.5")));
+    assert_eq!(
+        reach(&["127.0.0.1", "169.254.169.254"]),
+        Err(UrlBlocked::NoPermittedAddress {
+            host: "seed.test".into(),
+            rejected: vec![
+                (ip("127.0.0.1"), BlockReason::Loopback),
+                (ip("169.254.169.254"), BlockReason::LinkLocal),
+            ],
+        })
+    );
+    // Nothing to judge.
+    assert_eq!(reach(&[]), Ok(Reach::Global));
+    assert_eq!(
+        AddressPolicy::disabled().reach_of_answer("seed.test", &sockets(&["127.0.0.1"])),
+        Ok(Reach::Global)
+    );
+    // The classes of the policy, not only the built-in ones.
+    let overridden = AddressPolicy::enforcing().with_class(ip("127.0.0.1"), LocalNetwork);
+    assert_eq!(
+        overridden.reach_of_answer("seed.test", &sockets(&["127.0.0.1"])),
+        Ok(local("127.0.0.1"))
+    );
+}
+
+#[test]
+fn a_local_network_url_may_not_have_a_query_and_may_not_be_reached_from_a_public_one() {
+    let policy = AddressPolicy::enforcing();
+    let plain = url("http://seed.test/a");
+    let with_query = url("http://seed.test/a?token=1");
+    let lan = local("10.0.0.5");
+    type Case<'a> = (&'a Url, Reach, Option<Reach>, Result<(), UrlBlocked>);
+    let table: Vec<Case> = vec![
+        // Public, anywhere, with or without a query.
+        (&plain, Reach::Global, None, Ok(())),
+        (&with_query, Reach::Global, None, Ok(())),
+        (&with_query, Reach::Global, Some(Reach::Global), Ok(())),
+        (&plain, Reach::Global, Some(lan), Ok(())),
+        // Local network: as a first request, or from another local-network request.
+        (&plain, lan, None, Ok(())),
+        (&plain, lan, Some(lan), Ok(())),
+        (
+            &with_query,
+            lan,
+            None,
+            Err(UrlBlocked::QueryOnLocalNetwork { ip: ip("10.0.0.5") }),
+        ),
+        (
+            &with_query,
+            lan,
+            Some(lan),
+            Err(UrlBlocked::QueryOnLocalNetwork { ip: ip("10.0.0.5") }),
+        ),
+        // From a public address: never.
+        (
+            &plain,
+            lan,
+            Some(Reach::Global),
+            Err(UrlBlocked::RedirectToLocalNetwork { ip: ip("10.0.0.5") }),
+        ),
+        // Both rules apply: the query is what is reported.
+        (
+            &with_query,
+            lan,
+            Some(Reach::Global),
+            Err(UrlBlocked::QueryOnLocalNetwork { ip: ip("10.0.0.5") }),
+        ),
+    ];
+    for (url, reach, from, expected) in table {
+        assert_eq!(policy.admit(url, reach, from), expected, "{url} {reach:?}");
+    }
+    // A policy that does not enforce admits everything.
+    assert_eq!(
+        AddressPolicy::disabled().admit(&with_query, lan, Some(Reach::Global)),
+        Ok(())
+    );
+}
+
+#[test]
+fn a_connection_for_public_addresses_only_takes_the_global_ones() {
+    let policy = AddressPolicy::enforcing();
+    let public = |texts: &[&str]| policy.filter_public_addresses("seed.test", sockets(texts));
+    assert_eq!(public(&["8.8.8.8"]), Ok(sockets(&["8.8.8.8"])));
+    assert_eq!(
+        public(&["10.0.0.1", "127.0.0.1", "8.8.8.8", "2606:4700::1"]),
+        Ok(sockets(&["8.8.8.8", "2606:4700::1"]))
+    );
+    // Only the local network: the name has moved (or never was public).
+    assert_eq!(
+        public(&["127.0.0.1", "10.0.0.1", "192.168.0.1"]),
+        Err(UrlBlocked::LocalNetworkNotAllowed {
+            host: "seed.test".into(),
+            ip: ip("10.0.0.1"),
+        })
+    );
+    // Nothing but blocked addresses is the same error as for the other connections.
+    assert_eq!(
+        public(&["127.0.0.1"]),
+        Err(UrlBlocked::NoPermittedAddress {
+            host: "seed.test".into(),
+            rejected: vec![(ip("127.0.0.1"), BlockReason::Loopback)],
+        })
+    );
+    assert_eq!(public(&[]), Ok(vec![]));
+    assert_eq!(
+        AddressPolicy::disabled().filter_public_addresses("seed.test", sockets(&["10.0.0.1"])),
+        Ok(sockets(&["10.0.0.1"]))
+    );
+    // The other filter, for comparison, takes the local network when it is all there is.
+    assert_eq!(
+        policy.filter_addresses("seed.test", sockets(&["10.0.0.1"])),
+        Ok(sockets(&["10.0.0.1"]))
+    );
+}
+
+#[tokio::test]
+async fn the_public_only_resolver_refuses_a_name_that_moved_into_the_local_network() {
+    let fake = FakeResolver::new();
+    // The answers of successive lookups: public, then private, then blocked.
+    fake.answer("moving.test", &["8.8.8.8", "10.0.0.1"]);
+    fake.answer("moving.test", &["10.0.0.1", "192.168.0.7"]);
+    fake.answer("moving.test", &["127.0.0.1"]);
+    let strict = filtering(&fake, AddressPolicy::enforcing()).public_only();
+    assert_eq!(
+        lookup(&strict, "moving.test").await.unwrap(),
+        sockets(&["8.8.8.8"])
+    );
+    let error = lookup(&strict, "moving.test").await.unwrap_err();
+    assert_eq!(
+        blocked_error(error.as_ref()),
+        UrlBlocked::LocalNetworkNotAllowed {
+            host: "moving.test".into(),
+            ip: ip("10.0.0.1"),
+        }
+    );
+    let error = lookup(&strict, "moving.test").await.unwrap_err();
+    assert!(matches!(
+        blocked_error(error.as_ref()),
+        UrlBlocked::NoPermittedAddress { .. }
+    ));
+
+    // The ordinary resolver accepts the local network when nothing public is there.
+    let fake = FakeResolver::new();
+    fake.answer("lan.test", &["10.0.0.1", "192.168.0.7"]);
+    let normal = filtering(&fake, AddressPolicy::enforcing());
+    assert_eq!(
+        lookup(&normal, "lan.test").await.unwrap(),
+        sockets(&["10.0.0.1", "192.168.0.7"])
+    );
+    // And the public-only one passes everything when the policy is off, `localhost` too.
+    fake.answer("localhost", &["127.0.0.1"]);
+    let off = filtering(&fake, AddressPolicy::disabled()).public_only();
+    assert_eq!(
+        lookup(&off, "lan.test").await.unwrap(),
+        sockets(&["10.0.0.1", "192.168.0.7"])
+    );
+    assert_eq!(
+        lookup(&off, "localhost").await.unwrap(),
+        sockets(&["127.0.0.1"])
+    );
+    // It still refuses the names that mean this machine, and exempts the trusted ones.
+    let strict = FilteringResolver::new(
+        fake.clone(),
+        AddressPolicy::enforcing(),
+        HashSet::from(["lan.test".to_owned()]),
+    )
+    .public_only();
+    assert_eq!(
+        blocked_error(lookup(&strict, "localhost").await.unwrap_err().as_ref()),
+        UrlBlocked::LocalHostname("localhost".into())
+    );
+    assert_eq!(
+        lookup(&strict, "lan.test").await.unwrap(),
+        sockets(&["10.0.0.1", "192.168.0.7"])
+    );
+}
+
+#[test]
+fn the_rules_of_a_redirect_that_need_no_address() {
+    let first = url("http://a.example/x");
+    let table: Vec<(Vec<Url>, Url, Result<(), UrlBlocked>)> = vec![
+        (vec![first.clone()], url("http://b.example/y"), Ok(())),
+        (
+            vec![first.clone()],
+            url("ftp://b.example/y"),
+            Err(UrlBlocked::Scheme("ftp".into())),
+        ),
+        (
+            vec![first.clone()],
+            url("http://a.example/x#frag"),
+            Err(UrlBlocked::RedirectLoop {
+                host: "a.example".into(),
+            }),
+        ),
+        (
+            vec![url("https://a.example/x")],
+            url("http://b.example/y"),
+            Err(UrlBlocked::HttpsDowngrade),
+        ),
+        (
+            vec![url("http://a.example/x")],
+            url("https://b.example/y"),
+            Ok(()),
+        ),
+    ];
+    for (previous, next, expected) in table {
+        assert_eq!(check_redirect(&previous, &next), expected, "{next}");
+    }
+    // The fifth redirect is followed, the sixth is not.
+    let chain = |n: usize| -> Vec<Url> {
+        (0..n)
+            .map(|i| url(&format!("http://h{i}.example/")))
+            .collect()
+    };
+    assert_eq!(
+        check_redirect(&chain(MAX_REDIRECTS), &url("http://next.example/")),
+        Ok(())
+    );
+    assert_eq!(
+        check_redirect(&chain(MAX_REDIRECTS + 1), &url("http://next.example/")),
+        Err(UrlBlocked::TooManyRedirects)
     );
 }

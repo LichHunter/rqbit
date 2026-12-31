@@ -212,8 +212,8 @@ impl Session {
         );
     }
 
-    /// The HTTP client for web seeds, which checks every URL against the address policy
-    /// ([`SessionOptions::allow_local_web_seeds`]).
+    /// The HTTP client for web seeds, which checks every URL it goes to against the address
+    /// policy ([`SessionOptions::allow_local_web_seeds`]): see `WebSeedHttp::send_range`.
     #[allow(
         dead_code,
         reason = "the web seed worker calls it once it moves off web_seed_client"
@@ -222,9 +222,10 @@ impl Session {
         &self.web_seed_http
     }
 
-    /// The bare client of [`Self::web_seed_http`]: it has the redirect and resolver rules, but
-    /// not the check of the URL of a request. For the callers that have not moved to
-    /// `web_seed_http().get(url)`; remove with the last of them.
+    /// The old client of [`Self::web_seed_http`]: it follows redirects by itself, with the
+    /// rules that need no lookup. For the callers that have not moved to
+    /// `web_seed_http().send_range(..)`; remove with the last of them, and with
+    /// `WebSeedHttp::client`, `redirect_decision` and the `legacy` client.
     pub(crate) fn web_seed_client(&self) -> &reqwest::Client {
         self.web_seed_http.client()
     }
