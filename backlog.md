@@ -165,10 +165,20 @@
     > Fixed. `into_add_torrent` now passes the stored trackers as the add options' trackers on the saved-file path too, and `tracker_tiers_of` skips custom trackers the file already lists (and adds no empty tier), so a restart does not add a duplicate tier or announce twice. Tests: `trackers_added_with_a_torrent_survive_a_restart` (failed before with `[]`) and three unit tests in session/add.rs.
     > 
     > Not tested directly: a magnet added with `tr=` that has since resolved. By code its trackers are the live torrent's, so they are stored and restored by the same path, but no test resolves a magnet. The Postgres store was not run; it builds the same entry from the live torrent, so it should behave the same.
-  - [ ] [P1] BEP 19: decide SSRF mitigation for web seed URLs *(tags: bep19 security, id: i-o59sfqyg, created: 2026-12-31T12:30:25Z, updated: 2026-12-31T12:30:25Z)*
-    > A .torrent can list web seeds on loopback, private or link-local addresses (for example cloud metadata endpoints or services on the user's LAN), and rqbit will send GET requests with Range headers to them. Only http/https, no credentials, at most 32 URLs, redirects limited to 5 and never from https to http. libtorrent has `ssrf_mitigation` for this. Decide the default (block private/loopback unless an option allows it) and the opt-out; the tests use loopback servers so they need the opt-out. The user decided private torrents may use web seeds; this is a separate question.
-  - [ ] [P2] BEP 19: end-to-end tests for v2-only and hybrid torrents, and for redirects and timeouts *(tags: bep19 tests, priority: P2, id: i-za8zrwyo, created: 2026-12-31T12:30:25Z, updated: 2026-12-31T12:30:25Z)*
-    > Engine download tests cover single-file and BEP 47 (padding) torrents. Not covered end to end: v2-only and hybrid torrents (URL building from raw_name/raw_path is unit-tested only), redirects (policy: max 5, no https to http downgrade; server has a Redirect fault), the 30 s read timeout, Truncate and ServerError retry/backoff (backoff is real time, 1 s doubling to 60 s, so a test needs an injectable clock or a configurable backoff). Also the mixed web seed plus peer test only checks the result, not that both contributed.
+  - [x] [P1] BEP 19: SSRF mitigation for web seed, tracker and .torrent URL requests *(tags: bep19 security, progress: 100, id: i-o59sfqyg, created: 2026-12-31T12:30:25Z, updated: 2026-12-31T19:42:15Z)*
+    > Done. One address policy (`url_policy.rs`) now covers web seeds, HTTP(S) trackers, UDP trackers and `.torrent` URL fetches.
+    > 
+    > An earlier version of this item claimed that libtorrent blocks private and loopback web seeds. That was wrong. libtorrent's `ssrf_mitigation` only does this: a web seed on the local network may not have a query string (also after a redirect); a web seed on a global address may not redirect to a local-network address; an HTTP(S) tracker on loopback needs a path starting with `/announce` (also after a redirect). It does not block private or loopback web seeds.
+    > 
+    > What rqbit does:
+    > - Web seeds: loopback, link-local (cloud metadata), unspecified, multicast and other reserved ranges are always refused. Private networks are allowed, with the query-string and global-to-local-redirect rules. `SessionOptions::allow_local_web_seeds` (CLI `--allow-local-web-seeds`) turns the address rules off for web seeds; scheme, redirect limit (5), loops and https-to-http stay on.
+    > - Host names are judged by a lookup before each request and each redirect, and the connection is pinned to the judged class (a strict client for public hops, a normal one for local hops), so a name that moves into a private network between lookup and connect fails closed. Redirects are followed by `PolicyHttp::send` itself.
+    > - Trackers and `.torrent` URLs: loopback and private networks stay allowed (local trackers are normal), blocked classes never are, a public address may not redirect to loopback or the local network. A loopback tracker needs a path with an `announce` or `scrape` segment: a deliberate relaxation of libtorrent's strict `/announce` prefix, because scrape URLs and keys in the path (`/<key>/announce`) are normal. No opt-out.
+    > - `.torrent` URL downloads are capped at 64 MiB.
+    > 
+    > Remaining limit: a proxy that resolves names itself (`socks5h`, an HTTP proxy from the environment) cannot be pinned; IP literals and the rules that need no lookup still apply. rqbit's own configured proxy only accepts `socks5://`.
+  - [x] [P2] BEP 19: end-to-end tests for v2-only and hybrid torrents, and for redirects and timeouts *(tags: bep19 tests, priority: P2, progress: 100, id: i-za8zrwyo, created: 2026-12-31T12:30:25Z, updated: 2026-12-31T19:42:15Z)*
+    > Done. Covered by: `protocol_web_seeds_v2` (v2-only and hybrid, single file and folder, padding gaps never requested, empty files, percent-encoded and non-UTF-8 names, private torrents, web seed as option and as `url-list`), `protocol_web_seeds_lifecycle` (pause with a request in flight, finished and nothing-selected torrents, selecting files, 404/403/5xx, two seeds, streaming), `protocol_web_seeds_options` (timeouts, backoff, strikes, a trickling server, a body that stops mid-way), `protocol_web_seeds_memory` (a 1 GiB piece under an address-space limit), `protocol_web_seeds_mixed` (web seeds and peers in one download, stealing, ban, pause), redirect and rebinding tests against real servers in `web_seed_http`, and libtorrent interop scenarios.
   - [ ] [P3] BEP 19: magnet ws= parameter, web seeds in the API, one request for several pieces *(tags: bep19 feature, priority: P3, id: i-k2haj6za, created: 2026-12-31T12:30:25Z, updated: 2026-12-31T12:30:25Z)*
     > Not done: (1) the magnet `ws=` parameter (the add option works for magnets); (2) web seeds are not shown in the HTTP API or per-torrent stats (only their bytes count in the fetched totals), and there is no way to add or remove one on a running torrent; (3) each piece is its own Range request per file part, so a large sequential download makes many small requests; asking for a run of pieces in one request would be faster. BEP 17 (httpseeds) is out of scope. The Postgres `web_seeds` column is written and read but not exercised by a test run here (no database); see the Postgres CI item.
 - [x] [P2] Pay down the clippy clarity baseline *(tags: lint refactor, priority: P2, progress: 100, id: i-rpxzn1dd, created: 2026-12-30T17:19:55Z, updated: 2026-12-30T19:45:02Z)*
@@ -210,6 +220,10 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-31T19:42:15.432Z | i-za8zrwyo | item_edited | body |
+| 2026-12-31T19:42:15.432Z | i-za8zrwyo | status_changed | open → done |
+| 2026-12-31T19:42:15.414Z | i-o59sfqyg | item_edited | title, body |
+| 2026-12-31T19:42:15.414Z | i-o59sfqyg | status_changed | open → done |
 | 2026-12-31T12:30:25.500Z | i-k2haj6za | item_created | BEP 19: magnet ws= parameter, web seeds in the API, one request for several pieces |
 | 2026-12-31T12:30:25.434Z | i-za8zrwyo | item_created | BEP 19: end-to-end tests for v2-only and hybrid torrents, and for redirects and timeouts |
 | 2026-12-31T12:30:25.409Z | i-o59sfqyg | item_created | BEP 19: decide SSRF mitigation for web seed URLs |
@@ -339,4 +353,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-31T12:30:25Z | checksum: sha256:130a72a1a625b442ea2fe5abe5e5fcbe7e81511e7821588bd5c80f1bb859355e | entries: 75 | history: 126 -->
+<!-- saved: 2026-12-31T19:42:15Z | checksum: sha256:13548a8aefdee3a821e80950cc04f35b06d56d7ba79c0db199eaeea423e5c406 | entries: 75 | history: 130 -->
