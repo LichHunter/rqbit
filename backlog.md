@@ -161,14 +161,10 @@
     > Cause (code): `restore_persisted_torrents` pushes one `add_torrent` future per stored torrent and loops until all have finished. A stored torrent without a usable .torrent file falls back to a magnet, and a magnet add resolves its metadata inside `add_torrent` before the torrent is registered, so with a peer source that never delivers the metadata it never finishes. Without any peer source it fails at once ("no known way to resolve peers") and is listed in the error state (6fd373ea), so that case is not affected.
     > 
     > Fix to consider: add magnet fallbacks in the background and list them as failed only when resolution ends. Mind the id: `preferred_id` is used as is, so a torrent added meanwhile could take it. Remove the #[ignore] from the test when fixed.
-  - [ ] [P1] Trackers given at add time are lost on restart when the torrent is restored from its saved file *(tags: persistence bug, id: i-9tpplbgj, created: 2026-12-31T11:19:18Z, updated: 2026-12-31T11:19:18Z)*
-    > Found while building the control for i-tl45fyg3; reproduced by the ignored test `trackers_added_with_a_torrent_survive_a_restart` (tests/restore_failures.rs): a torrent added from .torrent bytes with `AddTorrentOptions::trackers` has `shared().trackers == []` after a restart.
+  - [x] [P1] Trackers given at add time are lost on restart when the torrent is restored from its saved file *(tags: persistence bug, progress: 100, id: i-9tpplbgj, created: 2026-12-31T11:19:18Z, updated: 2026-12-31T11:26:13Z)*
+    > Fixed. `into_add_torrent` now passes the stored trackers as the add options' trackers on the saved-file path too, and `tracker_tiers_of` skips custom trackers the file already lists (and adds no empty tier), so a restart does not add a duplicate tier or announce twice. Tests: `trackers_added_with_a_torrent_survive_a_restart` (failed before with `[]`) and three unit tests in session/add.rs.
     > 
-    > Cause (code): `SerializedTorrent::into_add_torrent` passes the stored trackers on only in the magnet fallback. For `TorrentFileBytes` the options carry `paused`, `output_folder`, `only_files` and `overwrite`, so trackers that are not in the metainfo are dropped, and the next `store` rewrites the entry without them (the stored list is rebuilt from the live torrent).
-    > 
-    > Not checked: a torrent added by magnet link with `tr=` trackers. Its saved bytes may or may not carry them; check this first, since it is the more common way to add extra trackers. Also not checked: the same for the Postgres store.
-    > 
-    > Fix to consider: pass the stored trackers as `opts.trackers` on the bytes path too (they merge with the metainfo's, see `tracker_tiers_of`). Remove the #[ignore] from the test when fixed.
+    > Not tested directly: a magnet added with `tr=` that has since resolved. By code its trackers are the live torrent's, so they are stored and restored by the same path, but no test resolves a magnet. The Postgres store was not run; it builds the same entry from the live torrent, so it should behave the same.
 - [x] [P2] Pay down the clippy clarity baseline *(tags: lint refactor, priority: P2, progress: 100, id: i-rpxzn1dd, created: 2026-12-30T17:19:55Z, updated: 2026-12-30T19:45:02Z)*
   > Done. All 27 `#[expect(clippy::too_many_lines)]` and 11 `#![expect(clippy::excessive_nesting)]` baselines are removed; `rg 'expect\(clippy::(too_many_lines|excessive_nesting)\)' crates` finds nothing. The five largest files were split into modules: `torrent_state/live/mod.rs` (3816 to 599 lines), `session.rs` (2867 to 302), `create_torrent_file.rs` (1987 to 162), `tracker_comms/src/client.rs` (1884 to 164) and `peer_connection.rs` (1821 to 240).
   > 
@@ -208,6 +204,8 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-31T11:26:13.596Z | i-9tpplbgj | item_edited | body |
+| 2026-12-31T11:26:13.596Z | i-9tpplbgj | status_changed | open → done |
 | 2026-12-31T11:19:18.168Z | i-9tpplbgj | item_created | Trackers given at add time are lost on restart when the torrent is restored from its saved file |
 | 2026-12-31T11:19:18.130Z | i-tl45fyg3 | item_edited | body |
 | 2026-12-31T11:10:23.389Z | i-tl45fyg3 | item_created | Restore waits for every torrent: an unresolved magnet fallback can block Session::new |
@@ -327,4 +325,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-31T11:19:18Z | checksum: sha256:153632bc6d23656705331546167c8c61dfdf206aa78d4f93a7623a4216831f80 | entries: 72 | history: 116 -->
+<!-- saved: 2026-12-31T11:26:13Z | checksum: sha256:03f6ba46c0bf3583b848484aa7a83fb1e95d00bbaa231a0f23bdd4e7e16ebea0 | entries: 72 | history: 118 -->
