@@ -677,6 +677,33 @@ fn error_messages_say_what_was_refused_and_never_the_query() {
 }
 
 #[test]
+fn every_block_reason_has_a_message_that_reads_after_the_address() {
+    for (reason, text) in [
+        (BlockReason::Loopback, "a loopback address"),
+        (BlockReason::LinkLocal, "a link-local address"),
+        (BlockReason::Unspecified, "an unspecified address"),
+        (
+            BlockReason::ThisNetwork,
+            "in the \"this network\" range 0.0.0.0/8",
+        ),
+        (BlockReason::Multicast, "a multicast address"),
+        (BlockReason::Broadcast, "the broadcast address"),
+        (BlockReason::Reserved, "in a reserved range"),
+        (BlockReason::Documentation, "in a documentation range"),
+    ] {
+        assert_eq!(reason.to_string(), text);
+        let error = UrlBlocked::Address {
+            ip: ip("192.0.2.1"),
+            reason,
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("the address 192.0.2.1 is {text}")
+        );
+    }
+}
+
+#[test]
 fn the_rejected_addresses_of_a_lookup_are_listed_up_to_four() {
     let rejected: Vec<_> = (1..=6)
         .map(|n| (ip(&format!("127.0.0.{n}")), BlockReason::Loopback))
@@ -1449,6 +1476,23 @@ async fn a_disabled_policy_does_not_filter_the_resolver() {
     assert_eq!(
         lookup(&resolver, "localhost").await.unwrap(),
         sockets(&["127.0.0.1"])
+    );
+}
+
+#[test]
+fn filtering_addresses_directly_follows_the_policy_too() {
+    let answer = sockets(&["127.0.0.1", "::1", "169.254.169.254", "10.0.0.1"]);
+    assert_eq!(
+        AddressPolicy::disabled().filter_addresses("x.test", answer.clone()),
+        Ok(answer.clone())
+    );
+    assert_eq!(
+        AddressPolicy::enforcing().filter_addresses("x.test", answer),
+        Ok(sockets(&["10.0.0.1"]))
+    );
+    assert_eq!(
+        AddressPolicy::enforcing().filter_addresses("x.test", vec![]),
+        Ok(vec![])
     );
 }
 

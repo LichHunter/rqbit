@@ -356,6 +356,8 @@ async fn web_seeds_survive_a_restart_and_are_used_after_it() -> Result<()> {
                 listen: None,
                 disable_trackers: true,
                 disable_local_service_discovery: true,
+                // The web seed server of the test is on loopback.
+                allow_local_web_seeds: true,
                 ..Default::default()
             },
         )

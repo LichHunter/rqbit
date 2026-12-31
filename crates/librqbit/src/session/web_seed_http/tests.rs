@@ -901,3 +901,47 @@ async fn the_bare_client_of_a_session_refuses_redirects_to_metadata_addresses() 
     ));
     assert_eq!(server.request_count(), 1);
 }
+
+#[tokio::test]
+async fn a_session_with_a_proxy_on_localhost_still_reaches_web_seeds_through_it() {
+    // The proxy is configured by name and resolves to loopback: the name is the operator's, so
+    // it is not filtered (and a web seed's name that resolved there would be).
+    let proxy = FakeSocks::start().await;
+    let folder = tempfile::TempDir::new().unwrap();
+    let session = Session::new_with_opts(
+        folder.path().to_owned(),
+        SessionOptions {
+            dht: None,
+            persistence: None,
+            listen: None,
+            disable_trackers: true,
+            disable_local_service_discovery: true,
+            connect: Some(crate::ConnectionOptions {
+                proxy_url: Some(format!("socks5://localhost:{}", proxy.address.port())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let url = Url::parse("http://8.8.8.8:8080/a.bin").unwrap();
+    let error = session
+        .web_seed_http()
+        .get(&url)
+        .unwrap()
+        .send()
+        .await
+        .unwrap_err();
+    // The proxy refuses every connection; what matters is that it was asked, for the address.
+    assert!(UrlBlocked::in_chain(&error).is_none(), "{error:?}");
+    assert_eq!(
+        *proxy.destinations.lock(),
+        [Destination::Ip("8.8.8.8".parse().unwrap(), 8080)]
+    );
+    // Literals on this machine are refused before the proxy is asked.
+    let refused = Url::parse("http://127.0.0.1:8080/a.bin").unwrap();
+    assert!(session.web_seed_http().get(&refused).is_err());
+    assert_eq!(proxy.destinations.lock().len(), 1);
+}

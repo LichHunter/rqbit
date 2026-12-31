@@ -35,6 +35,8 @@ impl LocalSession {
                     persistence: None,
                     disable_trackers: !trackers,
                     disable_local_service_discovery: true,
+                    // The test servers, web seeds included, are on loopback.
+                    allow_local_web_seeds: true,
                     ipv4_only: listen_addr.is_ipv4(),
                     listen: Some(ListenerOptions {
                         mode,
