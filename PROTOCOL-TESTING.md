@@ -1039,8 +1039,10 @@ IPv6 trackers/DHT with libtorrent as the peer.
 A torrent's `url-list` (a string or a list) and `AddTorrentOptions::web_seeds` name HTTP
 servers that have the torrent's files. Each one gets a task that reserves pieces from the
 piece tracker as a peer would (under a made-up address, so stealing and releasing work), reads
-them with `Range` requests and hands them to the code that handles a peer's chunks, which
-writes them and checks the hash. Private torrents may use web seeds.
+them with `Range` requests (one request for a run of consecutive pieces of one file, see
+"Batches") and hands them to the code that handles a peer's chunks, which writes them and checks
+the hash. Private torrents may use web seeds. A web seed never takes a piece from a peer, and a
+peer can take a piece over from a web seed that is slow with it.
 
 | Requirement | Implementation | Test |
 | --- | --- | --- |
@@ -1051,19 +1053,127 @@ writes them and checks the hash. Private torrents may use web seeds.
 | `404` skips the file, `401`/`403` or a server that ignores `Range` drops the web seed, other failures back off (1 s doubling to 60 s) | `FetchError::remedy` | `each_failure_has_the_remedy_that_fits_it` (fails if an ignored range becomes a retry) |
 | Download limits and counters | `wait_for_download_ratelimits`, fetched bytes of the torrent and the session | `a_single_file_torrent_downloads_from_a_web_seed_alone` |
 | Options and restarts | `AddTorrentOptions::web_seeds`, `SerializedTorrent::web_seeds` (JSON; Postgres column `web_seeds`) | `web_seeds_survive_a_restart_and_are_used_after_it` (fails with `[]` if the list is not stored) |
+| Timers and limits | `WebSeedOptions` (`first_byte_timeout`, `read_timeout`, `min_rate`, backoff, `max_strikes`, `idle_recheck`, `max_batch_bytes`); a request may take `first_byte_timeout` plus bytes asked / `min_rate` in all | `protocol_web_seeds_options.rs`: a trickling server, a body that stops half way, strikes, backoff |
+| Memory | The body is cut into chunks as it arrives and each chunk is written at once: a chunk and one network read are held, never a piece or a batch | `protocol_web_seeds_memory.rs` (a 1 GiB piece) and `protocol_web_seeds_batch_memory.rs` (a batch larger than the address space the test allows), both under `RLIMIT_AS`; a mutant that collects the body aborts them |
+| v2 and hybrid | Padding (v2 gaps, BEP 47 `.pad` files) is zero-filled, never requested, and ends a run of pieces; names are the raw bytes of the metainfo | `protocol_web_seeds_v2.rs` (single file, folders, empty files, odd names, private, as option and as `url-list`) |
+| Magnet links | `ws=` parameters of a magnet are web seeds of the torrent | `protocol_web_seeds_magnet.rs` (v1, v2-only and hybrid magnets, across a restart, metadata from a peer) |
+| Creating | `CreateTorrentOptions::web_seeds`, `rqbit share --web-seed URL` (repeatable) and `POST /torrents/create?web_seeds=` write a `url-list` | `protocol_web_seeds_create.rs` (v1, v2 and hybrid torrents, single file and folder, are downloaded from the web seed alone; a bad web seed creates nothing) |
+| Adding and removing while the torrent runs | `ManagedTorrent::add_web_seed` / `remove_web_seed`; `GET`, `POST` and `DELETE /torrents/{id}/web_seeds` (JSON body `{"url": "..."}`); at most 32 per torrent; a removed web seed stays removed after a restart | `torrent_state/web_seeds/tests.rs` (a removal abandons the request and gives every reserved piece back; ids are never reused), `protocol_web_seeds_runtime.rs` (restarts; seeds from a magnet and from the `url-list`) |
+| Stats | `GET /torrents/{id}/stats/v1`, `live.web_seeds`: per web seed `id`, `url` (a query is written `?[redacted]`, there is no fragment), `state` (`{"type": "idle" or "fetching" or "backing_off" or "disabled" or "banned", ...}`), `requests` (every HTTP request that was sent, each hop of a redirect included), `fetched_bytes`, `pieces_ok`, `failures`, `strikes`, `last_error` | `protocol_web_seeds_stats.rs`, including a test that no token of a URL reaches a log line at TRACE |
+| Web seeds and peers in one download | One piece tracker: reservation, stealing, bans and pauses work the same for both | `protocol_web_seeds_mixed.rs`: a peer takes a piece over from a web seed, a peer that leaves gives its piece back for the web seed, a web seed that sends wrong bytes is banned and the peer completes the torrent, pause and unpause with both sources |
 
 The test server (`librqbit_protocol_test_support::web_seed::WebSeedServer`) records every
 request and injects faults (ignored range, 404, 403, 500, wrong bytes, truncation, redirect,
 held responses).
 
-Not covered: v2-only and hybrid downloads end to end, redirects, timeouts and the backoff
-timing, the Postgres column against a real database, the magnet `ws=` parameter, and any
-protection against web seed URLs on private addresses. These are in the backlog.
+### Batches
+
+One request gets several consecutive pieces of one file. `WebSeedOptions::max_batch_bytes`
+(default 4 MiB; at most one piece, or `0`, is one request per piece) bounds how many bytes of
+pieces a web seed reserves for one request. On loopback, a file of 64 pieces of 256 KiB took 64
+requests and 144 ms with a request per piece, and 4 requests and 40 ms with 4 MiB (60 ms with
+1 MiB).
+
+- A run ends at the end of a file, at padding that separates two files, at a piece that holds the
+  end of one file and the start of the next (that piece is got on its own), at a file that the
+  server cannot give, and at a piece that is not waiting in the queue (reserved, had, or not
+  selected). Nothing is stolen to fill a run.
+- The answer is cut into pieces as it arrives. Each piece goes through what a single piece goes
+  through: written chunk by chunk, checked when the last chunk is written.
+- A piece that fails its check is one strike and the rest of the batch goes on (the answer is
+  where the next piece starts); the last strike bans the web seed and gives the rest back.
+- A server may answer with less of the range than was asked (RFC 9110). If it starts at the
+  right byte, the pieces that are complete are kept, the rest is given back and asked for again,
+  and there is no strike. An answer that starts anywhere else, or one that is shorter than the
+  first piece, is the wrong range.
+- A piece that a peer takes over, or completes, while the batch is on its way is read and dropped
+  without being written or counted, and the rest goes on. A pause, a removal of the web seed, or
+  any failure gives every piece that was not completed back.
+- A file that is deselected in the middle of a batch is not got on with. A piece that is given
+  back after its file was deselected is not queued again (a bug that was found here: it was).
+- The time a request may take is for all the bytes of the batch.
+- The state of a web seed, `fetching {piece}`, is the piece that the answer is at.
+
+Tests: `protocol_web_seeds_batch.rs` (request counts and exact ranges for single files, padding,
+folders, empty files and the short last piece; strikes and bans in the middle of a batch; short
+and broken answers; pause; two web seeds; deselection; steals and completions in the middle),
+`torrent_state/live/web_seed/batch_tests.rs`, `piece_tracker.rs` and `chunk_tracker.rs` unit tests.
+
+### Which addresses may be asked
+
+One policy (`url_policy.rs`, `policy_http.rs`) judges the addresses of web seeds, HTTP and HTTPS
+trackers, UDP trackers and `.torrent` URLs. A host name is looked up before each request and each
+redirect, and the connection is made to the address that was judged.
+
+- Web seeds: loopback, link-local (cloud metadata), unspecified, multicast and other reserved
+  addresses are refused. Private networks are allowed, but a web seed on one may not have a query
+  string, and a web seed on a public address may not redirect to a private or local one.
+  `SessionOptions::allow_local_web_seeds` (`--allow-local-web-seeds`, `RQBIT_ALLOW_LOCAL_WEB_SEEDS`)
+  turns the address rules off for web seeds; the scheme, the limit of 5 redirects, loops and
+  https-to-http redirects stay checked.
+- Trackers and `.torrent` URLs: loopback and private networks are allowed (a tracker on the local
+  network is normal), the always-blocked classes are not, and a public address may not redirect to
+  a loopback or private one. An HTTP tracker on loopback needs a path that has an `announce` or
+  `scrape` segment. There is no opt-out. A `.torrent` fetched from a URL is limited to 64 MiB.
+- Query strings and fragments of a web seed URL are not written to stats, errors or logs (a
+  query is `?[redacted]`): signed URLs carry their token there.
+
+libtorrent's `ssrf_mitigation` does less than this, and is not "block private and loopback":
+a web seed on the local network may not have a query string, a web seed on a global address may
+not redirect into the local network, and an HTTP tracker on loopback needs a path that starts
+with `/announce`. rqbit relaxes the last rule, because scrape URLs and keys in the path
+(`/<key>/announce`) are normal and existing users have them.
+
+Tests: `url_policy.rs`, `policy_http/tests.rs` and `session/web_seed_http/tests.rs` (classes,
+redirects, names that move between the lookup and the connection, real servers), and
+`protocol_web_seeds_lifecycle.rs`.
+
+### File names from a torrent
+
+A web seed makes rqbit write the files of a torrent, so the names in a torrent matter as much as
+its URLs. `librqbit_core::path_safety` refuses a torrent that has an empty component, `.`, `..`, a
+path separator or a NUL byte in a name, on every platform. Names that only Windows cannot have
+(device names, characters it forbids, trailing dots and spaces, drive prefixes) are rewritten by
+a function of the name alone, as libtorrent does, so every code path agrees on the name on disk.
+The storage layer checks the joined path again.
+
+### rqbit bugs found while doing this
+
+| Bug | Fix |
+| --- | --- |
+| File names that start with a byte order mark (`FF FE 2E 00 2E 00` and the like) decoded to `..`: a torrent could create files outside the output folder (shown end to end at the base commit) | `decode_without_bom_handling`; structural problems refused; a gate in `TorrentMetadata::new` |
+| v1 metadata: a piece length of any size, a `pieces` string of the wrong length, `.` and empty path components, unchecked sums | `MAX_PIECE_LENGTH`, typed `Lengths::new` errors, checked sums |
+| Creating a torrent from a file with a non-UTF-8 name failed; the create endpoint set the wrong headers | Both fixed (`protocol_web_seeds_create.rs`) |
+| A torrent that the session stopped at shutdown was stored as paused by the user, and started paused after a restart (about 1 run in 20 of the hybrid restart tests) | `Session::stop` marks the pause as a shutdown; the stores persist the user's pause only (`src/tests/shutdown_persistence.rs`) |
+| The info hashes of a hybrid torrent were registered with LSD one at a time | `LocalServiceDiscovery::announce_all` |
+| A v2 or hybrid peer that sends no bitfield was not asked for piece layers | Layers are requested after `BITFIELD_WAIT` (1 s) |
+| A `.torrent` fetched from a URL had no size limit | 64 MiB, typed `TorrentFileTooLarge` |
+| Adding a `.torrent` logged the whole file at TRACE, with every URL and token in it | The dump is gone; a test fails if a token reaches the log |
+| A piece given back after its file was deselected was queued again | `mark_piece_broken_if_not_have` queues only a selected piece |
+
+### Not proven, not done
+
+- Windows: the rules for names that only Windows cannot have are tested through a platform flag,
+  not on Windows. Component length and `MAX_PATH` are not handled. A v2 symlink target is not
+  remapped after a name was made unique (this predates the web seed work).
+- A proxy that resolves names itself (`socks5h`, an HTTP proxy from the environment) cannot be
+  pinned to the address that was judged. rqbit's own proxy option accepts `socks5://` only.
+- Host names in a tracker's response (peers) are not filtered; at most 50 are used.
+- The HTTP API returns the full URLs of web seeds (a client needs them to remove one); stats,
+  errors and logs have the redacted form.
+- If a peer takes the first piece of a batch before the request is sent, the request still asks
+  for that piece and drops it: one wasted piece in a narrow window.
+- There is no CLI subcommand to add or remove a web seed of a running torrent; the API has it.
+- Hybrid LSD downloads time out once in a while under extreme load (about 40 busy tasks): not
+  explained. `protocol_phase5_nat` has fixed sleeps of 12 s and 22 s and failed once in a run
+  while the disk was full: not explained. `tests::e2e::test_e2e_download_tcp` times out when two
+  CPUs are shared with four busy loops (it does without web seeds or batching): a 32-peer test
+  with a fixed deadline. All of these are in the backlog.
 
 ### Recorded runs (2026-12-31)
 
 | Check | Result |
 | --- | --- |
-| Whole workspace with the Linux and interop features | 1482 passed, 0 failed, 6 ignored |
-| `protocol_web_seeds` | 8 passed |
-| libtorrent 2.1.2 downloading from the test server alone | 7 scenarios passed |
+| Whole workspace with the Linux and interop features, a Postgres database and the oracle | 1977 passed, 0 failed, 7 ignored (six that were ignored before, and the batching `measure`, which is a measurement that is run by name) |
+| Six of the web seed test files (web seeds, magnet, create, v2, options, batch), 10 runs with 4 busy loops on the 4 CPUs they ran on | 76 passed in each run |
+| libtorrent 2.1.2 downloading from the test server alone | passed, in the full run above |

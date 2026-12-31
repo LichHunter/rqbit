@@ -179,8 +179,18 @@
     > Remaining limit: a proxy that resolves names itself (`socks5h`, an HTTP proxy from the environment) cannot be pinned; IP literals and the rules that need no lookup still apply. rqbit's own configured proxy only accepts `socks5://`.
   - [x] [P2] BEP 19: end-to-end tests for v2-only and hybrid torrents, and for redirects and timeouts *(tags: bep19 tests, priority: P2, progress: 100, id: i-za8zrwyo, created: 2026-12-31T12:30:25Z, updated: 2026-12-31T19:42:15Z)*
     > Done. Covered by: `protocol_web_seeds_v2` (v2-only and hybrid, single file and folder, padding gaps never requested, empty files, percent-encoded and non-UTF-8 names, private torrents, web seed as option and as `url-list`), `protocol_web_seeds_lifecycle` (pause with a request in flight, finished and nothing-selected torrents, selecting files, 404/403/5xx, two seeds, streaming), `protocol_web_seeds_options` (timeouts, backoff, strikes, a trickling server, a body that stops mid-way), `protocol_web_seeds_memory` (a 1 GiB piece under an address-space limit), `protocol_web_seeds_mixed` (web seeds and peers in one download, stealing, ban, pause), redirect and rebinding tests against real servers in `web_seed_http`, and libtorrent interop scenarios.
-  - [ ] [P3] BEP 19: magnet ws= parameter, web seeds in the API, one request for several pieces *(tags: bep19 feature, priority: P3, id: i-k2haj6za, created: 2026-12-31T12:30:25Z, updated: 2026-12-31T12:30:25Z)*
-    > Not done: (1) the magnet `ws=` parameter (the add option works for magnets); (2) web seeds are not shown in the HTTP API or per-torrent stats (only their bytes count in the fetched totals), and there is no way to add or remove one on a running torrent; (3) each piece is its own Range request per file part, so a large sequential download makes many small requests; asking for a run of pieces in one request would be faster. BEP 17 (httpseeds) is out of scope. The Postgres `web_seeds` column is written and read but not exercised by a test run here (no database); see the Postgres CI item.
+  - [x] [P3] BEP 19: magnet ws= parameter, web seeds in the API, one request for several pieces *(tags: bep19 feature, priority: P3, progress: 100, id: i-k2haj6za, created: 2026-12-31T12:30:25Z, updated: 2026-12-31T22:57:03Z)*
+    > Done. `ws=` of a magnet are web seeds (`protocol_web_seeds_magnet.rs`). Web seeds are in the API: `GET`, `POST`, `DELETE /torrents/{id}/web_seeds`, stats under `live.web_seeds`, creating with `--web-seed`. Consecutive pieces of one file are got with one range request (`WebSeedOptions::max_batch_bytes`, default 4 MiB; 64 requests and 144 ms became 4 requests and 40 ms on loopback). See PROTOCOL-TESTING.md, BEP 19.
+  - [ ] [P3] BEP 19: a batch whose first piece was taken over before the request still asks for that piece *(tags: bep19 perf, priority: P3, id: i-ow1rt1pm, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T22:57:03Z)*
+    > If a peer takes the first piece of a batch before the web seed sends its request, the planned range still starts at that piece: it is read and dropped to get to the next ones. Correct, one piece of waste, in a narrow window. Fix: start the range after the pieces that are no longer ours when nothing was requested yet (`get_batch_from_web_seed`, `skip_rest_of_piece`).
+  - [ ] [P2] BEP 19: the add/remove web seed API returns full URLs, tokens included *(tags: bep19 security api, priority: P2, id: i-nqyubm6e, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T22:57:03Z)*
+    > `GET/POST/DELETE /torrents/{id}/web_seeds` return the URLs as given, because a client removes a web seed by URL. Stats, errors and logs have the redacted form and a stable `id`. Decide: remove by `id` and return redacted URLs, or keep and document that the API is as trusted as the add call.
+  - [ ] [P3] Tests with fixed deadlines fail when the CPUs are shared with busy loops *(tags: flake tests, priority: P3, id: i-9e75s0ya, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T22:57:03Z)*
+    > `tests::e2e::test_e2e_download_tcp` (32 peers, no web seeds) times out after 182 s with two CPUs shared by four busy loops, on a tree without batching; it passes alone and in every normal full run. `protocol_phase5_nat` has fixed sleeps (TARGET_HEAD_START 12 s, CONTROL_OBSERVATION 22 s) and failed 4 tests once, while the disk was filling (never reproduced, cause unproven). `dns_preferences_order_...` failed once with "Address already in use" (never reproduced). Hybrid LSD downloads time out once in a while at a load of about 40 (not explained); `libtorrent_discovers_rqbit_via_udp_tracker` oracle shutdown timed out once (hardened, never reproduced in about 60 runs). Look at each only if it comes back; do not lengthen timeouts.
+  - [ ] [P3] File names from torrents: Windows is untested, and two gaps *(tags: windows security, priority: P3, id: i-m0q1h2f0, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T22:57:03Z)*
+    > The Windows rewrite rules (`librqbit_core::path_safety`) are tested through a platform flag, never on Windows. Not handled: component length and MAX_PATH. A v2 symlink target is not remapped after `make_unique` renamed a path (predates the web seed work). A UTF-8 BOM in a name is kept.
+  - [ ] [P3] Address policy: proxies that resolve names, tracker peer hosts, no CLI for runtime web seeds *(tags: bep19 security, priority: P3, id: i-g137laf8, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T22:57:03Z)*
+    > A proxy that resolves names itself (`socks5h`, an HTTP proxy from the environment) cannot be pinned to the address that was judged; rqbit's own proxy option accepts `socks5://` only. Host names in a tracker's response are not filtered (at most 50 are used). There is no CLI subcommand to add or remove a web seed of a running torrent (the API has it). Failed-restore torrents answer `NotResolved` to add/remove; a failed persist of the web seed list only warns.
 - [x] [P2] Pay down the clippy clarity baseline *(tags: lint refactor, priority: P2, progress: 100, id: i-rpxzn1dd, created: 2026-12-30T17:19:55Z, updated: 2026-12-30T19:45:02Z)*
   > Done. All 27 `#[expect(clippy::too_many_lines)]` and 11 `#![expect(clippy::excessive_nesting)]` baselines are removed; `rg 'expect\(clippy::(too_many_lines|excessive_nesting)\)' crates` finds nothing. The five largest files were split into modules: `torrent_state/live/mod.rs` (3816 to 599 lines), `session.rs` (2867 to 302), `create_torrent_file.rs` (1987 to 162), `tracker_comms/src/client.rs` (1884 to 164) and `peer_connection.rs` (1821 to 240).
   > 
@@ -220,6 +230,13 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-31T22:57:03.513Z | i-g137laf8 | item_created | Address policy: proxies that resolve names, tracker peer hosts, no CLI for runtime web seeds |
+| 2026-12-31T22:57:03.447Z | i-m0q1h2f0 | item_created | File names from torrents: Windows is untested, and two gaps |
+| 2026-12-31T22:57:03.380Z | i-9e75s0ya | item_created | Tests with fixed deadlines fail when the CPUs are shared with busy loops |
+| 2026-12-31T22:57:03.314Z | i-nqyubm6e | item_created | BEP 19: the add/remove web seed API returns full URLs, tokens included |
+| 2026-12-31T22:57:03.247Z | i-ow1rt1pm | item_created | BEP 19: a batch whose first piece was taken over before the request still asks for that piece |
+| 2026-12-31T22:57:03.218Z | i-k2haj6za | item_edited | body |
+| 2026-12-31T22:57:03.218Z | i-k2haj6za | status_changed | open → done |
 | 2026-12-31T19:42:15.432Z | i-za8zrwyo | item_edited | body |
 | 2026-12-31T19:42:15.432Z | i-za8zrwyo | status_changed | open → done |
 | 2026-12-31T19:42:15.414Z | i-o59sfqyg | item_edited | title, body |
@@ -353,4 +370,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-31T19:42:15Z | checksum: sha256:13548a8aefdee3a821e80950cc04f35b06d56d7ba79c0db199eaeea423e5c406 | entries: 75 | history: 130 -->
+<!-- saved: 2026-12-31T22:57:03Z | checksum: sha256:819ed861e7fb14cc73d24e050b49d1c27c032f23602c646bd13efa7ace3581ac | entries: 80 | history: 137 -->
