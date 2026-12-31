@@ -143,6 +143,7 @@ pub async fn create_torrent<'a>(
             nodes: Vec::new(),
             announce: None,
             announce_list: vec![trackers],
+            url_list: Vec::new(),
             info: WithRawBytes {
                 data: res.info,
                 raw_bytes: ByteBufOwned(bytes),

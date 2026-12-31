@@ -107,6 +107,11 @@ fn parse_v2_only_torrent(
             .into_iter()
             .map(|(host, port)| (ByteBufOwned::from(host.as_ref()), port))
             .collect(),
+        url_list: borrowed
+            .url_list
+            .into_iter()
+            .map(|url| ByteBufOwned::from(url.as_ref()))
+            .collect(),
     };
     let info_hashes = InfoHashes::from_info_bytes(&info_bytes, false, Some(META_VERSION_V2))?;
     Ok(ParsedTorrentFile {
@@ -156,6 +161,7 @@ fn parse_v1_torrent(
         announce,
         announce_list,
         nodes,
+        url_list,
         info,
         ..
     } = parsed.clone_to_owned(Some(&bytes));
@@ -164,6 +170,7 @@ fn parse_v1_torrent(
             announce,
             announce_list,
             nodes,
+            url_list,
         },
         v1: Some(info.data),
         v2,
@@ -284,7 +291,7 @@ mod tests {
     use itertools::Itertools;
     use librqbit_core::torrent_metainfo::{TorrentMetaV1, torrent_from_bytes};
 
-    use super::torrent_file_from_info_bytes;
+    use super::{torrent_file_from_info_bytes, torrent_from_bytes as parse_torrent};
 
     #[test]
     fn test_torrent_file_from_info_and_bytes() {
@@ -306,5 +313,15 @@ mod tests {
         assert_eq!(parsed.info_hash, generated_parsed.info_hash);
         assert_eq!(parsed.info, generated_parsed.info);
         assert_eq!(parsed_trackers, get_trackers(&generated_parsed));
+    }
+
+    #[test]
+    fn a_v1_torrent_keeps_its_web_seeds() {
+        let mut bytes = b"d4:infod6:lengthi1e4:name1:a12:piece lengthi16384e6:pieces20:".to_vec();
+        bytes.extend_from_slice(&[0; 20]);
+        bytes.extend_from_slice(b"e8:url-list15:http://a.test/xe");
+        let parsed = parse_torrent(bytes.into()).unwrap();
+        let urls: Vec<&[u8]> = parsed.top.url_list.iter().map(|u| u.as_ref()).collect();
+        assert_eq!(urls, [&b"http://a.test/x"[..]]);
     }
 }

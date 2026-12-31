@@ -393,6 +393,7 @@ mod tests {
             nodes: Vec::new(),
             announce: None,
             announce_list: vec![],
+            url_list: vec![],
             info: bencode::WithRawBytes {
                 data: TorrentMetaV1Info {
                     name: name.map(|n| n.as_bytes().into()),

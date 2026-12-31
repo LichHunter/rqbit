@@ -185,6 +185,136 @@ fn valid_bootstrap_host(bytes: &[u8]) -> bool {
         });
 }
 
+/// How many web seeds (BEP 19 `url-list` entries) of a `.torrent` are kept. More are dropped,
+/// not an error: the file is still a good torrent.
+pub const MAX_WEB_SEEDS: usize = 32;
+
+/// BEP 19 `url-list`: a single URL, or a list of them. Lenient: an entry that is not a byte
+/// string is skipped, a value that is neither a string nor a list is an empty list, and only
+/// the first [`MAX_WEB_SEEDS`] entries are kept. Whether an entry is a usable URL is for the
+/// caller to decide.
+#[allow(clippy::needless_return)]
+fn deserialize_url_list<'de, Deserializer, BufType>(
+    deserializer: Deserializer,
+) -> Result<Vec<BufType>, Deserializer::Error>
+where
+    Deserializer: serde::Deserializer<'de>,
+    BufType: serde::Deserialize<'de> + AsRef<[u8]>,
+{
+    use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor, value::BorrowedBytesDeserializer};
+    use std::marker::PhantomData;
+
+    /// An element of the list: its bytes if it is a byte string.
+    struct Entry<BufType>(Option<BufType>);
+    struct EntryVisitor<BufType>(PhantomData<BufType>);
+    struct ListVisitor<BufType>(PhantomData<BufType>);
+
+    impl<'de, BufType> Visitor<'de> for EntryVisitor<BufType>
+    where
+        BufType: serde::Deserialize<'de> + AsRef<[u8]>,
+    {
+        type Value = Entry<BufType>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            return formatter.write_str("any bencode value");
+        }
+
+        fn visit_borrowed_bytes<E: serde::de::Error>(
+            self,
+            value: &'de [u8],
+        ) -> Result<Self::Value, E> {
+            return Ok(Entry(Some(BufType::deserialize(
+                BorrowedBytesDeserializer::<E>::new(value),
+            )?)));
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            return Ok(Entry(None));
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            return Ok(Entry(None));
+        }
+
+        fn visit_seq<Sequence: SeqAccess<'de>>(
+            self,
+            mut sequence: Sequence,
+        ) -> Result<Self::Value, Sequence::Error> {
+            while sequence.next_element::<IgnoredAny>()?.is_some() {}
+            return Ok(Entry(None));
+        }
+
+        fn visit_map<Map: MapAccess<'de>>(self, mut map: Map) -> Result<Self::Value, Map::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            return Ok(Entry(None));
+        }
+    }
+
+    impl<'de, BufType> serde::Deserialize<'de> for Entry<BufType>
+    where
+        BufType: serde::Deserialize<'de> + AsRef<[u8]>,
+    {
+        fn deserialize<Deserializer>(
+            deserializer: Deserializer,
+        ) -> Result<Self, Deserializer::Error>
+        where
+            Deserializer: serde::Deserializer<'de>,
+        {
+            return deserializer.deserialize_any(EntryVisitor(PhantomData));
+        }
+    }
+
+    impl<'de, BufType> Visitor<'de> for ListVisitor<BufType>
+    where
+        BufType: serde::Deserialize<'de> + AsRef<[u8]>,
+    {
+        type Value = Vec<BufType>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            return formatter.write_str("a URL or a list of URLs");
+        }
+
+        fn visit_borrowed_bytes<E: serde::de::Error>(
+            self,
+            value: &'de [u8],
+        ) -> Result<Self::Value, E> {
+            return Ok(vec![BufType::deserialize(
+                BorrowedBytesDeserializer::<E>::new(value),
+            )?]);
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            return Ok(Vec::new());
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            return Ok(Vec::new());
+        }
+
+        fn visit_map<Map: MapAccess<'de>>(self, mut map: Map) -> Result<Self::Value, Map::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            return Ok(Vec::new());
+        }
+
+        fn visit_seq<Sequence: SeqAccess<'de>>(
+            self,
+            mut sequence: Sequence,
+        ) -> Result<Self::Value, Sequence::Error> {
+            let mut urls = Vec::new();
+            while let Some(Entry(entry)) = sequence.next_element::<Entry<BufType>>()? {
+                if let Some(url) = entry
+                    && urls.len() < MAX_WEB_SEEDS
+                {
+                    urls.push(url);
+                }
+            }
+            return Ok(urls);
+        }
+    }
+
+    return deserializer.deserialize_any(ListVisitor(PhantomData));
+}
+
 #[allow(clippy::needless_return)]
 fn deserialize_bootstrap_nodes<'de, Deserializer, BufType>(
     deserializer: Deserializer,
@@ -295,6 +425,14 @@ pub struct TorrentMetaV1<BufType> {
         serialize_with = "serialize_bootstrap_nodes"
     )]
     pub nodes: Vec<(BufType, u16)>,
+    /// BEP 19 web seeds. A single URL is read as a list of one, and written as a list.
+    #[serde(
+        rename = "url-list",
+        default = "Vec::new",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_url_list"
+    )]
+    pub url_list: Vec<BufType>,
     pub info: WithRawBytes<TorrentMetaV1Info<BufType>, BufType>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<BufType>,
@@ -324,6 +462,13 @@ pub struct TorrentTopLevel<BufType> {
     pub announce_list: Vec<Vec<BufType>>,
     #[serde(default, deserialize_with = "deserialize_bootstrap_nodes")]
     pub nodes: Vec<(BufType, u16)>,
+    /// BEP 19 web seeds.
+    #[serde(
+        rename = "url-list",
+        default = "Vec::new",
+        deserialize_with = "deserialize_url_list"
+    )]
+    pub url_list: Vec<BufType>,
 }
 
 impl<BufType> TorrentMetaV1<BufType> {
@@ -897,6 +1042,7 @@ where
                 .iter()
                 .map(|(host, port)| (host.clone_to_owned(within_buffer), *port))
                 .collect(),
+            url_list: self.url_list.clone_to_owned(within_buffer),
             info: self.info.clone_to_owned(within_buffer),
             comment: self.comment.clone_to_owned(within_buffer),
             created_by: self.created_by.clone_to_owned(within_buffer),
@@ -1602,5 +1748,105 @@ mod tests {
             );
             assert_eq!(info_meta_version(b"not bencode"), None);
         }
+    }
+
+    /// A metainfo with a `url-list` whose bencoded value is given.
+    #[allow(clippy::needless_return)]
+    fn url_list_metainfo(value: &[u8]) -> Vec<u8> {
+        let mut bytes = b"d4:info".to_vec();
+        bytes.extend_from_slice(NODES_INFO_BYTES);
+        bytes.extend_from_slice(b"8:url-list");
+        bytes.extend_from_slice(value);
+        bytes.push(b'e');
+        return bytes;
+    }
+
+    #[allow(clippy::needless_return)]
+    fn url_list_of(value: &[u8]) -> Vec<Vec<u8>> {
+        let bytes = url_list_metainfo(value);
+        let borrowed: TorrentMetaV1Borrowed = from_bytes(&bytes).unwrap();
+        let owned: TorrentMetaV1Owned = from_bytes(&bytes).unwrap();
+        let borrowed: Vec<Vec<u8>> = borrowed.url_list.iter().map(|u| u.0.to_vec()).collect();
+        let owned: Vec<Vec<u8>> = owned.url_list.iter().map(|u| u.as_ref().to_vec()).collect();
+        assert_eq!(borrowed, owned);
+        return owned;
+    }
+
+    #[test]
+    fn url_list_is_a_string_or_a_list() {
+        assert_eq!(
+            url_list_of(b"15:http://a.test/x"),
+            [b"http://a.test/x".to_vec()]
+        );
+        assert_eq!(
+            url_list_of(b"l15:http://a.test/x15:http://b.test/ye"),
+            [b"http://a.test/x".to_vec(), b"http://b.test/y".to_vec()]
+        );
+        assert!(url_list_of(b"le").is_empty());
+    }
+
+    #[test]
+    fn url_list_skips_what_is_not_a_string_and_keeps_the_torrent() {
+        // An integer or a dictionary instead of the list: no web seeds, a good torrent.
+        assert!(url_list_of(b"i7e").is_empty());
+        assert!(url_list_of(b"d1:a1:be").is_empty());
+        // Entries that are not strings (an integer, a list, a dictionary) are skipped.
+        assert_eq!(
+            url_list_of(b"li1el1:xed1:a1:be15:http://a.test/xe"),
+            [b"http://a.test/x".to_vec()]
+        );
+    }
+
+    #[test]
+    fn url_list_keeps_the_first_entries_up_to_the_limit() {
+        let mut value = b"l".to_vec();
+        for i in 0..MAX_WEB_SEEDS + 5 {
+            let url = format!("http://h{i}.test/");
+            value.extend_from_slice(format!("{}:{url}", url.len()).as_bytes());
+        }
+        value.push(b'e');
+        let urls = url_list_of(&value);
+        assert_eq!(urls.len(), MAX_WEB_SEEDS);
+        assert_eq!(urls[0], b"http://h0.test/");
+        assert_eq!(
+            urls[MAX_WEB_SEEDS - 1],
+            format!("http://h{}.test/", MAX_WEB_SEEDS - 1).as_bytes()
+        );
+    }
+
+    #[test]
+    fn url_list_is_absent_by_default_and_round_trips_as_a_list() {
+        let bytes = nodes_metainfo(NODES_INFO_BYTES, None);
+        let parsed: TorrentMetaV1Borrowed = from_bytes(&bytes).unwrap();
+        assert!(parsed.url_list.is_empty());
+        let mut serialized = Vec::new();
+        bencode::bencode_serialize_to_writer(&parsed, &mut serialized).unwrap();
+        assert!(!serialized.windows(8).any(|w| w == b"url-list"));
+
+        let bytes = url_list_metainfo(b"15:http://a.test/x");
+        let parsed: TorrentMetaV1Borrowed = from_bytes(&bytes).unwrap();
+        let mut serialized = Vec::new();
+        bencode::bencode_serialize_to_writer(&parsed, &mut serialized).unwrap();
+        let reparsed: TorrentMetaV1Borrowed = from_bytes(&serialized).unwrap();
+        assert_eq!(reparsed.url_list.len(), 1);
+        assert_eq!(reparsed.url_list[0].as_ref(), b"http://a.test/x");
+        assert_eq!(reparsed.info.raw_bytes.as_ref(), NODES_INFO_BYTES);
+        // The info dictionary is untouched by the web seeds, so the info hash is the same.
+        assert_eq!(parsed.info.raw_bytes.as_ref(), NODES_INFO_BYTES);
+    }
+
+    #[test]
+    fn the_top_level_fields_of_a_torrent_include_its_web_seeds() {
+        // What a v2-only torrent is read with: the info dictionary is not looked at.
+        let bytes = b"d4:infod4:name1:xe8:url-listl15:http://a.test/x15:http://b.test/yee";
+        let top: TorrentTopLevel<ByteBuf> = from_bytes(bytes).unwrap();
+        let urls: Vec<&[u8]> = top.url_list.iter().map(|u| u.as_ref()).collect();
+        assert_eq!(urls, [&b"http://a.test/x"[..], b"http://b.test/y"]);
+
+        let top: TorrentTopLevel<ByteBuf> = from_bytes(b"d4:infod4:name1:xee").unwrap();
+        assert!(top.url_list.is_empty());
+        let top: TorrentTopLevel<ByteBuf> =
+            from_bytes(b"d4:infod4:name1:xe8:url-list15:http://a.test/xe").unwrap();
+        assert_eq!(top.url_list.len(), 1);
     }
 }
