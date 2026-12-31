@@ -95,6 +95,14 @@ fn validate_path_component(bit: &[u8]) -> crate::Result<()> {
     if bit == b".." {
         return Err(Error::BadTorrentPathTraversal);
     }
+    // `.` and an empty component name no file: they would resolve to the directory they are in
+    // (or to the next component), which is not what the torrent's other peers would see.
+    if bit == b"." {
+        return Err(Error::BadTorrentDotComponent);
+    }
+    if bit.is_empty() {
+        return Err(Error::BadTorrentEmptyFilename);
+    }
     use memchr::memchr;
     if memchr(b'/', bit).is_some() || memchr(b'\\', bit).is_some() {
         return Err(Error::BadTorrentSeparatorInName);
@@ -774,6 +782,16 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
     pub fn validate(self) -> crate::Result<ValidatedTorrentMetaV1Info<BufType>> {
         let lengths = Lengths::from_torrent(&self)?;
         let encoding = self.detect_encoding();
+        // One 20-byte SHA-1 per piece, exactly. This is what bounds the size of the piece space
+        // by the size of the metainfo, and it makes every piece index of `lengths` have a hash.
+        let expected_pieces_len = lengths.total_pieces() as u64 * 20;
+        if self.pieces.as_ref().len() as u64 != expected_pieces_len {
+            return Err(Error::BadTorrentPiecesLength {
+                total_pieces: lengths.total_pieces(),
+                expected: expected_pieces_len,
+                actual: self.pieces.as_ref().len(),
+            });
+        }
         let validated = ValidatedTorrentMetaV1Info {
             encoding,
             lengths,
@@ -788,13 +806,13 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
         let mut seen_files = 0;
         for file in validated.info.iter_file_details_raw(encoding)? {
             seen_files += 1;
-            let mut seen_a_bit = false;
-            for bit in file.filename.iter_components_bytes() {
-                seen_a_bit = true;
-                validate_path_component(&bit)?;
-            }
-            if !seen_a_bit {
+            let bits: Vec<_> = file.filename.iter_components_bytes().collect();
+            // No components, or a single empty one: the file has no name.
+            if bits.iter().all(|bit| bit.is_empty()) && bits.len() <= 1 {
                 return Err(Error::BadTorrentFileNoName);
+            }
+            for bit in &bits {
+                validate_path_component(bit)?;
             }
 
             // BEP 47: a symlink must say where it points to, under the same path policy.
