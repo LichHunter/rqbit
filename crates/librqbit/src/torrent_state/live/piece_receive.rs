@@ -41,7 +41,8 @@ impl PeerHandler {
             .fetched_bytes
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
 
-        self.state
+        let outcome = self
+            .state
             .shared
             .spawner
             .block_in_place_with_semaphore(|| {
@@ -49,6 +50,8 @@ impl PeerHandler {
             })
             .await
             .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
+        // The peer does not need to know: the chunk it sent is not one that anyone wants now.
+        trace!(?outcome, "chunk from a peer processed");
 
         Ok(())
     }
@@ -104,18 +107,31 @@ impl PeerHandler {
 #[error("i am probably a bogus peer. dying.")]
 pub(super) struct CorruptPiece;
 
+/// What became of a chunk that was handed to [`write_to_disk`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub(super) enum WriteOutcome {
+    /// The piece was `addr`'s: the chunk is written, and if it was the last one the piece is
+    /// checked.
+    Accepted,
+    /// The piece is not `addr`'s any more (someone stole it) or is done (someone else completed
+    /// it): the chunk is dropped and nothing was written. Whoever sends the chunk should stop
+    /// getting the piece.
+    NotOurs,
+}
+
 pub(super) fn write_to_disk(
     state: &TorrentStateLive,
     addr: PeerHandle,
     counters: &AtomicPeerCounters,
     piece: &Piece<ByteBuf<'_>>,
     chunk_info: &ChunkInfo,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<WriteOutcome> {
     let index = piece.index;
 
     let ppl_guard = match lock_piece_for_write(state, addr, piece, chunk_info)? {
         ControlFlow::Continue(guard) => guard,
-        ControlFlow::Break(()) => return Ok(()),
+        ControlFlow::Break(()) => return Ok(WriteOutcome::NotOurs),
     };
 
     // While we hold per piece lock, noone can steal it.
@@ -132,7 +148,7 @@ pub(super) fn write_to_disk(
                     info_hash = ?state.shared.info_hash,
                     "FATAL: error writing chunk to disk: {e:#}"
                 );
-                return state.on_fatal_error(e);
+                return state.on_fatal_error(e).map(|()| WriteOutcome::Accepted);
             }
         };
     }
@@ -145,7 +161,7 @@ pub(super) fn write_to_disk(
 
     let full_piece_download_time = match full_piece_download_time {
         Some(t) => t,
-        None => return Ok(()),
+        None => return Ok(WriteOutcome::Accepted),
     };
 
     let checked = match state.file_ops().check_piece(chunk_info.piece_index) {
@@ -162,7 +178,7 @@ pub(super) fn write_to_disk(
                 info_hash = ?state.shared.info_hash,
                 "FATAL: {e:#}"
             );
-            return state.on_fatal_error(e);
+            return state.on_fatal_error(e).map(|()| WriteOutcome::Accepted);
         }
         other => other.with_context(|| format!("error checking piece={index}"))?,
     };
@@ -170,7 +186,7 @@ pub(super) fn write_to_disk(
         true => record_verified_piece(state, addr, counters, chunk_info, full_piece_download_time)?,
         false => return reject_corrupt_piece(state, addr, chunk_info),
     };
-    Ok(())
+    Ok(WriteOutcome::Accepted)
 }
 
 /// If someone stole the piece by now, `Break`.
@@ -299,7 +315,7 @@ fn reject_corrupt_piece(
     state: &TorrentStateLive,
     addr: PeerHandle,
     chunk_info: &ChunkInfo,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<WriteOutcome> {
     let index = chunk_info.piece_index.get();
     warn!(
         id = state.shared.id,

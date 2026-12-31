@@ -37,10 +37,12 @@ use self::chunker::ChunkAssembler;
 use super::{
     TorrentStateLive, TorrentStateLocked,
     peer::stats::atomic::PeerCountersAtomic,
-    piece_receive::{CorruptPiece, write_to_disk},
+    piece_receive::{CorruptPiece, WriteOutcome, write_to_disk},
 };
 
 mod chunker;
+#[cfg(test)]
+mod steal_tests;
 
 /// How long the server may take to answer, or to send the next part of the answer.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -113,6 +115,9 @@ enum PieceError {
     Limits(crate::Error),
     /// The piece came, and did not match its hash.
     Corrupt,
+    /// Not a failure: someone else took the piece over or completed it while it was being got,
+    /// so what the web seed sends for it is of no use. Getting it stopped at once.
+    NoLongerOurs,
     /// Something that no server can fix (a write failed, the torrent is shutting down).
     Other(anyhow::Error),
 }
@@ -204,6 +209,10 @@ impl TorrentStateLive {
 
             match self.get_piece_from_web_seed(&seed, piece).await {
                 Ok(()) => seed.failures = 0,
+                Err(PieceError::NoLongerOurs) => {
+                    // Nothing is wrong with the server, and the piece is not ours to release.
+                    debug!(url = %seed.url, piece = piece.get(), "web seed: the piece was taken over, not getting it any more");
+                }
                 Err(PieceError::Other(e)) => {
                     self.release_web_seed_pieces(&seed)?;
                     return Err(crate::Error::Anyhow(e));
@@ -307,6 +316,20 @@ impl TorrentStateLive {
         Ok(())
     }
 
+    /// Whether the piece is still reserved for the web seed: it is not if a peer stole it or
+    /// someone completed it.
+    fn web_seed_owns_piece(
+        &self,
+        seed: &SeedState,
+        piece: ValidPieceIndex,
+    ) -> anyhow::Result<bool> {
+        Ok(self
+            .lock_read("web_seed_owns_piece")
+            .get_pieces()?
+            .get_inflight(piece)
+            .is_some_and(|inflight| inflight.peer == seed.addr))
+    }
+
     /// Gets all of a piece from the web seed, and has it written and checked.
     ///
     /// The bytes are not collected: they are cut into chunks as they come in and each chunk is
@@ -335,6 +358,14 @@ impl TorrentStateLive {
                     file_index,
                     range_in_file,
                 } => {
+                    // Asking a server for bytes that are of no use is a waste of its time and
+                    // ours: look before each request.
+                    if !self
+                        .web_seed_owns_piece(seed, piece)
+                        .map_err(PieceError::Other)?
+                    {
+                        return Err(PieceError::NoLongerOurs);
+                    }
                     let url = seed
                         .layout
                         .url(&seed.url, file_index)
@@ -532,7 +563,10 @@ impl<I: Iterator<Item = ChunkInfo>> PieceWriter<'_, I> {
             })
             .await;
         let corrupt = match written {
-            Ok(()) => false,
+            Ok(WriteOutcome::Accepted) => false,
+            // Stolen or completed by someone else: nothing was written, so nothing is counted,
+            // and the rest of the piece is not worth getting.
+            Ok(WriteOutcome::NotOurs) => return Err(PieceError::NoLongerOurs),
             Err(e) if e.downcast_ref::<CorruptPiece>().is_some() => true,
             Err(e) => {
                 return Err(PieceError::Other(e.context(format!(
