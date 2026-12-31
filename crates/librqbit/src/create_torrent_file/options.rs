@@ -1,6 +1,8 @@
 use librqbit_core::info_hash::TorrentVersion;
 use librqbit_core::torrent_metainfo_v2::{MAX_PIECE_LENGTH, MIN_PIECE_LENGTH};
 
+pub use super::web_seeds::WebSeedRule;
+
 /// Options for creating a torrent.
 ///
 /// All BEP 47 options are off by default, so the produced torrent (and its info hash) is the
@@ -51,6 +53,37 @@ pub struct CreateTorrentOptions<'a> {
     ///
     /// For `V2` and `Hybrid` the piece length must be a power of two between 16 KiB and 1 GiB.
     pub version: TorrentVersion,
+
+    /// BEP 19 web seeds: HTTP servers that hold the files of the torrent. They are written to
+    /// the `url-list` of the `.torrent` (a byte string for one URL, a list for several), which
+    /// is outside of the info dict, so they do not change the info hash and work for V1, V2
+    /// and Hybrid torrents alike. Default: none.
+    ///
+    /// The rules are the ones a downloader applies to the entries of a `url-list`: `http` or
+    /// `https`, a host, no user name or password, at most 2048 bytes. The fragment is dropped
+    /// and a URL given twice is written once, and at most
+    /// [`MAX_WEB_SEEDS`](librqbit_core::torrent_metainfo::MAX_WEB_SEEDS) different URLs are
+    /// allowed. Anything else is a [`CreateTorrentError`] that names the URL, not a URL that is
+    /// quietly left out. See [`CreateTorrentOptions::web_seed_urls`].
+    ///
+    /// For a single-file torrent a URL ending in `/` gets the torrent name appended, and any
+    /// other is the file itself. For a torrent with a folder the URL is the folder that holds
+    /// the torrent's name folder: the file `a/b` of the torrent `t` is at `<URL>/t/a/b`.
+    pub web_seeds: Vec<String>,
+}
+
+impl CreateTorrentOptions<'_> {
+    /// The web seeds that [`create_torrent`](crate::create_torrent) writes for
+    /// [`web_seeds`](Self::web_seeds), as URLs: checked, without their fragment, each once, in
+    /// the order given.
+    ///
+    /// Use it to reject a bad URL before anything is done for the torrent.
+    pub fn web_seed_urls(&self) -> Result<Vec<String>, CreateTorrentError> {
+        Ok(super::web_seeds::checked_web_seeds(&self.web_seeds)?
+            .into_iter()
+            .map(String::from)
+            .collect())
+    }
 }
 
 /// What is wrong with the options of a torrent to create.
@@ -61,6 +94,11 @@ pub enum CreateTorrentError {
         rule = piece_length_rule(*.1)
     )]
     InvalidPieceLength(u32, TorrentVersion),
+    /// A web seed that no downloader would use.
+    #[error("invalid web seed {}: {rule}", super::web_seeds::shown(.url))]
+    InvalidWebSeed { url: String, rule: WebSeedRule },
+    #[error("too many web seeds: {count} different URLs, at most {max} are allowed")]
+    TooManyWebSeeds { count: usize, max: usize },
 }
 
 fn piece_length_rule(version: TorrentVersion) -> &'static str {

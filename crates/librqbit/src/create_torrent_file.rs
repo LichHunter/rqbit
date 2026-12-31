@@ -7,6 +7,7 @@ mod tests;
 mod v1;
 mod v2;
 mod walk;
+mod web_seeds;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,10 +23,11 @@ use librqbit_core::merkle::Hash;
 use librqbit_core::torrent_metainfo::TorrentMetaV1Owned;
 
 use crate::spawn_utils::BlockingSpawner;
-pub use options::{CreateTorrentError, CreateTorrentOptions};
+pub use options::{CreateTorrentError, CreateTorrentOptions, WebSeedRule};
 use raw::{CreateTorrentRawResult, create_torrent_raw};
 use v1::compute_info_hash;
-use v2::{CreatedInfo, PieceLayersOut, TorrentFileV2Out, build_file_tree};
+use v2::{CreatedInfo, PieceLayersOut, build_file_tree};
+use web_seeds::{UrlListOut, checked_web_seeds};
 
 pub struct CreateTorrentResult {
     /// The torrent. For a v2-only torrent, `info.data` is a stub that has no v1 fields (an
@@ -79,22 +81,42 @@ impl CreateTorrentResult {
             .expect("InfoHashes has at least one hash");
     }
 
-    /// The `.torrent` file. For v2 and hybrid torrents it has the `piece layers`.
+    /// The `.torrent` file. For v2 and hybrid torrents it has the `piece layers`. If the
+    /// torrent has web seeds it has a `url-list`: a byte string for one URL, a list for
+    /// several.
     pub fn as_bytes(&self) -> anyhow::Result<Bytes> {
         let mut b = Vec::new();
-        if self.info_hashes.v2().is_some() {
-            let out = TorrentFileV2Out {
-                announce_list: self.meta.announce_list.clone(),
-                encoding: self.meta.encoding.as_ref(),
-                info: bencode::raw_value::RawValue(self.meta.info.raw_bytes.as_ref()),
-                piece_layers: PieceLayersOut(&self.piece_layers),
-            };
-            bencode_serialize_to_writer(&out, &mut b).context("error serializing torrent")?;
-        } else {
-            bencode_serialize_to_writer(&self.meta, &mut b).context("error serializing torrent")?;
-        }
+        let out = TorrentFileOut {
+            announce_list: &self.meta.announce_list,
+            encoding: self.meta.encoding.as_ref(),
+            info: bencode::raw_value::RawValue(self.meta.info.raw_bytes.as_ref()),
+            piece_layers: self
+                .info_hashes
+                .v2()
+                .is_some()
+                .then_some(PieceLayersOut(&self.piece_layers)),
+            url_list: UrlListOut(&self.meta.url_list),
+        };
+        bencode_serialize_to_writer(&out, &mut b).context("error serializing torrent")?;
         Ok(b.into())
     }
+}
+
+/// The top level of the `.torrent` file, for every version. The serializer sorts the keys.
+/// It exists because `url-list` is a byte string for one web seed, which the serialization of
+/// [`TorrentMetaV1`](librqbit_core::torrent_metainfo::TorrentMetaV1) (always a list) cannot say.
+#[derive(serde_derive::Serialize)]
+struct TorrentFileOut<'a> {
+    #[serde(rename = "announce-list", skip_serializing_if = "Vec::is_empty")]
+    announce_list: &'a Vec<Vec<ByteBufOwned>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encoding: Option<&'a ByteBufOwned>,
+    info: bencode::raw_value::RawValue<&'a [u8]>,
+    /// Present for v2 and hybrid torrents, even if no file is longer than a piece.
+    #[serde(rename = "piece layers", skip_serializing_if = "Option::is_none")]
+    piece_layers: Option<PieceLayersOut<'a>>,
+    #[serde(rename = "url-list", skip_serializing_if = "UrlListOut::is_empty")]
+    url_list: UrlListOut<'a>,
 }
 
 /// The exact bytes of the info dict and its hashes.
@@ -130,11 +152,21 @@ pub async fn create_torrent<'a>(
     options: CreateTorrentOptions<'a>,
     spawner: &BlockingSpawner,
 ) -> anyhow::Result<CreateTorrentResult> {
-    let trackers = options
+    // Before the data is read: a mistake in a URL costs nothing.
+    let url_list: Vec<ByteBufOwned> = checked_web_seeds(&options.web_seeds)?
+        .iter()
+        .map(|url| ByteBufOwned::from(url.as_str().as_bytes()))
+        .collect();
+    let trackers: Vec<ByteBufOwned> = options
         .trackers
         .iter()
         .map(|t| ByteBufOwned::from(t.as_bytes()))
         .collect();
+    let announce_list = if trackers.is_empty() {
+        Vec::new()
+    } else {
+        vec![trackers]
+    };
     let res = create_torrent_raw(path, options, spawner).await?;
     let (info_hashes, bytes, piece_layers) =
         serialize_created_info(&res).context("error computing info hash")?;
@@ -142,8 +174,8 @@ pub async fn create_torrent<'a>(
         meta: TorrentMetaV1Owned {
             nodes: Vec::new(),
             announce: None,
-            announce_list: vec![trackers],
-            url_list: Vec::new(),
+            announce_list,
+            url_list,
             info: WithRawBytes {
                 data: res.info,
                 raw_bytes: ByteBufOwned(bytes),

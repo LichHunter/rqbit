@@ -2,6 +2,7 @@
 
 mod v1;
 mod v2;
+mod web_seeds;
 
 use std::path::Path;
 

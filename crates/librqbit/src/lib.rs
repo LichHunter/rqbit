@@ -92,7 +92,7 @@ pub use error::{Error, Result};
 pub use api::Api;
 pub use api_error::{ApiError, WithStatus, WithStatusError};
 pub use create_torrent_file::{
-    CreateTorrentError, CreateTorrentOptions, CreateTorrentResult, create_torrent,
+    CreateTorrentError, CreateTorrentOptions, CreateTorrentResult, WebSeedRule, create_torrent,
 };
 pub use dht;
 pub use dht::{DhtCoordinator, DhtNodeConfig};

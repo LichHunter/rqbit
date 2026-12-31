@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use anyhow::Context;
 use bencode::ByteBuf;
-use bencode::raw_value::RawValue;
 use buffers::ByteBufOwned;
 use librqbit_core::merkle::{self, BLOCK_SIZE, Hash};
 use librqbit_core::torrent_metainfo::TorrentMetaV1File;
@@ -207,17 +206,6 @@ pub(super) struct V2Part {
     pub(super) files: Vec<V2Entry>,
     /// Piece layer per pieces root.
     pub(super) piece_layers: BTreeMap<Hash, Vec<u8>>,
-}
-
-#[derive(Serialize)]
-pub(super) struct TorrentFileV2Out<'a> {
-    #[serde(rename = "announce-list", skip_serializing_if = "Vec::is_empty")]
-    pub(super) announce_list: Vec<Vec<ByteBufOwned>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) encoding: Option<&'a ByteBufOwned>,
-    pub(super) info: RawValue<&'a [u8]>,
-    #[serde(rename = "piece layers")]
-    pub(super) piece_layers: PieceLayersOut<'a>,
 }
 
 pub(super) struct PieceLayersOut<'a>(pub(super) &'a BTreeMap<Hash, Vec<u8>>);

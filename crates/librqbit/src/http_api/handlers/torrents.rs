@@ -369,6 +369,10 @@ pub struct HttpCreateTorrentOptions {
     /// `v1` (default), `v2` or `hybrid`.
     #[serde(default)]
     version: TorrentVersion,
+    /// BEP 19 web seeds for the `url-list`: repeat the parameter, `web_seeds=<url>&web_seeds=<url>`.
+    /// A URL that is not usable as a web seed, or more than 32 different ones, is a 400.
+    #[serde(default)]
+    web_seeds: Vec<String>,
 }
 
 pub async fn h_create_torrent(
@@ -398,6 +402,7 @@ pub async fn h_create_torrent(
         file_sha1: opts.file_sha1,
         include_symlinks: opts.include_symlinks,
         version: opts.version,
+        web_seeds: opts.web_seeds,
     };
 
     let (torrent, handle) = state
@@ -417,7 +422,8 @@ pub async fn h_create_torrent(
     match opts.output {
         CreateTorrentOutput::Magnet => {
             let magnet = torrent.as_magnet();
-            Ok(magnet.to_string().into_response())
+            // The headers are for the magnet answer too: they were built for both outputs.
+            Ok((headers, magnet.to_string()).into_response())
         }
         CreateTorrentOutput::Torrent => {
             let name = torrent
