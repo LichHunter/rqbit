@@ -349,24 +349,31 @@ async fn padding_is_not_counted_as_fetched_bytes_for_a_hybrid_folder() -> Result
     return Ok(());
 }
 
-/// Only empty files and one file of a few bytes: nothing but the few bytes is asked for.
+/// Empty files between files with bytes are created and not asked for. In a v1 torrent they sit in
+/// the middle of a piece (here all of the torrent is one piece, with an empty file after the
+/// first, after the second and at the end); in v2 and hybrid torrents they sit at a piece
+/// boundary, as everything does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn empty_files_in_a_v2_torrent_are_created_and_not_asked_for() -> Result<()> {
+async fn empty_files_between_other_files_are_created_and_not_asked_for() -> Result<()> {
     let dataset = Dataset::folder(
         "mostly empty",
         vec![
             DataFile::new(&["a"], Vec::new()),
             DataFile::new(&["b"], deterministic_bytes(7, 77)),
             DataFile::new(&["c", "d"], Vec::new()),
+            DataFile::new(&["e"], deterministic_bytes(8, 500)),
+            DataFile::new(&["f"], Vec::new()),
         ],
     );
-    for version in [TorrentVersion::V2, TorrentVersion::Hybrid] {
+    for version in [
+        TorrentVersion::V1,
+        TorrentVersion::V2,
+        TorrentVersion::Hybrid,
+    ] {
         let (download, server) = download(&dataset, version, Given::Options, false).await?;
-        ensure!(
-            server.request_count() == 1,
-            "{version:?}: {:?}",
-            server.requests()
-        );
+        // `b` and `e`, one request each.
+        let requests = settled(&server).await?;
+        ensure!(requests.len() == 2, "{version:?}: {requests:?}");
         download.session.shutdown().await?;
     }
     return Ok(());
