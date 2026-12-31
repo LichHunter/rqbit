@@ -301,7 +301,15 @@ impl ChunkTracker {
             return;
         }
         debug!("marking piece={} as broken", index);
-        self.queue_pieces.set(index.get() as usize, true);
+        // Only a piece that is selected goes back to the queue: one that was deselected while
+        // it was in flight (and is given back, or failed its check) is not wanted any more, and
+        // must not be fetched later because it was in flight when the selection changed.
+        let selected = self
+            .selected
+            .get(index.get() as usize)
+            .map(|bit| *bit)
+            .unwrap_or_default();
+        self.queue_pieces.set(index.get() as usize, selected);
         if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {
             s.fill(false);
         }
@@ -806,6 +814,32 @@ mod tests {
         let got: Vec<bool> = (0..4).map(|i| ct.chunk_status[i]).collect();
         // Real chunks are cleared, padding-only ones come back marked.
         assert_eq!(got, [false, false, true, true]);
+        assert!(ct.queue_pieces[0]);
+    }
+
+    /// A piece that is in flight when its file is deselected, and is given back after that
+    /// (a web seed that drops the rest of a batch, a peer that disconnects), is not wanted any
+    /// more: it must not go back into the queue.
+    #[test]
+    fn a_piece_given_back_after_its_file_was_deselected_is_not_queued() {
+        let (mut ct, files) = padded_tracker(&[]);
+        let l = *ct.get_lengths();
+        let p0 = l.validate_piece_index(0).unwrap();
+        let p1 = l.validate_piece_index(1).unwrap();
+        ct.reserve_needed_piece(p0);
+        ct.reserve_needed_piece(p1);
+        assert!(!ct.queue_pieces[0] && !ct.queue_pieces[1]);
+
+        // Only the second real file (index 2, piece 1) is wanted now.
+        ct.update_only_files(&files, &HashSet::from([2])).unwrap();
+        ct.mark_piece_broken_if_not_have(p0);
+        ct.mark_piece_broken_if_not_have(p1);
+        assert!(!ct.selected[0] && ct.selected[1]);
+        assert!(!ct.queue_pieces[0], "a deselected piece is in the queue");
+        assert!(ct.queue_pieces[1], "a selected piece was not queued");
+        // And it is queued if the file is selected again.
+        ct.update_only_files(&files, &HashSet::from([0, 2]))
+            .unwrap();
         assert!(ct.queue_pieces[0]);
     }
 
