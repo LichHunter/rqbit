@@ -143,16 +143,16 @@ impl PieceTracker {
         }
 
         // Then check naturally ordered queued pieces
-        // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
-        let queued: Vec<_> = self
+        // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight).
+        // It is walked lazily and stops at the first piece that fits: this runs under the
+        // torrent's write lock for every request of every peer and web seed, and a torrent has
+        // up to millions of queued pieces.
+        let queued = self
             .chunks
             .iter_queued_pieces(req.file_priorities, req.file_infos)
-            .collect();
-
-        for piece in queued {
-            if (req.peer_has_piece)(piece) {
-                return self.reserve_piece(piece, req.peer);
-            }
+            .find(|piece| (req.peer_has_piece)(*piece));
+        if let Some(piece) = queued {
+            return self.reserve_piece(piece, req.peer);
         }
 
         // 3. Try steal with 3x threshold (moderately slow peer)
@@ -396,6 +396,40 @@ mod tests {
         let chunks = make_test_chunk_tracker(10);
         let tracker = PieceTracker::new(chunks);
         assert_eq!(tracker.inflight_count(), 0);
+    }
+
+    /// The queue is looked at as far as it takes to find a piece that the requester can have,
+    /// and no further: a torrent has many queued pieces and this runs under the torrent's lock
+    /// for every request.
+    #[test]
+    fn the_queue_is_looked_at_only_as_far_as_the_first_piece_that_fits() {
+        let pieces = 5000;
+        let chunks = make_test_chunk_tracker(pieces);
+        let mut tracker = PieceTracker::new(chunks);
+        let file_infos = make_test_file_infos(pieces);
+        let file_priorities = make_default_file_priorities(&file_infos);
+
+        let asked = std::cell::Cell::new(0u32);
+        let result = tracker.acquire_piece(AcquireRequest {
+            peer: peer(1),
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            // Only one piece fits, and the queue starts with the first and last pieces of the
+            // file and then goes from the start: it is the 9th in the queue.
+            peer_has_piece: |piece| {
+                asked.set(asked.get() + 1);
+                piece.get() == 7
+            },
+            can_steal: |_| true,
+        });
+        match result {
+            AcquireResult::Reserved(piece) => assert_eq!(piece.get(), 7),
+            other => panic!("Expected Reserved, got {other:?}"),
+        }
+        // Pieces 0, 4999, 1 to 6 were turned down, 7 was taken: 9 questions, not 5000.
+        assert_eq!(asked.get(), 9);
     }
 
     #[test]
