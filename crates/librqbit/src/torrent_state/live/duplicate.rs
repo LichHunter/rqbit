@@ -8,6 +8,10 @@
 //!
 //! Connections in the same direction are left alone: those are a remote reconnecting, and the
 //! older one may well be dead.
+//!
+//! The peer ID is not authenticated, so it only links connections that come from the same host.
+//! Without that, a stranger that claims the ID of a peer we are connected to could take its
+//! connection away, and the peer would not be dialled again.
 
 use std::net::SocketAddr;
 
@@ -16,6 +20,12 @@ use tracing::debug;
 
 use super::{TorrentStateLive, peer::PeerState};
 use crate::peer_connection::WriterRequest;
+
+/// Whether two connections come from the same host. An IPv4 peer may show up as an
+/// IPv4-mapped IPv6 address on a dual-stack socket, so the addresses are compared canonically.
+fn same_host(a: SocketAddr, b: SocketAddr) -> bool {
+    return a.ip().to_canonical() == b.ip().to_canonical();
+}
 
 /// Whether, of two connections between us and `remote`, the one `remote` opened survives.
 /// `None` for equal IDs (a connection to ourselves), where nothing can be decided.
@@ -47,7 +57,10 @@ impl TorrentStateLive {
             .iter()
             .filter_map(|entry| {
                 let peer = entry.value();
-                if peer.addr == addr || peer.retiring_connection.is_some() {
+                if peer.addr == addr
+                    || !same_host(peer.addr, addr)
+                    || peer.retiring_connection.is_some()
+                {
                     return None;
                 }
                 return match peer.get_state() {
@@ -103,6 +116,29 @@ mod tests {
         let b_keeps_remote_initiated = remote_initiated_survives(b, a).unwrap();
         // Exactly one of the two connections is kept by both ends.
         assert_ne!(a_keeps_remote_initiated, b_keeps_remote_initiated);
+    }
+
+    #[test]
+    fn connections_from_one_host_are_linked_whatever_the_port() {
+        let listen: SocketAddr = "192.0.2.7:6881".parse().unwrap();
+        let ephemeral: SocketAddr = "192.0.2.7:50123".parse().unwrap();
+        assert!(same_host(listen, ephemeral));
+    }
+
+    #[test]
+    fn connections_from_different_hosts_are_not_linked() {
+        let a: SocketAddr = "192.0.2.7:6881".parse().unwrap();
+        let b: SocketAddr = "192.0.2.8:6881".parse().unwrap();
+        assert!(!same_host(a, b));
+        let c: SocketAddr = "[2001:db8::7]:6881".parse().unwrap();
+        assert!(!same_host(a, c));
+    }
+
+    #[test]
+    fn an_ipv4_peer_is_one_host_whether_or_not_it_is_mapped() {
+        let plain: SocketAddr = "192.0.2.7:6881".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:192.0.2.7]:50123".parse().unwrap();
+        assert!(same_host(plain, mapped));
     }
 
     #[test]
