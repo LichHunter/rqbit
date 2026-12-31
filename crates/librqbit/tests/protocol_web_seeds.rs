@@ -17,7 +17,7 @@ use librqbit::{AddTorrent, AddTorrentOptions, ListenerMode, ManagedTorrent};
 use librqbit_protocol_test_support::{
     content::deterministic_bytes,
     fixtures::{Bep47Entry, Bep47TorrentFixture, TorrentFixture},
-    web_seed::{WebSeedRequest, WebSeedServer},
+    web_seed::{WebSeedFault, WebSeedRequest, WebSeedServer},
 };
 use tempfile::TempDir;
 
@@ -186,5 +186,86 @@ async fn a_web_seed_and_a_peer_finish_the_torrent_together() -> Result<()> {
     fixture.verify(&std::fs::read(download.root.path().join(&fixture.name))?)?;
     download.session.shutdown().await?;
     seed.shutdown().await?;
+    return Ok(());
+}
+
+/// A web seed that sends wrong bytes is not trusted: nothing it sent is kept, the torrent
+/// completes from the other one, and after three pieces that failed their check it is not asked
+/// again.
+///
+/// The good web seed is held until the bad one has been asked three times, so that the bad
+/// one is the only source while it is still used. Once it is banned the good one is released:
+/// the torrent can only complete if the pieces that the bad one got were given back. The bad
+/// one has been asked exactly three times at the end, which it could not be if it were not
+/// banned (it is asked again as soon as it has pieces to give).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_web_seed_that_sends_wrong_bytes_is_banned_after_three_pieces() -> Result<()> {
+    let fixture = TorrentFixture::single_file("corrupt.bin", 33, 30 * PIECE_LENGTH, PIECE_LENGTH)?;
+    let bad = WebSeedServer::single_file(&fixture, &["bad"]).await?;
+    let good = WebSeedServer::single_file(&fixture, &["good"]).await?;
+    bad.set_fault(WebSeedFault::WrongBytes);
+    let hold = good.hold_responses();
+    let fixture = fixture.with_url_list(vec![bad.base_url(&["bad"]), good.base_url(&["good"])]);
+
+    let download = add(fixture.metainfo.clone(), None).await?;
+    bad.wait_for_answered(3).await?;
+    hold.release();
+    completed(&download.handle).await?;
+
+    fixture.verify(&std::fs::read(download.root.path().join(&fixture.name))?)?;
+    ensure!(
+        bad.request_count() == 3,
+        "the bad web seed was asked {} times, not 3",
+        bad.request_count()
+    );
+    download.session.shutdown().await?;
+    return Ok(());
+}
+
+/// A web seed that does not have a file is not asked for it again, and the other web seed
+/// provides it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_web_seed_without_the_file_is_not_asked_again() -> Result<()> {
+    let fixture = TorrentFixture::single_file("gone.bin", 34, 20 * PIECE_LENGTH, PIECE_LENGTH)?;
+    let missing = WebSeedServer::single_file(&fixture, &["missing"]).await?;
+    let good = WebSeedServer::single_file(&fixture, &["good"]).await?;
+    missing.set_fault(WebSeedFault::NotFound);
+    let hold = good.hold_responses();
+    let fixture = fixture.with_url_list(vec![
+        missing.base_url(&["missing"]),
+        good.base_url(&["good"]),
+    ]);
+
+    let download = add(fixture.metainfo.clone(), None).await?;
+    missing.wait_for_answered(1).await?;
+    hold.release();
+    completed(&download.handle).await?;
+
+    fixture.verify(&std::fs::read(download.root.path().join(&fixture.name))?)?;
+    ensure!(missing.request_count() == 1, "{:?}", missing.requests());
+    download.session.shutdown().await?;
+    return Ok(());
+}
+
+/// A web seed that ignores `Range` would send the whole file for each piece. It is dropped
+/// after the first answer, whose bytes are not used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_web_seed_that_ignores_range_is_dropped_after_one_request() -> Result<()> {
+    let fixture = TorrentFixture::single_file("whole.bin", 35, 20 * PIECE_LENGTH, PIECE_LENGTH)?;
+    let greedy = WebSeedServer::single_file(&fixture, &["greedy"]).await?;
+    let good = WebSeedServer::single_file(&fixture, &["good"]).await?;
+    greedy.set_fault(WebSeedFault::IgnoreRange);
+    let hold = good.hold_responses();
+    let fixture =
+        fixture.with_url_list(vec![greedy.base_url(&["greedy"]), good.base_url(&["good"])]);
+
+    let download = add(fixture.metainfo.clone(), None).await?;
+    greedy.wait_for_answered(1).await?;
+    hold.release();
+    completed(&download.handle).await?;
+
+    fixture.verify(&std::fs::read(download.root.path().join(&fixture.name))?)?;
+    ensure!(greedy.request_count() == 1, "{:?}", greedy.requests());
+    download.session.shutdown().await?;
     return Ok(());
 }

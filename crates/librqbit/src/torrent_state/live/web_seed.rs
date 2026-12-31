@@ -525,6 +525,38 @@ mod tests {
     }
 
     #[test]
+    fn each_failure_has_the_remedy_that_fits_it() {
+        let status = |code: u16| StatusCode::from_u16(code).unwrap();
+        let remedy = |error: FetchError| match error.remedy() {
+            Remedy::Retry => "retry",
+            Remedy::DropFile => "file",
+            Remedy::DropSeed => "seed",
+        };
+        // A server that answers a range with the whole file would be asked for the whole
+        // file again for every piece.
+        assert_eq!(remedy(FetchError::RangeIgnored), "seed");
+        assert_eq!(remedy(FetchError::WrongRange(String::new())), "seed");
+        assert_eq!(remedy(FetchError::Denied(status(403))), "seed");
+        assert_eq!(remedy(FetchError::Missing(status(404))), "file");
+        assert_eq!(
+            remedy(FetchError::WrongSize {
+                got: 1,
+                expected: 2
+            }),
+            "file"
+        );
+        assert_eq!(remedy(FetchError::Status(status(503))), "retry");
+        assert_eq!(
+            remedy(FetchError::WrongLength {
+                got: 1,
+                expected: 2
+            }),
+            "retry"
+        );
+        assert_eq!(remedy(FetchError::Timeout(READ_TIMEOUT)), "retry");
+    }
+
+    #[test]
     fn a_web_seed_has_an_address_of_its_own_that_no_peer_has() {
         let a = web_seed_address(0);
         let b = web_seed_address(1);
