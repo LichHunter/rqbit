@@ -4,12 +4,53 @@ use std::{collections::BTreeSet, net::SocketAddr, str::FromStr};
 
 use anyhow::Context;
 
-use crate::hash_id::{Id20, Id32};
+use crate::{
+    hash_id::{Id20, Id32},
+    torrent_metainfo::MAX_WEB_SEEDS,
+};
 
 const MAX_SELECT_ONLY_ENTRIES: usize = 65_536;
 
 /// Upper bound on `x.pe` entries kept from one magnet link; the rest are dropped.
 pub const MAX_MAGNET_PEERS: usize = 50;
+
+/// Upper bound on `ws` (web seed) entries kept from one magnet link; the rest are dropped. The
+/// same as the number of web seeds a `.torrent` may list ([`MAX_WEB_SEEDS`]).
+pub const MAX_MAGNET_WEB_SEEDS: usize = MAX_WEB_SEEDS;
+
+/// Add one `ws` value to `web_seeds`, unless it is blank, a repeat, or the list is full. The
+/// value is only checked for being text: whether it is a usable web seed URL is for the
+/// downloader to decide.
+fn push_web_seed(web_seeds: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    if web_seeds.len() < MAX_MAGNET_WEB_SEEDS
+        && !value.is_empty()
+        && !web_seeds.iter().any(|seed| seed == value)
+    {
+        web_seeds.push(value.to_owned());
+    }
+}
+
+/// A magnet query value, percent-encoded so that it reads back as the same string: everything but
+/// the unreserved characters of RFC 3986 and the `:` and `/` that URLs are full of is escaped.
+struct QueryValue<'a>(&'a str);
+
+impl std::fmt::Display for QueryValue<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+
+        for byte in self.0.bytes() {
+            if byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'.' | b'_' | b'~' | b':' | b'/')
+            {
+                f.write_char(byte as char)?;
+            } else {
+                write!(f, "%{byte:02X}")?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// A BEP 9 `x.pe` peer address: `hostname:port`, `ipv4-literal:port` or `[ipv6-literal]:port`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +125,9 @@ pub struct Magnet {
     pub name: Option<String>,
     /// Peers from `x.pe` parameters (BEP 9), at most [`MAX_MAGNET_PEERS`].
     pub peers: Vec<MagnetPeer>,
+    /// BEP 19 web seeds from `ws` parameters, in order of appearance, each once, at most
+    /// [`MAX_MAGNET_WEB_SEEDS`]. Any non-blank text: they are not checked to be URLs here.
+    pub web_seeds: Vec<String>,
     select_only: Option<Vec<usize>>,
 }
 
@@ -120,8 +164,19 @@ impl Magnet {
             trackers,
             name: None,
             peers: Vec::new(),
+            web_seeds: Vec::new(),
             select_only: Self::canonicalize_select_only(select_only),
         }
+    }
+
+    /// The same magnet with these web seeds (`ws`): blank and repeated values are dropped, and
+    /// so are those after the first [`MAX_MAGNET_WEB_SEEDS`].
+    pub fn with_web_seeds(mut self, web_seeds: impl IntoIterator<Item = String>) -> Self {
+        self.web_seeds.clear();
+        for web_seed in web_seeds {
+            push_web_seed(&mut self.web_seeds, &web_seed);
+        }
+        self
     }
 
     pub fn new(
@@ -139,6 +194,7 @@ impl Magnet {
             trackers,
             name: None,
             peers: Vec::new(),
+            web_seeds: Vec::new(),
             select_only: Self::canonicalize_select_only(select_only),
         })
     }
@@ -159,6 +215,7 @@ impl Magnet {
             name: None,
             trackers: vec![],
             peers: vec![],
+            web_seeds: vec![],
             select_only: None,
         })
     }
@@ -178,6 +235,7 @@ impl Magnet {
         let mut name: Option<String> = None;
         let mut trackers = Vec::<String>::new();
         let mut peers = Vec::<MagnetPeer>::new();
+        let mut web_seeds = Vec::<String>::new();
         let mut files = BTreeSet::<usize>::new();
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
@@ -203,6 +261,7 @@ impl Magnet {
                     }
                 }
                 "tr" => trackers.push(value.into()),
+                "ws" => push_web_seed(&mut web_seeds, &value),
                 "dn" if !value.is_empty() => name = Some(value.into_owned()),
                 "dn" => {}
                 "so" => {
@@ -223,6 +282,7 @@ impl Magnet {
                 trackers,
                 name,
                 peers,
+                web_seeds,
                 select_only: if files.is_empty() {
                     None
                 } else {
@@ -261,11 +321,15 @@ impl std::fmt::Display for Magnet {
         }
         for tracker in self.trackers.iter() {
             write_ampersand(f)?;
-            write!(f, "tr={tracker}")?;
+            write!(f, "tr={}", QueryValue(tracker))?;
         }
         for peer in self.peers.iter() {
             write_ampersand(f)?;
             write!(f, "x.pe={peer}")?;
+        }
+        for web_seed in self.web_seeds.iter() {
+            write_ampersand(f)?;
+            write!(f, "ws={}", QueryValue(web_seed))?;
         }
         if let Some(select_only) = &self.select_only
             && !select_only.is_empty()
@@ -289,7 +353,9 @@ mod tests {
 
     use crate::{Id20, Id32};
 
-    use super::{MAX_MAGNET_PEERS, MAX_SELECT_ONLY_ENTRIES, Magnet, MagnetPeer};
+    use super::{
+        MAX_MAGNET_PEERS, MAX_MAGNET_WEB_SEEDS, MAX_SELECT_ONLY_ENTRIES, Magnet, MagnetPeer,
+    };
 
     const TEST_MAGNET: &str = "magnet:?xt=urn:btih:a621779b5e3d486e127c3efbca9b6f8d135f52e5";
 
@@ -577,6 +643,273 @@ mod tests {
                 .unwrap();
         let m = Magnet::parse(magnet).unwrap();
         assert!(m.as_id32() == Some(info_hash));
+    }
+
+    fn web_seeds_of(url: &str) -> Vec<String> {
+        return Magnet::parse(url).unwrap().web_seeds;
+    }
+
+    #[test]
+    fn test_ws_variants_and_order() {
+        let magnet = Magnet::parse(&format!(
+            "{TEST_MAGNET}&ws=http%3A%2F%2Fa.example%2Ffiles%2F&ws=https://b.example/x&ws=http://c.example:8080/"
+        ))
+        .unwrap();
+        assert_eq!(
+            magnet.web_seeds,
+            [
+                "http://a.example/files/",
+                "https://b.example/x",
+                "http://c.example:8080/"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_ws_mixed_with_the_other_parameters() {
+        let magnet = Magnet::parse(&format!(
+            "{TEST_MAGNET}&dn=name&ws=http://a.example/&tr=udp://t.example:1&so=0,2&x.pe=1.2.3.4:5&ws=http://b.example/&tr=http://u.example/announce"
+        ))
+        .unwrap();
+        assert_eq!(magnet.web_seeds, ["http://a.example/", "http://b.example/"]);
+        assert_eq!(
+            magnet.trackers,
+            ["udp://t.example:1", "http://u.example/announce"]
+        );
+        assert_eq!(magnet.name.as_deref(), Some("name"));
+        assert_eq!(magnet.get_select_only(), Some(vec![0, 2]));
+        assert_eq!(magnet.peers.len(), 1);
+    }
+
+    #[test]
+    fn test_ws_key_is_case_sensitive_like_the_other_keys() {
+        // `xt`, `tr`, `dn`, `so` and `x.pe` are matched exactly; `ws` is no different.
+        let magnet = Magnet::parse(&format!("{TEST_MAGNET}&WS=http://a.example/&Ws=http://b.example/&wss=http://c.example/&w=http://d.example/")).unwrap();
+        assert!(magnet.web_seeds.is_empty());
+    }
+
+    #[test]
+    fn test_ws_blank_values_are_ignored_and_others_are_trimmed() {
+        let magnet = Magnet::parse(&format!(
+            "{TEST_MAGNET}&ws=&ws=%20%20&ws=%09%0A&ws=+&ws=%20http://a.example/%20"
+        ))
+        .unwrap();
+        assert_eq!(magnet.web_seeds, ["http://a.example/"]);
+    }
+
+    #[test]
+    fn test_ws_repeats_are_dropped_and_do_not_use_up_the_cap() {
+        let magnet = Magnet::parse(&format!(
+            "{TEST_MAGNET}&ws=http://a.example/&ws=http://a.example/&ws=http%3A%2F%2Fa.example%2F&ws=http://b.example/"
+        ))
+        .unwrap();
+        assert_eq!(magnet.web_seeds, ["http://a.example/", "http://b.example/"]);
+
+        let mut url = TEST_MAGNET.to_owned();
+        for _ in 0..MAX_MAGNET_WEB_SEEDS + 10 {
+            url.push_str("&ws=http://same.example/");
+        }
+        url.push_str("&ws=http://other.example/");
+        assert_eq!(
+            web_seeds_of(&url),
+            ["http://same.example/", "http://other.example/"]
+        );
+    }
+
+    #[test]
+    fn test_ws_count_is_capped_keeping_the_first_ones() {
+        let mut url = TEST_MAGNET.to_owned();
+        for i in 0..1000 {
+            url.push_str(&format!("&ws=http://h{i}.example/"));
+        }
+        let magnet = Magnet::parse(&url).unwrap();
+        assert_eq!(magnet.web_seeds.len(), MAX_MAGNET_WEB_SEEDS);
+        assert_eq!(magnet.web_seeds[0], "http://h0.example/");
+        assert_eq!(
+            magnet.web_seeds[MAX_MAGNET_WEB_SEEDS - 1],
+            format!("http://h{}.example/", MAX_MAGNET_WEB_SEEDS - 1)
+        );
+        // Exactly at the cap nothing is lost, one more is.
+        assert_eq!(MAX_MAGNET_WEB_SEEDS, crate::torrent_metainfo::MAX_WEB_SEEDS);
+    }
+
+    #[test]
+    fn test_ws_values_are_kept_as_text_not_validated() {
+        // Core does not judge the URL: a downloader that can use only http(s) drops the rest.
+        let magnet = Magnet::parse(&format!(
+            "{TEST_MAGNET}&ws=ftp://a.example/x&ws=not+a+url&ws=magnet:?xt=urn:btih:00&ws=http://user:pw@h.example/"
+        ))
+        .unwrap();
+        assert_eq!(
+            magnet.web_seeds,
+            [
+                "ftp://a.example/x",
+                "not a url",
+                "magnet:?xt=urn:btih:00",
+                "http://user:pw@h.example/"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_ws_malformed_percent_encoding_is_kept_literally() {
+        for (suffix, expected) in [
+            ("ws=http://a.example/%zz", "http://a.example/%zz"),
+            ("ws=http://a.example/%", "http://a.example/%"),
+            ("ws=http://a.example/%4", "http://a.example/%4"),
+            ("ws=http://a.example/%2", "http://a.example/%2"),
+            // Not UTF-8 once decoded: the replacement character, as for every other value.
+            ("ws=http://a.example/%FF", "http://a.example/\u{fffd}"),
+        ] {
+            let magnet = Magnet::parse(&format!("{TEST_MAGNET}&{suffix}")).unwrap();
+            assert_eq!(magnet.web_seeds, [expected], "{suffix}");
+        }
+    }
+
+    #[test]
+    fn test_parse_and_new_errors() {
+        assert!(Magnet::parse("http://a.example/?ws=http://b.example/").is_err());
+        assert!(matches!(
+            Magnet::new(None, None, Vec::new(), None),
+            Err(super::MagnetError::NoInfoHash)
+        ));
+        // An empty `dn` is no name.
+        assert_eq!(
+            Magnet::parse(&format!("{TEST_MAGNET}&dn=")).unwrap().name,
+            None
+        );
+    }
+
+    #[test]
+    fn test_ws_does_not_make_a_magnet_without_a_hash_valid() {
+        assert!(Magnet::parse("magnet:?ws=http://a.example/").is_err());
+    }
+
+    #[test]
+    fn test_ws_is_not_in_the_bare_hash_magnet() {
+        let magnet = Magnet::parse("a621779b5e3d486e127c3efbca9b6f8d135f52e5").unwrap();
+        assert!(magnet.web_seeds.is_empty());
+    }
+
+    #[test]
+    fn test_with_web_seeds_filters_like_the_parser() {
+        let id20 = Id20::from_str("a621779b5e3d486e127c3efbca9b6f8d135f52e5").unwrap();
+        let magnet = Magnet::from_id20(id20, Vec::new(), None).with_web_seeds(
+            [
+                "",
+                " http://a.example/ ",
+                "http://a.example/",
+                "http://b.example/",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(magnet.web_seeds, ["http://a.example/", "http://b.example/"]);
+
+        let capped = Magnet::from_id20(id20, Vec::new(), None)
+            .with_web_seeds((0..1000).map(|i| format!("http://h{i}.example/")));
+        assert_eq!(capped.web_seeds.len(), MAX_MAGNET_WEB_SEEDS);
+
+        // It replaces what was there.
+        let replaced = magnet.with_web_seeds(["http://c.example/".to_owned()]);
+        assert_eq!(replaced.web_seeds, ["http://c.example/"]);
+    }
+
+    #[test]
+    fn test_ws_display_is_readable_for_plain_urls() {
+        let id20 = Id20::from_str("a621779b5e3d486e127c3efbca9b6f8d135f52e5").unwrap();
+        let magnet = Magnet::from_id20(id20, Vec::new(), None)
+            .with_web_seeds(["http://a.example/files/x.bin".to_owned()]);
+        assert_eq!(
+            magnet.to_string(),
+            format!("{TEST_MAGNET}&ws=http://a.example/files/x.bin")
+        );
+    }
+
+    /// Strings that need escaping to be read back as themselves.
+    const AWKWARD: &[&str] = &[
+        "http://a.example/?q=1&r=2#frag",
+        "http://a.example/a b/c%20d/100%/%zz/%25",
+        "http://a.example/a=b&c=d",
+        "http://a.example/a+b",
+        "http://a.example/\u{fc}ber/\u{4e2d}\u{6587}/\u{1f600}",
+        "http://[2001:db8::1]:8080/p/",
+        "http://a.example/\"quoted\"/<tag>/[brackets]/{braces}/|pipe|/back\\slash",
+        "http://a.example/semi;colon,comma@at$dollar!bang*star(paren)'quote",
+        "http://a.example/tab\there/new\nline",
+        "http://a.example/ends-with-space ",
+        "ftp://not.a.web.seed/but-text",
+        "x",
+        "%",
+        "&",
+        "=",
+        "#",
+        "?",
+        "+",
+        "&ws=http://injected.example/",
+        "http://a.example/&tr=udp://injected.example:1&x.pe=1.2.3.4:5&so=1&xt=urn:btih:ffffffffffffffffffffffffffffffffffffffff",
+    ];
+
+    #[test]
+    fn test_ws_roundtrip_of_awkward_strings() {
+        let id20 = Id20::from_str("a621779b5e3d486e127c3efbca9b6f8d135f52e5").unwrap();
+        for awkward in AWKWARD {
+            let expected = awkward.trim();
+            let magnet =
+                Magnet::from_id20(id20, Vec::new(), None).with_web_seeds([(*awkward).to_owned()]);
+            assert_eq!(magnet.web_seeds, [expected], "{awkward:?}");
+            let rendered = magnet.to_string();
+            let reparsed = Magnet::parse(&rendered).unwrap();
+            assert_eq!(reparsed.web_seeds, [expected], "{awkward:?} -> {rendered}");
+            assert_eq!(reparsed.as_id20(), Some(id20), "{rendered}");
+            // Nothing leaked into another parameter.
+            assert!(reparsed.trackers.is_empty(), "{rendered}");
+            assert!(reparsed.peers.is_empty(), "{rendered}");
+            assert_eq!(reparsed.get_select_only(), None, "{rendered}");
+            // And it is stable.
+            assert_eq!(reparsed.to_string(), rendered);
+        }
+    }
+
+    #[test]
+    fn test_ws_roundtrip_of_all_awkward_strings_together_with_everything_else() {
+        let v1 = Id20::from_str("a621779b5e3d486e127c3efbca9b6f8d135f52e5").unwrap();
+        let v2 = Id32::from_str("caf1e1c30e81cb361b9ee167c4aa64228a7fa4fa9f6105232b28ad099f3a302e")
+            .unwrap();
+        let magnet = Magnet::new(
+            Some(v1),
+            Some(v2),
+            vec!["http://t.example/announce?k=v&x=1".to_owned()],
+            Some(vec![1, 3]),
+        )
+        .unwrap()
+        .with_web_seeds(AWKWARD.iter().map(|s| (*s).to_owned()));
+        let reparsed = Magnet::parse(&magnet.to_string()).unwrap();
+        assert_eq!(reparsed.web_seeds, magnet.web_seeds);
+        assert_eq!(reparsed.trackers, magnet.trackers);
+        assert_eq!(reparsed.get_select_only(), Some(vec![1, 3]));
+        assert_eq!(reparsed.as_id20(), Some(v1));
+        assert_eq!(reparsed.as_id32(), Some(v2));
+    }
+
+    #[test]
+    fn test_ws_roundtrip_of_every_byte_value() {
+        let id20 = Id20::from_str("a621779b5e3d486e127c3efbca9b6f8d135f52e5").unwrap();
+        // Every char below 0x250 except those that `trim` would remove at the ends.
+        let all: String = (0x21u32..0x250).filter_map(char::from_u32).collect();
+        let magnet =
+            Magnet::from_id20(id20, Vec::new(), None).with_web_seeds([format!("http://h/{all}")]);
+        let reparsed = Magnet::parse(&magnet.to_string()).unwrap();
+        assert_eq!(reparsed.web_seeds, magnet.web_seeds);
+    }
+
+    #[test]
+    fn test_tr_roundtrip_of_a_tracker_with_query_characters() {
+        // A tracker URL with `&` must not turn into two parameters.
+        let id20 = Id20::from_str("a621779b5e3d486e127c3efbca9b6f8d135f52e5").unwrap();
+        let tracker = "http://t.example/announce?passkey=abc&x=1#f%41".to_owned();
+        let magnet = Magnet::from_id20(id20, vec![tracker.clone()], None);
+        let reparsed = Magnet::parse(&magnet.to_string()).unwrap();
+        assert_eq!(reparsed.trackers, [tracker]);
     }
 
     #[test]

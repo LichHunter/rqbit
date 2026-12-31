@@ -158,6 +158,17 @@ impl Session {
             }
         }
 
+        // BEP 19 `ws`: the link's own web seeds, then those the caller added (the same order as
+        // for a `.torrent`: its `url-list`, then the caller's). The metadata that is found
+        // later lists none, so these are all the torrent has; they are persisted with it.
+        let web_seeds = crate::web_seed::parse_web_seeds(
+            magnet
+                .web_seeds
+                .iter()
+                .map(|web_seed| web_seed.as_bytes())
+                .chain(given_web_seeds(opts)),
+        );
+
         let trackers: Vec<url::Url> = magnet
             .trackers
             .into_iter()
@@ -167,8 +178,7 @@ impl Session {
             info_hashes,
             tracker_tiers: vec![trackers.clone()],
             trackers,
-            // The metadata that is found later lists none: only the caller's count.
-            web_seeds: crate::web_seed::parse_web_seeds(given_web_seeds(opts)),
+            web_seeds,
             metadata: None,
             name: magnet.name,
             only_files_from_magnet_so,

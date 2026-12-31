@@ -48,6 +48,10 @@ pub(super) const MAX_OUTSTANDING_HASH_REQUESTS_PER_PEER: usize = 4;
 /// How long a peer may sit on a hash request before the run goes to somebody else.
 pub(super) const HASH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a peer's bitfield is waited for before it is asked for hashes without one: a peer
+/// that has no pieces sends none.
+const BITFIELD_WAIT: Duration = Duration::from_secs(1);
+
 /// How long a peer that rejected (or ignored) a run is left out of asking for it again.
 const RETRY_PEER_AFTER: Duration = Duration::from_secs(60);
 
@@ -1102,7 +1106,10 @@ impl PeerHandler {
         if !self.state.layers_wanted() {
             std::future::pending::<()>().await;
         }
-        self.wait_for_bitfield().await;
+        // Runs of pieces that the peer has are asked of it first, so its bitfield is waited for.
+        // A peer with no pieces may never send one (BEP 3 allows leaving it out), and it can
+        // still answer from the piece layers of its `.torrent`: it is asked after a while.
+        let _ = tokio::time::timeout(BITFIELD_WAIT, self.wait_for_bitfield()).await;
         loop {
             if !self.state.layers_wanted() {
                 std::future::pending::<()>().await;
