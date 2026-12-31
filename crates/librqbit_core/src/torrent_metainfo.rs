@@ -1580,6 +1580,19 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(err, Error::BadTorrentSeparatorInName.to_string());
+        // `.` and empty components name nothing, as in the file's own path.
+        let err = bep47_validate(&[
+            NORMAL_FILE,
+            "d4:attr1:l6:lengthi0e4:pathl1:le12:symlink pathl1:.1:aee",
+        ])
+        .unwrap_err();
+        assert_eq!(err, Error::BadTorrentDotComponent.to_string());
+        let err = bep47_validate(&[
+            NORMAL_FILE,
+            "d4:attr1:l6:lengthi0e4:pathl1:le12:symlink pathl1:a0:ee",
+        ])
+        .unwrap_err();
+        assert_eq!(err, Error::BadTorrentEmptyFilename.to_string());
         // Missing and empty targets.
         for file in [
             "d4:attr1:l6:lengthi0e4:pathl1:lee",

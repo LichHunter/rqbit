@@ -141,12 +141,13 @@ impl Lengths {
         if total_length == 0 {
             return Err(Error::BadTorrentZeroLength);
         }
-        let too_many_pieces = || Error::BadTorrentTooManyPieces {
-            total_length,
-            piece_length,
-        };
-        let total_pieces = u32::try_from(total_length.div_ceil(piece_length as u64))
-            .map_err(|_| too_many_pieces())?;
+        let total_pieces =
+            u32::try_from(total_length.div_ceil(piece_length as u64)).map_err(|_| {
+                Error::BadTorrentTooManyPieces {
+                    total_length,
+                    piece_length,
+                }
+            })?;
         let last_piece_length = last_element_size(total_length, piece_length as u64) as u32;
         let chunks_per_piece = (piece_length as u64).div_ceil(CHUNK_SIZE as u64) as u32;
 
