@@ -3,6 +3,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use super::{TorrentStateLive, live::stats::snapshot::StatsSnapshot};
+use crate::web_seed_status::WebSeedStats;
 use size_format::SizeFormatterBinary as SF;
 
 #[derive(Serialize, Default, Debug)]
@@ -12,6 +13,10 @@ pub struct LiveStats {
     pub download_speed: Speed,
     pub upload_speed: Speed,
     pub time_remaining: Option<DurationWithHumanReadable>,
+    /// What each web seed of the torrent did, in the order of the torrent's list. Left out of the
+    /// JSON when the torrent has none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub web_seeds: Vec<WebSeedStats>,
 }
 
 impl std::fmt::Display for LiveStats {
@@ -39,6 +44,7 @@ impl From<&TorrentStateLive> for LiveStats {
             time_remaining: down_estimator
                 .time_remaining()
                 .map(DurationWithHumanReadable),
+            web_seeds: live.web_seed_stats(),
         }
     }
 }

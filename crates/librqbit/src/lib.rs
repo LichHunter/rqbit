@@ -88,6 +88,7 @@ mod vectored_traits;
 pub mod watch;
 mod web_seed;
 mod web_seed_options;
+mod web_seed_status;
 
 pub use error::{Error, Result};
 
@@ -114,6 +115,9 @@ pub use torrent_state::{
 };
 pub use type_aliases::{FileInfos, SwarmPeer};
 pub use web_seed_options::WebSeedOptions;
+pub use web_seed_status::{
+    WebSeedDisabledReason, WebSeedFailureKind, WebSeedFailures, WebSeedState, WebSeedStats,
+};
 
 pub use buffers::*;
 pub use clone_to_owned::CloneToOwned;

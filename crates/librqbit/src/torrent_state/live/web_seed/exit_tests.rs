@@ -21,6 +21,7 @@ use crate::{
     AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions, WebSeedOptions,
     piece_tracker::{AcquireRequest, AcquireResult},
     torrent_state::live::{TorrentStateLive, TorrentStateLocked},
+    web_seed_status::{WebSeedDisabledReason, WebSeedState, WebSeedStats, WebSeedStatus},
 };
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -82,6 +83,14 @@ async fn setup_with_policy(options: WebSeedOptions, allow_local_web_seeds: bool)
     });
 }
 
+/// Runs the task of a web seed at `url` (index 0, a status of its own) until it ends.
+async fn run(setup: &Setup, url: &str) -> Result<(WebSeedExit, WebSeedStats)> {
+    let url: url::Url = url.parse()?;
+    let status = WebSeedStatus::new(&url);
+    let exit = timeout(DEADLINE, setup.live.run_web_seed(url, 0, status.clone())).await??;
+    return Ok((exit, status.snapshot()));
+}
+
 fn pieces(live: &TorrentStateLive) -> Vec<ValidPieceIndex> {
     return (0..4)
         .map(|piece| live.lengths.validate_piece_index(piece).unwrap())
@@ -138,13 +147,23 @@ async fn a_cancelled_web_seed_gives_back_the_piece_it_was_getting() -> Result<()
     let addr = web_seed_address(0);
 
     let live = setup.live.clone();
-    let task = tokio::spawn(async move { live.run_web_seed(url, 0).await });
+    let status = WebSeedStatus::new(&url);
+    let seen = status.clone();
+    let task = tokio::spawn(async move { live.run_web_seed(url, 0, status).await });
     // The request is at the server, so the piece is reserved and the task waits for the answer.
     timeout(DEADLINE, setup.server.wait_for_requests(1)).await??;
     ensure!(reserved_by(&setup.live, addr)? == 1);
+    ensure!(matches!(
+        seen.snapshot().state,
+        WebSeedState::Fetching { .. }
+    ));
 
     task.abort();
     ensure!(task.await.unwrap_err().is_cancelled());
+    // What the task was in the middle of is not left in the stats; what it did stays.
+    let stats = seen.snapshot();
+    ensure!(stats.state == WebSeedState::Idle, "{stats:?}");
+    ensure!(stats.requests == 1, "{stats:?}");
     ensure!(
         reserved_by(&setup.live, addr)? == 0,
         "the cancelled task still has a piece reserved"
@@ -168,12 +187,20 @@ async fn a_dropped_web_seed_says_why_and_has_nothing_reserved() -> Result<()> {
     setup.server.set_fault(WebSeedFault::IgnoreRange);
     let url = setup.server.base_url(&[]);
 
-    let exit = timeout(DEADLINE, setup.live.run_web_seed(url.parse()?, 0)).await??;
+    let (exit, stats) = run(&setup, &url).await?;
     ensure!(
         matches!(exit, WebSeedExit::Dropped(FetchError::RangeIgnored)),
         "{exit:?}"
     );
     ensure!(exit.to_string().starts_with("not using web seed again"));
+    // What the task made of it is what the stats say.
+    ensure!(
+        stats.state
+            == WebSeedState::Disabled {
+                reason: WebSeedDisabledReason::RangeIgnored
+            },
+        "{stats:?}"
+    );
     ensure!(setup.server.request_count() == 1);
     ensure!(reserved_by(&setup.live, web_seed_address(0))? == 0);
     return Ok(());
@@ -191,10 +218,14 @@ async fn a_banned_web_seed_says_how_many_pieces_failed_and_has_nothing_reserved(
     setup.server.set_fault(WebSeedFault::WrongBytes);
     let url = setup.server.base_url(&[]);
 
-    let exit = timeout(DEADLINE, setup.live.run_web_seed(url.parse()?, 0)).await??;
+    let (exit, stats) = run(&setup, &url).await?;
     ensure!(
         matches!(exit, WebSeedExit::Banned { strikes: 2 }),
         "{exit:?}"
+    );
+    ensure!(
+        stats.state == WebSeedState::Banned { strikes: 2 },
+        "{stats:?}"
     );
     ensure!(
         exit.to_string()
@@ -214,10 +245,18 @@ async fn a_web_seed_that_the_address_policy_refuses_is_dropped_for_good_without_
     let setup = setup_with_policy(WebSeedOptions::default(), false).await?;
     let url = setup.server.base_url(&[]);
 
-    let exit = timeout(DEADLINE, setup.live.run_web_seed(url.parse()?, 0)).await??;
+    let (exit, stats) = run(&setup, &url).await?;
     let WebSeedExit::Dropped(FetchError::Request(error)) = &exit else {
         anyhow::bail!("not dropped for the policy: {exit:?}");
     };
+    ensure!(
+        stats.state
+            == WebSeedState::Disabled {
+                reason: WebSeedDisabledReason::AddressPolicy
+            },
+        "{stats:?}"
+    );
+    ensure!(stats.requests == 0, "a refusal is not a request: {stats:?}");
     ensure!(error.is_permanent(), "{error:?}");
     ensure!(
         exit.to_string().contains("loopback"),
@@ -228,5 +267,35 @@ async fn a_web_seed_that_the_address_policy_refuses_is_dropped_for_good_without_
         "the refused server was asked"
     );
     ensure!(reserved_by(&setup.live, web_seed_address(0))? == 0);
+    return Ok(());
+}
+
+/// A task that ends with an error that is not the server's (here: the torrent has no piece
+/// tracker) says so in its stats: disabled for an internal error, with the message, and no
+/// failure of the server is counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_web_seed_that_fails_for_a_reason_of_its_own_is_listed_as_an_internal_error() -> Result<()>
+{
+    let setup = setup(WebSeedOptions::default()).await?;
+    // Stop the torrent's own web seeds (it has none) from being the ones that look.
+    setup.live.lock_write("test: no pieces").pieces = None;
+    let url: url::Url = setup.server.base_url(&[]).parse()?;
+    let status = WebSeedStatus::new(&url);
+    let result = timeout(DEADLINE, setup.live.run_web_seed(url, 0, status.clone())).await?;
+    ensure!(result.is_err(), "{:?}", result.map(|exit| exit.to_string()));
+    let stats = status.snapshot();
+    ensure!(
+        stats.state
+            == WebSeedState::Disabled {
+                reason: WebSeedDisabledReason::InternalError
+            },
+        "{stats:?}"
+    );
+    ensure!(stats.last_error.is_some(), "{stats:?}");
+    ensure!(
+        stats.failures.total == 0 && stats.requests == 0,
+        "{stats:?}"
+    );
+    ensure!(setup.server.request_count() == 0);
     return Ok(());
 }

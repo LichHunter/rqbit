@@ -36,6 +36,17 @@ impl BlockedFiles {
         self.files.is_empty()
     }
 
+    /// Whether the server can give none of the files that hold bytes: there is at least one, and
+    /// each of them is blocked.
+    pub(super) fn all_blocked(&self, file_infos: &[FileInfo]) -> bool {
+        let mut with_bytes = file_infos
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.len > 0 && !file.attrs.padding)
+            .peekable();
+        with_bytes.peek().is_some() && with_bytes.all(|(index, _)| self.files.contains(&index))
+    }
+
     /// Whether `range` of the torrent's bytes is inside the file list, and none of the files it
     /// has bytes of is blocked.
     pub(super) fn can_serve(&self, file_infos: &[FileInfo], range: Range<u64>) -> bool {
@@ -170,6 +181,21 @@ mod tests {
         assert_eq!(blocked.files.iter().copied().collect::<Vec<_>>(), [0, 3]);
         let blocked = BlockedFiles::new(&files, |_| true);
         assert!(blocked.is_empty());
+    }
+
+    #[test]
+    fn all_are_blocked_when_each_file_with_bytes_is_and_there_is_one() {
+        let files = layout(&[(10, false), (6, true), (0, false), (4, false)]);
+        let mut blocked = BlockedFiles::default();
+        assert!(!blocked.all_blocked(&files));
+        blocked.block(0);
+        assert!(!blocked.all_blocked(&files));
+        // Padding and empty files do not count, either way.
+        blocked.block(3);
+        assert!(blocked.all_blocked(&files));
+        // Nothing to ask for at all is not "all are blocked": there is nothing to be missing.
+        assert!(!BlockedFiles::default().all_blocked(&layout(&[(6, true), (0, false)])));
+        assert!(!BlockedFiles::default().all_blocked(&[]));
     }
 
     /// Every range of a layout with all kinds of files agrees with the check that it replaced,

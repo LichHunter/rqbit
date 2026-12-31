@@ -564,6 +564,7 @@ impl Session {
             info_hash,
             info_hashes,
             trackers: trackers.into_iter().collect(),
+            web_seed_status: crate::web_seed_status::WebSeedStatus::for_urls(&web_seeds),
             web_seeds,
             spawner: self.spawner.clone(),
             peer_id: self.peer_id,
@@ -624,6 +625,7 @@ impl Session {
                 .filter_map(|tracker| url::Url::parse(tracker).ok())
                 .collect(),
             web_seeds: Vec::new(),
+            web_seed_status: Vec::new(),
             spawner: self.spawner.clone(),
             peer_id: self.peer_id,
             storage_factory: FilesystemStorageFactory::default().boxed(),

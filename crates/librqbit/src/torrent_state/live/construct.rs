@@ -158,11 +158,17 @@ impl TorrentStateLive {
             self.clone().task_upload_scheduler(ratelimit_upload_rx),
         );
 
-        for (index, url) in self.shared.web_seeds.iter().enumerate() {
+        let seeds = self
+            .shared
+            .web_seeds
+            .iter()
+            .zip(&self.shared.web_seed_status);
+        for (index, (url, status)) in seeds.enumerate() {
             self.spawn(
                 debug_span!(parent: self.shared.span.clone(), "web_seed", %url),
                 format!("[{}]web_seed {url}", self.shared.id),
-                self.clone().task_web_seed(url.clone(), index),
+                self.clone()
+                    .task_web_seed(url.clone(), index, status.clone()),
             );
         }
 

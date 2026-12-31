@@ -32,6 +32,7 @@ use crate::{
     piece_tracker::{AcquireRequest, AcquireResult},
     session::{WebSeedHttp, web_seed_http::WebSeedHttpError},
     web_seed::{Segment, WebSeedLayout, segments},
+    web_seed_status::{WebSeedDisabledReason, WebSeedFailureKind, WebSeedStatus},
 };
 
 use self::{
@@ -95,22 +96,42 @@ enum Remedy {
     Retry,
     /// Do not ask for this file again, the others may be fine.
     DropFile,
-    /// Do not use this web seed again.
-    DropSeed,
+    /// Do not use this web seed again, for this reason (which is what the statistics say).
+    DropSeed(WebSeedDisabledReason),
 }
 
 impl FetchError {
+    /// What kind of failure this is, for the statistics.
+    fn kind(&self) -> WebSeedFailureKind {
+        match self {
+            FetchError::RangeIgnored => WebSeedFailureKind::RangeIgnored,
+            FetchError::Missing(_) => WebSeedFailureKind::NotFound,
+            FetchError::WrongSize { .. } => WebSeedFailureKind::WrongSize,
+            FetchError::Denied(_) => WebSeedFailureKind::Denied,
+            FetchError::Status(_) => WebSeedFailureKind::BadStatus,
+            FetchError::WrongRange(_) => WebSeedFailureKind::WrongRange,
+            FetchError::WrongLength { .. } => WebSeedFailureKind::WrongLength,
+            FetchError::Request(error) if error.is_permanent() => WebSeedFailureKind::AddressPolicy,
+            FetchError::Request(_) => WebSeedFailureKind::Request,
+            FetchError::Timeout(_) => WebSeedFailureKind::Timeout,
+            FetchError::TooSlow { .. } => WebSeedFailureKind::TooSlow,
+            FetchError::Encoded(_) => WebSeedFailureKind::Encoded,
+        }
+    }
+
     fn remedy(&self) -> Remedy {
         match self {
             // The whole point of a range request is lost, and a client that takes whole files
             // from a server it asked for a piece would download the torrent over and over.
-            FetchError::RangeIgnored
-            | FetchError::WrongRange(_)
-            | FetchError::Denied(_)
-            | FetchError::Encoded(_) => Remedy::DropSeed,
+            FetchError::RangeIgnored => Remedy::DropSeed(WebSeedDisabledReason::RangeIgnored),
+            FetchError::WrongRange(_) => Remedy::DropSeed(WebSeedDisabledReason::WrongRange),
+            FetchError::Denied(_) => Remedy::DropSeed(WebSeedDisabledReason::Denied),
+            FetchError::Encoded(_) => Remedy::DropSeed(WebSeedDisabledReason::Encoded),
             // The policy refused the URL (or a redirect) for a reason that does not change:
             // no later try will be allowed either. A name whose lookup may change is a retry.
-            FetchError::Request(error) if error.is_permanent() => Remedy::DropSeed,
+            FetchError::Request(error) if error.is_permanent() => {
+                Remedy::DropSeed(WebSeedDisabledReason::AddressPolicy)
+            }
             FetchError::Missing(_) | FetchError::WrongSize { .. } => Remedy::DropFile,
             FetchError::Status(_)
             | FetchError::WrongLength { .. }
@@ -162,6 +183,8 @@ struct SeedState {
     strikes: Strikes,
     /// The wait after failures in a row that may go away.
     backoff: Backoff,
+    /// What is said about this web seed to whoever asks: only this task writes to it.
+    status: Arc<WebSeedStatus>,
 }
 
 impl SeedState {
@@ -207,8 +230,9 @@ impl TorrentStateLive {
         self: Arc<Self>,
         url: Url,
         index: usize,
+        status: Arc<WebSeedStatus>,
     ) -> crate::Result<()> {
-        match self.run_web_seed(url.clone(), index).await? {
+        match self.run_web_seed(url.clone(), index, status).await? {
             WebSeedExit::SessionGone => debug!(%url, "web seed: the session is gone"),
             exit => warn!(%url, "{exit}"),
         }
@@ -216,11 +240,19 @@ impl TorrentStateLive {
     }
 
     /// Gets pieces from one web seed until the torrent is stopped (the task is cancelled), the
-    /// server turns out to be no good, or something fails that no server can fix.
-    async fn run_web_seed(&self, url: Url, index: usize) -> crate::Result<WebSeedExit> {
+    /// server turns out to be no good, or something fails that no server can fix. What happens
+    /// is recorded in `status`.
+    async fn run_web_seed(
+        &self,
+        url: Url,
+        index: usize,
+        status: Arc<WebSeedStatus>,
+    ) -> crate::Result<WebSeedExit> {
         let Some(session) = self.torrent().session.upgrade() else {
             return Ok(WebSeedExit::SessionGone);
         };
+        // However the task ends, what it was in the middle of is not left in the status.
+        let _run = status.start();
         let options = session.web_seed_options().clone();
         let layout = WebSeedLayout::new(&self.metadata);
         let mut seed = SeedState {
@@ -235,13 +267,29 @@ impl TorrentStateLive {
             backoff: Backoff::new(options.first_backoff, options.max_backoff),
             options,
             url,
+            status,
         };
         drop(session);
         let _reservations = Reservations {
             state: self,
             addr: seed.addr,
         };
+        if seed.blocked.all_blocked(&self.metadata.file_infos) {
+            // No file can be asked for: nothing will ever be fetched.
+            seed.status.disabled(WebSeedDisabledReason::NoFiles);
+        }
 
+        let exit = self.web_seed_loop(&mut seed).await;
+        if let Err(error) = &exit {
+            // Not the server's doing, and nothing that another try would change.
+            seed.status.error(&error);
+            seed.status.disabled(WebSeedDisabledReason::InternalError);
+        }
+        exit
+    }
+
+    /// The work of [`Self::run_web_seed`]: reserve a piece, get it, deal with what went wrong.
+    async fn web_seed_loop(&self, seed: &mut SeedState) -> crate::Result<WebSeedExit> {
         loop {
             // Created before looking, so that a piece that turns up meanwhile is not missed.
             let notified = self.new_pieces_notify.notified();
@@ -252,18 +300,24 @@ impl TorrentStateLive {
                 seed.wait_for(notified).await;
                 continue;
             }
-            let Some(piece) = self.acquire_piece_for_web_seed(&seed)? else {
+            let Some(piece) = self.acquire_piece_for_web_seed(seed)? else {
                 debug!(url = %seed.url, "web seed: no piece to get from it");
                 seed.wait_for(notified).await;
                 continue;
             };
             trace!(url = %seed.url, piece = piece.get(), "web seed: getting a piece");
+            seed.status.fetching(piece.get());
 
-            match self.get_piece_from_web_seed(&seed, piece).await {
-                Ok(()) => seed.backoff.reset(),
+            match self.get_piece_from_web_seed(seed, piece).await {
+                Ok(()) => {
+                    seed.backoff.reset();
+                    seed.status.piece_ok();
+                    seed.status.idle();
+                }
                 Err(PieceError::NoLongerOurs) => {
                     // Nothing is wrong with the server, and the piece is not ours to release.
                     debug!(url = %seed.url, piece = piece.get(), "web seed: the piece was taken over, not getting it any more");
+                    seed.status.idle();
                 }
                 Err(PieceError::Other(e)) => {
                     // The reservations are given back as this returns.
@@ -272,31 +326,53 @@ impl TorrentStateLive {
                 Err(PieceError::Corrupt) => {
                     let banned = seed.strikes.add();
                     self.release_pieces_of(seed.addr)?;
+                    seed.status.failed(
+                        WebSeedFailureKind::CorruptPiece,
+                        &format_args!("piece {} failed its check", piece.get()),
+                    );
+                    seed.status.struck(seed.strikes.count(), banned);
                     if banned {
                         return Ok(WebSeedExit::Banned {
                             strikes: seed.strikes.count(),
                         });
                     }
+                    seed.status.idle();
                     warn!(url = %seed.url, strikes = seed.strikes.count(), "web seed sent a piece that failed its check");
                 }
                 Err(PieceError::Limits(error)) => {
                     self.release_pieces_of(seed.addr)?;
                     let wait = seed.backoff.failed();
+                    seed.status
+                        .failed(WebSeedFailureKind::DownloadLimits, &error);
+                    seed.status
+                        .backing_off(wait, WebSeedFailureKind::DownloadLimits);
                     debug!(url = %seed.url, ?wait, "web seed could not wait for the download limits, will retry: {error}");
                     tokio::time::sleep(wait).await;
+                    seed.status.idle();
                 }
                 Err(PieceError::Fetch { file, error }) => {
                     self.release_pieces_of(seed.addr)?;
+                    seed.status.failed(error.kind(), &error);
                     match error.remedy() {
-                        Remedy::DropSeed => return Ok(WebSeedExit::Dropped(error)),
+                        Remedy::DropSeed(reason) => {
+                            seed.status.disabled(reason);
+                            return Ok(WebSeedExit::Dropped(error));
+                        }
                         Remedy::DropFile => {
                             warn!(url = %seed.url, file, "web seed does not have a file: {error}");
                             seed.blocked.block(file);
+                            if seed.blocked.all_blocked(&self.metadata.file_infos) {
+                                seed.status.disabled(WebSeedDisabledReason::NoFiles);
+                            } else {
+                                seed.status.idle();
+                            }
                         }
                         Remedy::Retry => {
                             let wait = seed.backoff.failed();
+                            seed.status.backing_off(wait, error.kind());
                             debug!(url = %seed.url, ?wait, "web seed failed, will retry: {error}");
                             tokio::time::sleep(wait).await;
+                            seed.status.idle();
                         }
                     }
                 }
@@ -472,6 +548,8 @@ impl TorrentStateLive {
             allowed: allowed.unwrap_or_default(),
         };
 
+        // Counted before it is sent, so that a request that is waiting for its answer is counted.
+        seed.status.request_started();
         let mut response = wait_for_server(
             &mut budget,
             options.first_byte_timeout,
@@ -481,7 +559,13 @@ impl TorrentStateLive {
         )
         .await
         .map_err(|failure| failure.into_error(options.first_byte_timeout, too_slow(0)))?
-        .map_err(FetchError::Request)?;
+        .map_err(|error| {
+            if matches!(error, WebSeedHttpError::Blocked(_)) {
+                // The policy said no before anything was sent: not a request.
+                seed.status.request_refused();
+            }
+            FetchError::Request(error)
+        })?;
         check_answer(response.status(), response.headers(), &range, file_len)?;
 
         let mut got = 0u64;
@@ -699,6 +783,7 @@ impl<I: Iterator<Item = ChunkInfo>> PieceWriter<'_, I> {
                 .fetched_bytes
                 .fetch_add(size, Ordering::Relaxed);
             seed.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
+            seed.status.bytes_fetched(size);
             state.stats.fetched_bytes.fetch_add(size, Ordering::Relaxed);
             state
                 .session_stats
@@ -798,7 +883,7 @@ mod tests {
         let remedy = |error: FetchError| match error.remedy() {
             Remedy::Retry => "retry",
             Remedy::DropFile => "file",
-            Remedy::DropSeed => "seed",
+            Remedy::DropSeed(_) => "seed",
         };
         // A server that answers a range with the whole file would be asked for the whole
         // file again for every piece.
@@ -838,6 +923,106 @@ mod tests {
         assert_eq!(remedy(FetchError::Encoded("gzip".to_owned())), "seed");
     }
 
+    /// Each failure is counted under the kind that names it, and a drop says why.
+    #[test]
+    fn each_failure_has_its_kind_and_each_drop_its_reason() {
+        use crate::url_policy::{BlockReason, UrlBlocked};
+
+        let status = |code: u16| StatusCode::from_u16(code).unwrap();
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let blocked = FetchError::Request(WebSeedHttpError::Blocked(UrlBlocked::Address {
+            ip,
+            reason: BlockReason::Loopback,
+        }));
+        // A name that moves is not a verdict: a plain request failure.
+        let moves = FetchError::Request(WebSeedHttpError::Blocked(
+            UrlBlocked::LocalNetworkNotAllowed {
+                host: "moves.test".into(),
+                ip: "10.0.0.1".parse().unwrap(),
+            },
+        ));
+        let cases = [
+            (FetchError::RangeIgnored, WebSeedFailureKind::RangeIgnored),
+            (
+                FetchError::Missing(status(404)),
+                WebSeedFailureKind::NotFound,
+            ),
+            (
+                FetchError::WrongSize {
+                    got: 1,
+                    expected: 2,
+                },
+                WebSeedFailureKind::WrongSize,
+            ),
+            (FetchError::Denied(status(403)), WebSeedFailureKind::Denied),
+            (
+                FetchError::Status(status(503)),
+                WebSeedFailureKind::BadStatus,
+            ),
+            (
+                FetchError::WrongRange(String::new()),
+                WebSeedFailureKind::WrongRange,
+            ),
+            (
+                FetchError::WrongLength {
+                    got: 1,
+                    expected: 2,
+                },
+                WebSeedFailureKind::WrongLength,
+            ),
+            (blocked, WebSeedFailureKind::AddressPolicy),
+            (moves, WebSeedFailureKind::Request),
+            (
+                FetchError::Timeout(Duration::from_secs(1)),
+                WebSeedFailureKind::Timeout,
+            ),
+            (
+                FetchError::TooSlow {
+                    got: 1,
+                    expected: 2,
+                    allowed: Duration::from_secs(1),
+                },
+                WebSeedFailureKind::TooSlow,
+            ),
+            (
+                FetchError::Encoded("gzip".to_owned()),
+                WebSeedFailureKind::Encoded,
+            ),
+        ];
+        for (error, kind) in cases {
+            assert_eq!(error.kind(), kind, "{error}");
+        }
+
+        let reason = |error: FetchError| match error.remedy() {
+            Remedy::DropSeed(reason) => Some(reason),
+            _ => None,
+        };
+        assert_eq!(
+            reason(FetchError::RangeIgnored),
+            Some(WebSeedDisabledReason::RangeIgnored)
+        );
+        assert_eq!(
+            reason(FetchError::WrongRange(String::new())),
+            Some(WebSeedDisabledReason::WrongRange)
+        );
+        assert_eq!(
+            reason(FetchError::Denied(status(401))),
+            Some(WebSeedDisabledReason::Denied)
+        );
+        assert_eq!(
+            reason(FetchError::Encoded("br".to_owned())),
+            Some(WebSeedDisabledReason::Encoded)
+        );
+        assert_eq!(
+            reason(FetchError::Request(WebSeedHttpError::Blocked(
+                UrlBlocked::TooManyRedirects
+            ))),
+            Some(WebSeedDisabledReason::AddressPolicy)
+        );
+        assert_eq!(reason(FetchError::Missing(status(404))), None);
+        assert_eq!(reason(FetchError::Status(status(500))), None);
+    }
+
     #[test]
     fn a_refusal_of_the_address_policy_is_a_drop_unless_the_answer_of_a_lookup_can_change() {
         use crate::url_policy::{BlockReason, UrlBlocked};
@@ -848,7 +1033,7 @@ mod tests {
             {
                 Remedy::Retry => "retry",
                 Remedy::DropFile => "file",
-                Remedy::DropSeed => "seed",
+                Remedy::DropSeed(_) => "seed",
             };
         let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
         // What the URL says does not change.

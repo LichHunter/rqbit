@@ -26,7 +26,7 @@ use tempfile::TempDir;
 use tokio::time::timeout;
 
 use crate::{
-    AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions, WebSeedState,
     piece_tracker::{AcquireRequest, AcquireResult},
     torrent_state::live::{
         TorrentStateLive, TorrentStateLocked,
@@ -229,7 +229,33 @@ async fn run(a_length: usize, thief_completes_first: bool) -> Result<()> {
         "{fetched} bytes counted, the web seed got {} of the torrent",
         total - PIECE as u64
     );
+    ensure_stats_of_the_web_seed(&handle, total - PIECE as u64, requests.len()).await?;
     session.stop().await;
+    return Ok(());
+}
+
+/// The web seed's own stats say the same: a piece that was taken from it is no failure, and not
+/// one of its pieces.
+async fn ensure_stats_of_the_web_seed(
+    handle: &ManagedTorrent,
+    fetched: u64,
+    requests: usize,
+) -> Result<()> {
+    let stats = timeout(
+        DEADLINE,
+        handle.wait_web_seed_stats(|stats| {
+            stats[0].pieces_ok == 2 && stats[0].state == WebSeedState::Idle
+        }),
+    )
+    .await
+    .context("the web seed did not get idle with two pieces")?;
+    ensure!(stats.len() == 1, "{stats:?}");
+    ensure!(stats[0].fetched_bytes == fetched, "{stats:?}");
+    ensure!(stats[0].requests == requests as u64, "{stats:?}");
+    ensure!(
+        stats[0].failures.total == 0 && stats[0].strikes == 0 && stats[0].last_error.is_none(),
+        "{stats:?}"
+    );
     return Ok(());
 }
 

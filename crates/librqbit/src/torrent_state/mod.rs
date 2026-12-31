@@ -399,6 +399,9 @@ pub struct ManagedTorrentShared {
     pub trackers: HashSet<url::Url>,
     /// BEP 19 web seeds: HTTP servers that have the torrent's files.
     pub web_seeds: Vec<url::Url>,
+    /// What is known about each web seed, in the order of `web_seeds`: created with the web seed
+    /// and kept for as long as the torrent is, whatever its state.
+    pub(crate) web_seed_status: Vec<Arc<crate::web_seed_status::WebSeedStatus>>,
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
