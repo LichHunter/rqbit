@@ -167,12 +167,13 @@
     > `tracker_comms_udp.rs` (1775 lines), `dns.rs` (1641), `dht.rs` (1648) and `torrent_metainfo.rs` (1606) were left out of the five-file split. Inline tests are about 55% of `tracker_comms_udp.rs` (from line 807), 60% of `dns.rs` (from 655) and 43% of `torrent_metainfo.rs` (from 912), so moving tests out is the cheap first step for those three. `dht.rs` has no inline tests; it needs a real split of the worker, bootstrap and routing code.
   - [ ] [P3] API root listing mentions /stream_logs when the feature is off *(tags: http-api nit, priority: P3, id: i-m6l3cwxe, created: 2026-12-30T22:03:11Z, updated: 2026-12-30T22:03:11Z)*
     > `crates/librqbit/src/http_api/handlers/mod.rs` (the root listing text, near line 48) still lists `GET /stream_logs` when `tracing-subscriber-utils` is off, although the route is gated out (0715975f) and returns 404.
-  - [ ] [P2] Interop suite fails at 12 concurrent runs; causes not found *(tags: flake tests, priority: P2, id: i-qm3dujns, created: 2026-12-30T22:33:47Z, updated: 2026-12-31T10:10:39Z)*
+  - [ ] [P2] Interop suite fails at 12 concurrent runs; causes not found *(tags: flake tests, priority: P2, id: i-qm3dujns, created: 2026-12-30T22:33:47Z, updated: 2026-12-31T10:28:45Z)*
     > With 12 full protocol_interop runs at once (each takes 55-65 s instead of ~15 s) some runs fail. Status 2026-12-31, by group:
     > 
     > - Restart / final-have group: fixed. final-have in dc29c029; the restart failure had a root cause: Session::stop() cancelled the task writing the .torrent between truncate and write, leaving a 0-byte file (4b51f2de, must-finish tracker).
-    > - "peers not all v2 ... regressed: true" (udp_v2_rqbit_downloads..., http_hybrid_rqbit_downloads..., udp_hybrid_rqbit_downloads...): fixed in 90ef08e1, see i-sgec6ot3. 24 concurrent full runs after the fix: 23 passed.
-    > - New, 1 of 24 runs after the fix: `bep52::trackers::http_hybrid_libtorrent_downloads_from_rqbit`: "libtorrent did not end with `stopped` under <v1 id>: [Started, Completed]" (oracle.shutdown_within returned success, but the tracker saw no stopped under the v1 id). The tracker records an announce before it answers, and delaying every stopped announce by 1 s does not fail the test, so libtorrent waits for the answer at shutdown: tracker lag up to 1 s is ruled out. Not explained: either libtorrent never sent it (an announce for that id in flight while the torrent was removed?) or it gave up after its stop timeout under load. Next: log the oracle's tracker alerts to stderr (tracker_announce / tracker_reply / tracker_error) so the next occurrence shows which. Interop tests can log rqbit with RQBIT_INTEROP_TRACE=librqbit=debug (one scenario per process).
+    > - "peers not all v2 ... regressed: true" (udp_v2_rqbit_downloads..., http_hybrid_rqbit_downloads..., udp_hybrid_rqbit_downloads...): fixed in 90ef08e1, see i-sgec6ot3.
+    > - `bep52::trackers::http_hybrid_libtorrent_downloads_from_rqbit` "libtorrent did not end with `stopped` ... [Started, Completed]": fixed in 1108c741. Not an rqbit bug. The oracle called force_recheck right after completion; libtorrent drops the stop that the recheck issues when the `completed` announce is still in flight, and then sends no announce at all (no restart `started`, no final `stopped`). Whether the completed answer had come back was a race; the serial test tracker widens it. Evidence: traces of a failing run (tracker saw v1 Completed 1 ms before the v2 Stopped, no v1 Stopped, no later libtorrent announce); delaying the tracker's completed answer by 300 ms made the test fail every time with the same signature; with the gate (recheck waits until no endpoint has `updating`) all 12 tracker scenarios pass even with that delay. Tracing is env-gated: RQBIT_ORACLE_TRACKER_TRACE, RQBIT_TRACKER_TRACE (35d3b0c9).
+    > - New, seen once in the traced stress (run of 12): `libtorrent_relays_rendezvous_and_rqbit_target_dials_over_utp` failed with "relay kept refusing the rendezvous for 127.0.0.1:<port>". Not reproduced in the 36 runs after, not investigated.
     > - Still untraced: superseed `uploaded == grants` (prints both sets when it fails), uTP rendezvous "oracle never connected".
   - [ ] [P3] Tests fail after a suspend: wall-clock deadlines and CPU-cycle clocks *(tags: tests flake, priority: P3, id: i-nqfe7b9w, created: 2026-12-31T10:10:39Z, updated: 2026-12-31T10:10:39Z)*
     > A full suite run that spans a laptop suspend fails in whatever test is running (seen 2026-12-31: protocol_phase2_fast, a rate-limited upload that never arrived). The rate limiter part is fixed (d79784fd: MonotonicClock instead of governor's CPU-cycle quanta clock). Tests with real-time deadlines (5 s frame timeouts, 45 s DEADLINE) can still be hit by a suspend through other clocks, so a failure whose run duration is hours is not a test failure: check `journalctl -g suspend` first.
@@ -181,6 +182,7 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-31T10:28:45.506Z | i-qm3dujns | item_edited | body |
 | 2026-12-31T10:10:39.545Z | i-nqfe7b9w | item_created | Tests fail after a suspend: wall-clock deadlines and CPU-cycle clocks |
 | 2026-12-31T10:10:39.481Z | i-3055mva3 | item_created | Restore silently drops a torrent whose .torrent is empty and which has no peer source |
 | 2026-12-31T10:10:39.413Z | i-32v5m20v | item_edited | body |
@@ -287,4 +289,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-31T10:10:39Z | checksum: sha256:50210bc91cc34e13cf3df60383dfed8e69f14cecd283070471189fae5a586ec8 | entries: 69 | history: 103 -->
+<!-- saved: 2026-12-31T10:28:45Z | checksum: sha256:48c90fad51ca5bb6091e1d9eb1144e0424e01eb47b1446848d66d46d0a3da13a | entries: 69 | history: 104 -->
