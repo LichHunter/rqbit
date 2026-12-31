@@ -431,9 +431,47 @@ struct ShareOpts {
     #[arg(long, conflicts_with = "hybrid")]
     v2: bool,
 
+    /// BEP 19: an HTTP or HTTPS server that has the files, written to the torrent's url-list
+    /// (a web seed). Can be given more than once, up to 32 different ones. The URL ending in
+    /// "/" is the folder that holds the torrent's folder (or, for a single file, the torrent's
+    /// file name is added to it); a single-file torrent can also use the URL of the file itself.
+    /// Not allowed: other schemes, a user name or password, a URL longer than 2048 bytes. The
+    /// fragment is dropped. Does not change the info hash.
+    #[arg(long = "web-seed", value_name = "URL", value_parser = parse_web_seed)]
+    web_seeds: Vec<String>,
+
     /// Tracker URLs to share to (comma separated). Will append these to trackers from RQBIT_TRACKERS_FILENAME.
     #[arg(value_delimiter = ',', num_args = 0..32)]
     trackers: Vec<url::Url>,
+}
+
+/// A `--web-seed` value, refused with the library's reason when it is not a usable web seed.
+fn parse_web_seed(value: &str) -> Result<String, String> {
+    CreateTorrentOptions {
+        web_seeds: vec![value.to_owned()],
+        ..Default::default()
+    }
+    .web_seed_urls()
+    .map(|_| value.to_owned())
+    .map_err(|e| e.to_string())
+}
+
+/// What `rqbit share` creates the torrent with.
+fn share_create_options<'a>(
+    share_opts: &'a ShareOpts,
+    trackers: Vec<String>,
+) -> CreateTorrentOptions<'a> {
+    CreateTorrentOptions {
+        name: share_opts.name.as_deref(),
+        trackers,
+        pad_files: share_opts.pad_files,
+        file_attributes: share_opts.file_attributes,
+        file_sha1: share_opts.file_sha1,
+        include_symlinks: share_opts.include_symlinks,
+        version: share_version(share_opts),
+        web_seeds: share_opts.web_seeds.clone(),
+        ..Default::default()
+    }
 }
 
 #[derive(Parser)]
@@ -1064,6 +1102,12 @@ async fn run_share(
         .map(|t| t.to_string())
         .collect();
 
+    // Before anything is started: a mistake in the web seeds (more than 32, say) is found now.
+    let create_options = share_create_options(share_opts, trackers);
+    create_options
+        .web_seed_urls()
+        .context("invalid --web-seed")?;
+
     let session = Session::new_with_opts(PathBuf::new(), sopts)
         .await
         .context("error initializing rqbit session")?;
@@ -1080,19 +1124,7 @@ async fn run_share(
     .await?;
 
     let (create_result, _) = session
-        .create_and_serve_torrent(
-            &path,
-            CreateTorrentOptions {
-                name: share_opts.name.as_deref(),
-                trackers,
-                pad_files: share_opts.pad_files,
-                file_attributes: share_opts.file_attributes,
-                file_sha1: share_opts.file_sha1,
-                include_symlinks: share_opts.include_symlinks,
-                version: share_version(share_opts),
-                ..Default::default()
-            },
-        )
+        .create_and_serve_torrent(&path, create_options)
         .await
         .context("error creating and sharing torrent")?;
 
@@ -1244,6 +1276,150 @@ fn spawn_stats_printer(session: Arc<Session>) {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+    use librqbit::{CreateTorrentError, TorrentVersion};
+
+    use crate::{Opts, ShareOpts, SubCommand, share_create_options};
+
+    fn parse(arguments: &[&str]) -> Result<ShareOpts, clap::Error> {
+        let mut argv = vec!["rqbit", "share"];
+        argv.extend_from_slice(arguments);
+        match Opts::try_parse_from(argv)?.subcommand {
+            SubCommand::Share(share) => Ok(share),
+            _ => unreachable!("not the share subcommand"),
+        }
+    }
+
+    #[test]
+    fn web_seed_is_repeatable_and_keeps_the_order_given() {
+        let share = parse(&[
+            "/data",
+            "--web-seed",
+            "http://one.example/pub/",
+            "--web-seed=https://two.example:8443/x/",
+        ])
+        .unwrap();
+        assert_eq!(
+            share.web_seeds,
+            ["http://one.example/pub/", "https://two.example:8443/x/"]
+        );
+        assert!(share.trackers.is_empty());
+    }
+
+    #[test]
+    fn no_web_seed_is_the_default() {
+        let share = parse(&["/data"]).unwrap();
+        assert!(share.web_seeds.is_empty());
+        assert!(share_create_options(&share, vec![]).web_seeds.is_empty());
+    }
+
+    /// The value of `--web-seed` is one URL: it is not split at a comma, and the positional
+    /// trackers still come after it.
+    #[test]
+    fn web_seed_takes_exactly_one_value_and_trackers_are_still_positional() {
+        let share = parse(&[
+            "/data",
+            "--web-seed",
+            "http://one.example/a,b/",
+            "http://tracker.example/announce,udp://t2.example:80",
+        ])
+        .unwrap();
+        assert_eq!(share.web_seeds, ["http://one.example/a,b/"]);
+        assert_eq!(share.trackers.len(), 2);
+
+        let share = parse(&[
+            "/data",
+            "http://tracker.example/announce",
+            "--web-seed",
+            "http://one.example/",
+        ])
+        .unwrap();
+        assert_eq!(share.trackers.len(), 1);
+        assert_eq!(share.web_seeds, ["http://one.example/"]);
+    }
+
+    #[test]
+    fn web_seed_needs_a_value_and_a_usable_url() {
+        let missing = parse(&["/data", "--web-seed"]).err().expect("no value");
+        assert_eq!(missing.kind(), clap::error::ErrorKind::InvalidValue);
+        let too_long = format!("http://h/{}", "a".repeat(3000));
+        for value in [
+            "ftp://mirror.example/f",
+            "http://user:pw@mirror.example/",
+            "",
+            "not a url",
+            &too_long,
+        ] {
+            let error = parse(&["/data", "--web-seed", value])
+                .err()
+                .unwrap_or_else(|| panic!("{value:?} was accepted"));
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{value:?}"
+            );
+        }
+        let error = parse(&["/data", "--web-seed", "ftp://mirror.example/f"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("--web-seed"), "{error}");
+        assert!(error.contains("only http and https"), "{error}");
+    }
+
+    #[test]
+    fn the_options_carry_the_web_seeds_with_the_other_create_options() {
+        let share = parse(&[
+            "/data",
+            "--hybrid",
+            "--name",
+            "named",
+            "--web-seed",
+            "http://one.example/",
+            "--web-seed",
+            "http://two.example/",
+        ])
+        .unwrap();
+        let options = share_create_options(&share, vec!["http://t.example/a".to_owned()]);
+        assert_eq!(options.version, TorrentVersion::Hybrid);
+        assert_eq!(options.name, Some("named"));
+        assert_eq!(options.trackers, ["http://t.example/a"]);
+        assert_eq!(
+            options.web_seed_urls().unwrap(),
+            ["http://one.example/", "http://two.example/"]
+        );
+    }
+
+    /// More than the cap is not caught by the per-value check, but by the options, which
+    /// `rqbit share` checks before it starts anything.
+    #[test]
+    fn too_many_different_web_seeds_are_found_in_the_options() {
+        let mut arguments = vec!["/data".to_owned()];
+        for i in 0..33 {
+            arguments.push("--web-seed".to_owned());
+            arguments.push(format!("http://mirror{i}.example/"));
+        }
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let share = parse(&arguments).unwrap();
+        assert_eq!(share.web_seeds.len(), 33);
+        assert_eq!(
+            share_create_options(&share, vec![])
+                .web_seed_urls()
+                .unwrap_err(),
+            CreateTorrentError::TooManyWebSeeds { count: 33, max: 32 }
+        );
+    }
+
+    #[test]
+    fn the_help_describes_web_seed() {
+        use clap::CommandFactory;
+        let mut command = Opts::command();
+        let share = command.find_subcommand_mut("share").unwrap();
+        let help = share.render_long_help().to_string();
+        assert!(help.contains("--web-seed <URL>"), "{help}");
+        assert!(help.contains("url-list"), "{help}");
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn test_parse_umask() {
