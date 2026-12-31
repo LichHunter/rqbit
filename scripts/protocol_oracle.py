@@ -116,6 +116,25 @@ def parse_only_files(value):
     return sorted({int(index) for index in indexes})
 
 
+def validate_local_web_seed(value):
+    """A BEP 19 web seed URL: HTTP, numeric IPv4 loopback, explicit port, printable ASCII."""
+    if not isinstance(value, str) or any(not 33 <= ord(character) <= 126 for character in value):
+        raise OracleError("web seed URL must contain printable ASCII without whitespace")
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme != "http":
+            raise ValueError("only HTTP web seeds are supported")
+        if parsed.username is not None or parsed.password is not None or parsed.fragment:
+            raise ValueError("web seed credentials and fragments are not allowed")
+        parse_ipv4_peer(parsed.netloc)
+    except (ValueError, argparse.ArgumentTypeError) as error:
+        raise OracleError(
+            f"web seed must be an HTTP numeric IPv4 loopback URL with an explicit "
+            f"port between 1 and 65535: {value!r}: {error}"
+        ) from error
+    return value
+
+
 def validate_local_tracker(value):
     if not isinstance(value, str) or any(not 33 <= ord(character) <= 126 for character in value):
         raise OracleError("tracker URL must contain printable ASCII without whitespace")
@@ -402,6 +421,23 @@ def run(arguments, deadline):
     ):
         raise OracleError("--info-hash-v1/--info-hash-v2 require download/explicit peers without trackers, DHT, scraping, superseeding, file selection or deferred verification")
 
+    if arguments.allow_web_seeds and (
+        metadata_mode
+        or arguments.mode != "download"
+        or arguments.transport != "tcp"
+        or ipv6
+        or arguments.peer
+        or arguments.allow_local_trackers
+        or arguments.scrape_only
+        or arguments.superseed_leecher
+        or arguments.dht_bootstrap
+        or arguments.defer_completion_recheck
+    ):
+        raise OracleError(
+            "--allow-web-seeds requires a TCP torrent download without peers, trackers, DHT, "
+            "scraping, superseeding or deferred verification"
+        )
+
     root = arguments.root.resolve()
     if arguments.mode == "download":
         root.mkdir(parents=True, exist_ok=True)
@@ -500,7 +536,16 @@ def run(arguments, deadline):
     else:
         parameters.trackers = []
         parameters.tracker_tiers = []
-    parameters.url_seeds = []
+    if arguments.allow_web_seeds:
+        # The torrent's own `url-list`, and nothing else: each one has to be a loopback URL.
+        listed = lt.bdecode(torrent_path.read_bytes()).get(b"url-list", [])
+        web_seeds = [listed] if isinstance(listed, bytes) else list(listed)
+        if not web_seeds:
+            raise OracleError("--allow-web-seeds requires a torrent with a url-list")
+        for url in web_seeds:
+            validate_local_web_seed(url.decode("ascii"))
+    else:
+        parameters.url_seeds = []
     parameters.http_seeds = []
     parameters.dht_nodes = []
     parameters.peers = []
@@ -515,8 +560,9 @@ def run(arguments, deadline):
         | lt.torrent_flags.disable_lsd
         | lt.torrent_flags.disable_pex
         | lt.torrent_flags.override_trackers
-        | lt.torrent_flags.override_web_seeds
     )
+    if not arguments.allow_web_seeds:
+        parameters.flags |= lt.torrent_flags.override_web_seeds
     if arguments.dht_bootstrap:
         parameters.flags &= ~lt.torrent_flags.disable_dht
     if arguments.mode == "seed":
@@ -671,6 +717,7 @@ def run(arguments, deadline):
                         "metadata_from_peers": metadata_mode,
                         "files": None if metadata_mode else file_list(lt, parameters.ti),
                         "trackers": [tracker["url"] for tracker in handle.trackers()],
+                        "web_seeds": sorted(handle.url_seeds()),
                         "only_files": arguments.only_files,
                         "total_wanted": status.total_wanted,
                         "superseed_leecher": arguments.superseed_leecher,
@@ -853,6 +900,11 @@ def main():
         "--allow-local-trackers",
         action="store_true",
         help="opt in to HTTP/UDP torrent trackers with numeric IPv4 loopback addresses only",
+    )
+    parser.add_argument(
+        "--allow-web-seeds",
+        action="store_true",
+        help="opt in to the torrent's BEP 19 url-list, whose URLs must be numeric IPv4 loopback HTTP URLs; requires a TCP download without peers, trackers or DHT",
     )
     parser.add_argument(
         "--report-deferred-recheck",

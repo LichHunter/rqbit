@@ -5,6 +5,8 @@ mod bep52;
 mod common;
 #[path = "protocol_interop/utp_proxy.rs"]
 mod utp_proxy;
+#[path = "protocol_interop/web_seeds.rs"]
+mod web_seeds;
 
 use std::{
     collections::BTreeSet,
@@ -72,6 +74,8 @@ struct OracleOptions {
     dht_bootstrap: Vec<SocketAddr>,
     /// Listen on the IPv6 loopback `[::1]` instead of `127.0.0.1` (`--ipv6`).
     ipv6: bool,
+    /// Keep the torrent's BEP 19 `url-list` (`--allow-web-seeds`).
+    allow_web_seeds: bool,
 }
 
 impl Oracle {
@@ -201,6 +205,9 @@ impl Oracle {
         }
         if options.report_deferred_recheck {
             command.arg("--report-deferred-recheck");
+        }
+        if options.allow_web_seeds {
+            command.arg("--allow-web-seeds");
         }
         if options.scrape_only {
             command.arg("--scrape-only");
