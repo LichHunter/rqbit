@@ -167,7 +167,7 @@
     > `tracker_comms_udp.rs` (1775 lines), `dns.rs` (1641), `dht.rs` (1648) and `torrent_metainfo.rs` (1606) were left out of the five-file split. Inline tests are about 55% of `tracker_comms_udp.rs` (from line 807), 60% of `dns.rs` (from 655) and 43% of `torrent_metainfo.rs` (from 912), so moving tests out is the cheap first step for those three. `dht.rs` has no inline tests; it needs a real split of the worker, bootstrap and routing code.
   - [ ] [P3] API root listing mentions /stream_logs when the feature is off *(tags: http-api nit, priority: P3, id: i-m6l3cwxe, created: 2026-12-30T22:03:11Z, updated: 2026-12-30T22:03:11Z)*
     > `crates/librqbit/src/http_api/handlers/mod.rs` (the root listing text, near line 48) still lists `GET /stream_logs` when `tracing-subscriber-utils` is off, although the route is gated out (0715975f) and returns 404.
-  - [ ] [P2] Interop suite fails at 12 concurrent runs; causes not found *(tags: flake tests, priority: P2, id: i-qm3dujns, created: 2026-12-30T22:33:47Z, updated: 2026-12-31T10:28:45Z)*
+  - [ ] [P2] Interop suite at 12 concurrent runs: superseed and uTP rendezvous failures still untraced *(tags: flake tests, priority: P2, id: i-qm3dujns, created: 2026-12-30T22:33:47Z, updated: 2026-12-31T10:36:25Z)*
     > With 12 full protocol_interop runs at once (each takes 55-65 s instead of ~15 s) some runs fail. Status 2026-12-31, by group:
     > 
     > - Restart / final-have group: fixed. final-have in dc29c029; the restart failure had a root cause: Session::stop() cancelled the task writing the .torrent between truncate and write, leaving a 0-byte file (4b51f2de, must-finish tracker).
@@ -182,6 +182,7 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-31T10:36:25.539Z | i-qm3dujns | item_edited | title |
 | 2026-12-31T10:28:45.506Z | i-qm3dujns | item_edited | body |
 | 2026-12-31T10:10:39.545Z | i-nqfe7b9w | item_created | Tests fail after a suspend: wall-clock deadlines and CPU-cycle clocks |
 | 2026-12-31T10:10:39.481Z | i-3055mva3 | item_created | Restore silently drops a torrent whose .torrent is empty and which has no peer source |
@@ -289,4 +290,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-31T10:28:45Z | checksum: sha256:48c90fad51ca5bb6091e1d9eb1144e0424e01eb47b1446848d66d46d0a3da13a | entries: 69 | history: 104 -->
+<!-- saved: 2026-12-31T10:36:25Z | checksum: sha256:a488eaaeaa777eb1bd5d528cc1bbb3f87021ee686db9e656ee5e5fc97eed6e23 | entries: 69 | history: 105 -->
