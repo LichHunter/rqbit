@@ -726,9 +726,13 @@ def run(arguments, deadline):
                         emit(completion)
                         finished_reported = True
                 elif not completion_recheck_started:
-                    checked = False
-                    completion_recheck_started = True
-                    handle.force_recheck()
+                    # The recheck stops and restarts libtorrent's announcing. A stop that meets
+                    # a request still in flight (the `completed` announce) is dropped, and
+                    # so is every announce after it, down to the final `stopped`.
+                    if not announces_in_flight(handle):
+                        checked = False
+                        completion_recheck_started = True
+                        handle.force_recheck()
                 else:
                     emit({"completed": True, **completion})
                     completed = True
@@ -749,6 +753,15 @@ def run(arguments, deadline):
             del session
             if trace_trackers:
                 trace_line("session destroyed")
+
+
+def announces_in_flight(handle):
+    """True while libtorrent has an announce request outstanding to any tracker."""
+    for tracker in handle.trackers():
+        for endpoint in tracker["endpoints"]:
+            if endpoint["updating"] or any(entry["updating"] for entry in endpoint["info_hashes"]):
+                return True
+    return False
 
 
 def trace_line(text):
