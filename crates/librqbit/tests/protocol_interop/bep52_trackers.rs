@@ -311,7 +311,23 @@ struct Scenario {
     rqbit_downloads: bool,
 }
 
+/// rqbit's own log of the tracker scenarios, to stderr: `RQBIT_INTEROP_TRACE=<env-filter>`, for
+/// example `librqbit=debug`. Run one scenario per process, as the output of all of them
+/// interleaves.
+fn init_trace() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Ok(filter) = std::env::var("RQBIT_INTEROP_TRACE") {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+                .with_writer(std::io::stderr)
+                .try_init();
+        }
+    });
+}
+
 async fn tracker_swarm(scenario: Scenario) -> Result<()> {
+    init_trace();
     let Scenario {
         kind,
         private,
