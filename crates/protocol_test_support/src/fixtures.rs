@@ -16,6 +16,7 @@ pub struct TorrentFixture {
     info: Vec<u8>,
     announce: Option<String>,
     announce_tiers: Vec<Vec<String>>,
+    url_list: Vec<String>,
 }
 
 impl TorrentFixture {
@@ -25,7 +26,7 @@ impl TorrentFixture {
         let content = deterministic_bytes(seed, length);
         let info = encode_info(name, &content, piece_length, false);
         let info_hash = sha1(&info);
-        let metainfo = encode_metainfo(&info, None, &[]);
+        let metainfo = encode_metainfo(&info, None, &[], &[]);
         return Ok(Self {
             name: name.to_owned(),
             content,
@@ -35,6 +36,7 @@ impl TorrentFixture {
             info,
             announce: None,
             announce_tiers: Vec::new(),
+            url_list: Vec::new(),
         });
     }
 
@@ -67,6 +69,15 @@ impl TorrentFixture {
         return self;
     }
 
+    /// Lists BEP 19 web seeds: a `url-list` key outside the info dict, so the info hash is
+    /// unchanged. One entry is encoded as a string, several as a list, as BEP 19 allows. An
+    /// empty list removes the key.
+    pub fn with_url_list(mut self, urls: Vec<String>) -> Self {
+        self.url_list = urls;
+        self.refresh_metainfo();
+        return self;
+    }
+
     pub fn with_private(mut self, private: bool) -> Self {
         self.info = encode_info(&self.name, &self.content, self.piece_length, private);
         self.info_hash = sha1(&self.info);
@@ -75,7 +86,12 @@ impl TorrentFixture {
     }
 
     fn refresh_metainfo(&mut self) {
-        self.metainfo = encode_metainfo(&self.info, self.announce.as_deref(), &self.announce_tiers);
+        self.metainfo = encode_metainfo(
+            &self.info,
+            self.announce.as_deref(),
+            &self.announce_tiers,
+            &self.url_list,
+        );
     }
 
     pub fn write_seed(&self, root: &Path) -> Result<()> {
@@ -111,6 +127,7 @@ pub struct MultiFileTorrentFixture {
     pub metainfo: Vec<u8>,
     pub info_hash: [u8; 20],
     pub piece_length: usize,
+    info: Vec<u8>,
 }
 
 impl MultiFileTorrentFixture {
@@ -138,10 +155,17 @@ impl MultiFileTorrentFixture {
         return Ok(Self {
             name: name.to_owned(),
             files,
-            metainfo: encode_metainfo(&info, None, &[]),
+            metainfo: encode_metainfo(&info, None, &[], &[]),
             info_hash: sha1(&info),
             piece_length,
+            info,
         });
+    }
+
+    /// Lists BEP 19 web seeds, see [`TorrentFixture::with_url_list`].
+    pub fn with_url_list(mut self, urls: Vec<String>) -> Self {
+        self.metainfo = encode_metainfo(&self.info, None, &[], &urls);
+        return self;
     }
 
     pub fn write_seed(&self, root: &Path) -> Result<()> {
@@ -202,6 +226,7 @@ pub struct Bep47TorrentFixture {
     pub metainfo: Vec<u8>,
     pub info_hash: [u8; 20],
     pub piece_length: usize,
+    info: Vec<u8>,
 }
 
 impl Bep47TorrentFixture {
@@ -271,7 +296,7 @@ impl Bep47TorrentFixture {
         encode_bytes(&mut info, &pieces);
         info.push(b'e');
         let info_hash = sha1(&info);
-        let metainfo = encode_metainfo(&info, None, &[]);
+        let metainfo = encode_metainfo(&info, None, &[], &[]);
         return Ok(Self {
             name: name.to_owned(),
             entries,
@@ -279,7 +304,14 @@ impl Bep47TorrentFixture {
             metainfo,
             info_hash,
             piece_length,
+            info,
         });
+    }
+
+    /// Lists BEP 19 web seeds, see [`TorrentFixture::with_url_list`].
+    pub fn with_url_list(mut self, urls: Vec<String>) -> Self {
+        self.metainfo = encode_metainfo(&self.info, None, &[], &urls);
+        return self;
     }
 
     /// Byte ranges (in `stream`) that are padding.
@@ -452,7 +484,12 @@ fn encode_multi_file_info(
     return info;
 }
 
-fn encode_metainfo(info: &[u8], announce: Option<&str>, tiers: &[Vec<String>]) -> Vec<u8> {
+fn encode_metainfo(
+    info: &[u8],
+    announce: Option<&str>,
+    tiers: &[Vec<String>],
+    url_list: &[String],
+) -> Vec<u8> {
     let mut metainfo = Vec::new();
     metainfo.push(b'd');
     if let Some(url) = announce {
@@ -473,6 +510,22 @@ fn encode_metainfo(info: &[u8], announce: Option<&str>, tiers: &[Vec<String>]) -
     }
     encode_bytes(&mut metainfo, b"info");
     metainfo.extend_from_slice(info);
+    // Keys are sorted: `url-list` follows `info`.
+    match url_list {
+        [] => {}
+        [url] => {
+            encode_bytes(&mut metainfo, b"url-list");
+            encode_bytes(&mut metainfo, url.as_bytes());
+        }
+        urls => {
+            encode_bytes(&mut metainfo, b"url-list");
+            metainfo.push(b'l');
+            for url in urls {
+                encode_bytes(&mut metainfo, url.as_bytes());
+            }
+            metainfo.push(b'e');
+        }
+    }
     metainfo.push(b'e');
     return metainfo;
 }
@@ -592,6 +645,82 @@ mod tests {
         let public = private.with_private(false);
         assert_eq!(public.info_hash, original.info_hash);
         assert_eq!(public.metainfo, original.metainfo);
+        return Ok(());
+    }
+
+    #[test]
+    fn url_list_is_a_string_for_one_entry_a_list_for_several_and_keeps_the_info_hash() -> Result<()>
+    {
+        let original = TorrentFixture::single_file("seed.bin", 3, 16, 8)?;
+        let one = original
+            .clone()
+            .with_url_list(vec!["http://127.0.0.1:1/".to_owned()]);
+        let mut expected = original.metainfo[..original.metainfo.len() - 1].to_vec();
+        expected.extend_from_slice(b"8:url-list19:http://127.0.0.1:1/e");
+        assert_eq!(one.metainfo, expected);
+        assert_eq!(one.info_hash, original.info_hash);
+        assert_eq!(one.info, original.info);
+
+        let several = original
+            .clone()
+            .with_url_list(vec!["http://a/".to_owned(), "https://b/x y".to_owned()]);
+        let mut expected = original.metainfo[..original.metainfo.len() - 1].to_vec();
+        expected.extend_from_slice(b"8:url-listl9:http://a/13:https://b/x ye");
+        expected.push(b'e');
+        assert_eq!(several.metainfo, expected);
+        assert_eq!(several.info_hash, original.info_hash);
+
+        // It sorts after `info` and `announce-list`, and an empty list removes it again.
+        let announced = several.clone().with_announce("http://t/a");
+        assert!(
+            announced
+                .metainfo
+                .starts_with(b"d8:announce10:http://t/a4:info")
+        );
+        assert!(
+            announced
+                .metainfo
+                .ends_with(b"8:url-listl9:http://a/13:https://b/x yee")
+        );
+        assert_eq!(
+            several.with_url_list(Vec::new()).metainfo,
+            original.metainfo
+        );
+        return Ok(());
+    }
+
+    #[test]
+    fn url_list_on_multi_file_and_bep47_fixtures_keeps_their_info_hashes() -> Result<()> {
+        let multi = MultiFileTorrentFixture::new("collection", 5, &[1, 1], 8)?;
+        let listed = multi
+            .clone()
+            .with_url_list(vec!["http://127.0.0.1:2/base/".to_owned()]);
+        let mut expected = multi.metainfo[..multi.metainfo.len() - 1].to_vec();
+        expected.extend_from_slice(b"8:url-list24:http://127.0.0.1:2/base/e");
+        assert_eq!(listed.metainfo, expected);
+        assert_eq!(listed.info_hash, multi.info_hash);
+
+        let bep47 = super::Bep47TorrentFixture::new(
+            "padded",
+            vec![
+                super::Bep47Entry::File {
+                    path: vec!["a b".to_owned(), "é.bin".to_owned()],
+                    content: vec![1; 5],
+                    executable: false,
+                },
+                super::Bep47Entry::Padding {
+                    length: 3,
+                    with_path: true,
+                },
+            ],
+            8,
+        )?;
+        let listed = bep47.clone().with_url_list(vec!["http://x/".to_owned()]);
+        let mut expected = bep47.metainfo[..bep47.metainfo.len() - 1].to_vec();
+        expected.extend_from_slice(b"8:url-list9:http://x/e");
+        assert_eq!(listed.metainfo, expected);
+        assert_eq!(listed.info_hash, bep47.info_hash);
+        assert_eq!(listed.stream, bep47.stream);
         return Ok(());
     }
 
