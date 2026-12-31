@@ -143,14 +143,24 @@
     > Follow-up: the vendored copy in vendor/librqbit-dualstack-sockets should be dropped once upstream (ikatson/librqbit-dualstack-sockets) makes the same change; an upstream issue or PR has not been opened.
   - [ ] [P3] MSE/PE (protocol encryption) is not implemented *(tags: feature mse, priority: P3, id: i-mcol5sl3, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > No Message Stream Encryption for v1 or v2; libtorrent falls back to plaintext with it. Work: DH key exchange, RC4 stream on TCP and uTP, required/preferred/off policy, matching incoming SKEY hashes against every 20-byte protocol id of a hybrid. Not a BEP; mainly useful against ISP throttling.
-  - [ ] [P2] Restore silently drops a torrent whose .torrent is empty and which has no peer source *(tags: persistence bug, priority: P2, id: i-3055mva3, created: 2026-12-31T10:10:39Z, updated: 2026-12-31T10:10:39Z)*
-    > Found through the restart interop failure (cause fixed in 4b51f2de). When the persisted .torrent file is empty or unreadable, restore falls back to a bare magnet; with no tracker, no DHT and no initial peers it can never resolve, and the failure is only logged. The torrent is gone from the list with no error the user sees. Decide: keep it listed in an error state with the reason, or refuse to fall back to a magnet when the file existed.
+  - [x] [P2] Restore silently drops a torrent whose .torrent is empty and which has no peer source *(tags: persistence bug, priority: P2, progress: 100, id: i-3055mva3, created: 2026-12-31T10:10:39Z, updated: 2026-12-31T11:10:23Z)*
+    > Fixed in 6fd373ea. Any persisted torrent that cannot be added back is now listed (same id and info hash) in the error state with the reason: the file problem (empty, unreadable) plus why the magnet fallback failed, or the decode error for a corrupt file. It has no metadata and nothing is persisted for it, so the stored entry stays: a repaired file restores the torrent at the next start, and deleting it removes the entry and its files. Starting it says why it cannot; delete skips files it cannot know. One unreadable entry no longer aborts the whole restore.
+    > 
+    > Tests: tests/restore_failures.rs (all four failed before the change; putting back either expect("TODO") fails the start/delete one).
+    > 
+    > Not done: the web UI and the desktop app were not looked at with such an entry. The API already tolerates a missing metadata (list and details), but how the UI renders an error torrent with no files or name is unverified.
   - [x] [P2] Duplicate-connection rule trusts the unauthenticated peer ID: a stranger can evict a peer *(tags: security peers, priority: P2, progress: 100, id: i-5fa9xp83, created: 2026-12-31T10:43:19Z, updated: 2026-12-31T10:48:39Z)*
     > Found by reading `live/duplicate.rs` (466d0598). Confirmed with a test before the fix: a raw peer on 127.0.0.2 claiming the (greater) ID of a peer we had dialled made us drop the real peer's connection.
     > 
     > `resolve_duplicate_connection` matched rivals by `remote_peer_id` and direction only, so a stranger could evict a peer: the dropped connection ends in `NotNeeded` with no requeue, and the real peer was lost until it dialled us or was announced again.
     > 
     > Fixed: rivals must also come from the same host (`same_host`, compared canonically so an IPv4-mapped IPv6 address counts as the IPv4 one). A dual-stack peer that connects over v4 and v6 at once now keeps both connections, as peers with different IDs do. Test: `a_stranger_claiming_a_peers_id_does_not_evict_it` in tests/protocol_duplicate_connections.rs (its "not closed" checks use the file's 2 s `closed_by_peer` window: an absence cannot be awaited). Unit tests for `same_host` in duplicate.rs.
+  - [ ] [P2] Restore waits for every torrent: an unresolved magnet fallback can block Session::new *(tags: persistence bug, priority: P2, id: i-tl45fyg3, created: 2026-12-31T11:10:23Z, updated: 2026-12-31T11:10:23Z)*
+    > From reading `restore_persisted_torrents` while fixing i-3055mva3; not run. It pushes one `add_torrent` future per stored torrent and loops until all have finished. A stored torrent without a usable .torrent file falls back to a magnet, and a magnet add resolves its metadata inside `add_torrent` before the torrent is registered. With DHT or trackers configured, an entry that never resolves (an empty file, say, for a torrent that has trackers) keeps `Session::new_with_opts` waiting for as long as the resolution takes, so the API does not come up.
+    > 
+    > Without any peer source it fails at once ("no known way to resolve peers") and is now listed in the error state, so the case in i-3055mva3 is not affected.
+    > 
+    > Fix to consider: add magnet fallbacks in the background and list them as failed only when resolution ends. Mind the id: `preferred_id` is used as is, so a torrent added meanwhile could take it. First reproduce with a stored entry that has an unreachable tracker and an empty file, and a timeout on startup.
 - [x] [P2] Pay down the clippy clarity baseline *(tags: lint refactor, priority: P2, progress: 100, id: i-rpxzn1dd, created: 2026-12-30T17:19:55Z, updated: 2026-12-30T19:45:02Z)*
   > Done. All 27 `#[expect(clippy::too_many_lines)]` and 11 `#![expect(clippy::excessive_nesting)]` baselines are removed; `rg 'expect\(clippy::(too_many_lines|excessive_nesting)\)' crates` finds nothing. The five largest files were split into modules: `torrent_state/live/mod.rs` (3816 to 599 lines), `session.rs` (2867 to 302), `create_torrent_file.rs` (1987 to 162), `tracker_comms/src/client.rs` (1884 to 164) and `peer_connection.rs` (1821 to 240).
   > 
@@ -190,6 +200,9 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-31T11:10:23.389Z | i-tl45fyg3 | item_created | Restore waits for every torrent: an unresolved magnet fallback can block Session::new |
+| 2026-12-31T11:10:23.355Z | i-3055mva3 | item_edited | body |
+| 2026-12-31T11:10:23.355Z | i-3055mva3 | status_changed | open → done |
 | 2026-12-31T10:48:39.645Z | i-5fa9xp83 | item_edited | body |
 | 2026-12-31T10:48:39.645Z | i-5fa9xp83 | status_changed | open → done |
 | 2026-12-31T10:43:19.219Z | i-r05ssi49 | item_edited | body |
@@ -304,4 +317,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-31T10:48:39Z | checksum: sha256:4a16bd5f85973e8dc3ecc2770ec3f6686d9c0a126f9b9254e2df06c45e548bb8 | entries: 70 | history: 111 -->
+<!-- saved: 2026-12-31T11:10:23Z | checksum: sha256:a72d2ceb4ea58c16a3378eb9d1d765e40d59c4be6071a24e6f783e5b593519f3 | entries: 71 | history: 114 -->
