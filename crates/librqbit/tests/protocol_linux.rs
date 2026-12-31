@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use common::{LocalSession, completed};
+use common::{DEADLINE, LocalSession, completed};
 use dht::{DhtBuilder, DhtConfig, Id20};
 use librqbit::{
     AddTorrent, AddTorrentOptions, ConnectionOptions, DhtSessionConfig, ListenerMode,
@@ -717,7 +717,7 @@ async fn lsd_only_v2_scenario(version: TorrentVersion) -> Result<()> {
     tokio::pin!(addition);
     let download_port = downloader.announce_port().context("no announce port")?;
     let initial = timeout(
-        Duration::from_secs(5),
+        DEADLINE,
         wait_for_lsd_ids(&observer, download_port, &downloader_ids),
     );
     tokio::pin!(initial);
@@ -742,12 +742,12 @@ async fn lsd_only_v2_scenario(version: TorrentVersion) -> Result<()> {
         .await?
         .into_handle()
         .context("no seed handle")?;
-    timeout(Duration::from_secs(5), seed.wait_until_completed())
+    timeout(DEADLINE, seed.wait_until_completed())
         .await
         .context("the seed's check timed out")??;
     let seed_port = seeder.announce_port().context("no announce port")?;
     let seen = timeout(
-        Duration::from_secs(5),
+        DEADLINE,
         wait_for_lsd_ids(&observer, seed_port, &seeder_ids),
     )
     .await
@@ -757,12 +757,12 @@ async fn lsd_only_v2_scenario(version: TorrentVersion) -> Result<()> {
         "the seed multicast {seen:?}, expected {seeder_ids:?}"
     );
 
-    let handle = timeout(Duration::from_secs(10), &mut addition)
+    let handle = timeout(DEADLINE, &mut addition)
         .await
         .context("the magnet was not resolved through local discovery")??
         .into_handle()
         .context("no handle")?;
-    timeout(Duration::from_secs(10), handle.wait_until_completed())
+    timeout(DEADLINE, handle.wait_until_completed())
         .await
         .context("the download through local discovery timed out")??;
     ensure!(
@@ -908,7 +908,7 @@ async fn private_hybrid_lsd_scenario() -> Result<()> {
     ensure!(!handles[0].with_metadata(|m| m.private)?);
     ensure!(handles[1].with_metadata(|m| m.private)?);
     for handle in &handles {
-        timeout(Duration::from_secs(5), handle.wait_until_completed()).await??;
+        timeout(DEADLINE, handle.wait_until_completed()).await??;
     }
     // The public hybrid is multicast under both ids: the control.
     let public_ids: std::collections::BTreeSet<String> = created[0]
@@ -917,12 +917,9 @@ async fn private_hybrid_lsd_scenario() -> Result<()> {
         .into_iter()
         .map(|id| id.as_string())
         .collect();
-    timeout(
-        Duration::from_secs(5),
-        wait_for_lsd_ids(&observer, port, &public_ids),
-    )
-    .await
-    .context("the public hybrid was not multicast under both ids")??;
+    timeout(DEADLINE, wait_for_lsd_ids(&observer, port, &public_ids))
+        .await
+        .context("the public hybrid was not multicast under both ids")??;
     // The private one under neither, for as long as it takes to have announced.
     let private_ids: Vec<String> = created[1]
         .1

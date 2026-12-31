@@ -640,7 +640,9 @@ async fn upload_to_oracle_tracker(udp: bool, private: bool) -> Result<()> {
         )
     })?)?;
     ensure!(seed.info_hash().0 == fixture.info_hash);
-    oracle.shutdown().await?;
+    // This oracle has a tracker: libtorrent may wait for it up to its own 5 s stop timeout
+    // before it exits, so a 5 s limit here has no margin at all.
+    oracle.shutdown_within(DEADLINE).await?;
     seeder.shutdown().await?;
     tracker.shutdown().await?;
     return Ok(());

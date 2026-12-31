@@ -145,25 +145,42 @@ impl LocalServiceDiscovery {
         info_hash: Id20,
         announce_port: Option<u16>,
     ) -> impl Stream<Item = SocketAddr> + Send + Sync + 'static {
-        let (generation, rx) = {
+        return self.announce_all(&[info_hash], announce_port).remove(0);
+    }
+
+    /// `announce` for several ids of one torrent (a hybrid has two), one stream per id, in order.
+    ///
+    /// The ids are registered together, before the worker can plan anything. Registered one after
+    /// the other, the worker could wake in between and send the first id alone; the second would
+    /// then wait for the next send slot, a minute later.
+    pub fn announce_all(
+        &self,
+        info_hashes: &[Id20],
+        announce_port: Option<u16>,
+    ) -> Vec<impl Stream<Item = SocketAddr> + Send + Sync + 'static + use<>> {
+        let announce_port = announce_port.filter(|port| *port != 0);
+        let streams = {
             let mut scheduler = self.inner.scheduler.lock();
-            let registration = scheduler.register(
-                info_hash,
-                announce_port.filter(|port| *port != 0),
-                Instant::now(),
-            );
-            if self.inner.cancel_token.is_cancelled() {
-                scheduler.unregister(info_hash, &registration.0);
-            }
-            registration
+            let now = Instant::now();
+            let cancelled = self.inner.cancel_token.is_cancelled();
+            info_hashes
+                .iter()
+                .map(|&info_hash| {
+                    let (generation, rx) = scheduler.register(info_hash, announce_port, now);
+                    if cancelled {
+                        scheduler.unregister(info_hash, &generation);
+                    }
+                    return AddrStream {
+                        info_hash,
+                        generation,
+                        rx,
+                        lsd: self.clone(),
+                    };
+                })
+                .collect()
         };
         self.inner.wake.notify_one();
-        return AddrStream {
-            info_hash,
-            generation,
-            rx,
-            lsd: self.clone(),
-        };
+        return streams;
     }
 }
 
@@ -262,6 +279,36 @@ mod tests {
         drop(second);
         assert!(!planned.is_current());
         assert!(lsd.inner.scheduler.lock().next_deadline().is_none());
+    }
+
+    #[test]
+    fn announce_all_registers_every_id_before_anything_can_be_planned() {
+        let lsd = LocalServiceDiscovery {
+            inner: Arc::new(LocalServiceDiscoveryInner {
+                scheduler: Default::default(),
+                wake: Arc::new(Notify::new()),
+                cancel_token: CancellationToken::new(),
+            }),
+        };
+        let (first, second) = (Id20::new([1; 20]), Id20::new([2; 20]));
+        let _streams = lsd.announce_all(&[first, second], Some(9000));
+        let planned = lsd
+            .inner
+            .scheduler
+            .lock()
+            .plan(Instant::now(), "cookie")
+            .unwrap();
+        assert_eq!(planned.hashes(), vec![first, second]);
+        assert_eq!(planned.port, 9000);
+        // The one send slot is taken; an id registered afterwards on its own waits for the next.
+        let _late = lsd.announce(Id20::new([3; 20]), Some(9000));
+        assert!(
+            lsd.inner
+                .scheduler
+                .lock()
+                .plan(Instant::now(), "cookie")
+                .is_none()
+        );
     }
 
     #[test]

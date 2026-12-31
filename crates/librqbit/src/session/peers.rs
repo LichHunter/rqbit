@@ -86,9 +86,17 @@ impl Session {
 
         let mut peer_rx: Option<PeerStream> = None;
         let mut controls = Vec::new();
-        for swarm in info_hashes.protocol_ids() {
+        let swarms = info_hashes.protocol_ids();
+        // All ids of the torrent are registered with local discovery at once, so that they go out
+        // in the same first multicast instead of the later ones waiting for the next send slot.
+        let announce_port = if announce { self.announce_port } else { None };
+        let mut lsd_streams = match (&self.lsd, is_private) {
+            (Some(lsd), false) => lsd.announce_all(&swarms, announce_port),
+            _ => Vec::new(),
+        }
+        .into_iter();
+        for swarm in swarms {
             let tag = move |addr: SocketAddr| SwarmPeer { addr, swarm };
-            let announce_port = if announce { self.announce_port } else { None };
             let dht_rx: Option<PeerStream> = if is_private {
                 None
             } else if let Some(coordinator) = &self.dht_coordinator {
@@ -99,13 +107,7 @@ impl Session {
                     .map(|dht| dht.get_peers(swarm, announce_port).map(tag).boxed())
             };
 
-            let lsd_rx: Option<PeerStream> = if is_private {
-                None
-            } else {
-                self.lsd
-                    .as_ref()
-                    .map(|lsd| lsd.announce(swarm, announce_port).map(tag).boxed())
-            };
+            let lsd_rx: Option<PeerStream> = lsd_streams.next().map(|rx| rx.map(tag).boxed());
 
             let tracker_rx = self
                 .make_tracker_rx(
