@@ -35,7 +35,7 @@ use crate::{
 
 use self::{
     blocked::BlockedFiles,
-    chunker::ChunkAssembler,
+    chunker::{ChunkAssembler, bytes_from_server},
     timing::{Backoff, Strikes, TransferBudget},
 };
 use super::{
@@ -238,8 +238,9 @@ impl TorrentStateLive {
             // Created before looking, so that a piece that turns up meanwhile is not missed.
             let notified = self.new_pieces_notify.notified();
             if self.is_finished_and_no_active_streams() {
-                // Nothing to get now. Selecting more files wakes this up, and the timer covers
-                // what does not.
+                // Nothing to get now. What makes a piece wanted (selecting files, starting a
+                // stream, a piece that was given back) signals `new_pieces_notify`, which wakes
+                // this up; the timer is only the backstop for what does not signal.
                 seed.wait_for(notified).await;
                 continue;
             }
@@ -382,10 +383,24 @@ impl TorrentStateLive {
             .context("bug: the piece is not in the file list")
             .map_err(PieceError::Other)?;
 
+        // Where in the piece the bytes come from a server: the rest is padding.
+        let mut from_server = Vec::new();
+        let mut position = 0u64;
+        for part in &parts {
+            match part {
+                Segment::Zeros { len } => position += len,
+                Segment::File { range_in_file, .. } => {
+                    let end = position + (range_in_file.end - range_in_file.start);
+                    from_server.push(position..end);
+                    position = end;
+                }
+            }
+        }
         let mut writer = PieceWriter {
             state: self,
             seed,
             assembler: ChunkAssembler::new(self.lengths.iter_chunk_infos(piece)),
+            from_server,
         };
         for part in parts {
             match part {
@@ -632,6 +647,8 @@ struct PieceWriter<'a, I> {
     state: &'a TorrentStateLive,
     seed: &'a SeedState,
     assembler: ChunkAssembler<I>,
+    /// The ranges of the piece that a server sends, in order; the rest is padding.
+    from_server: Vec<Range<u64>>,
 }
 
 /// Zeros for the padding of a torrent, which is never asked of a server.
@@ -658,7 +675,11 @@ impl<I: Iterator<Item = ChunkInfo>> PieceWriter<'_, I> {
             let Some((chunk, block)) = next else {
                 return Ok(());
             };
-            Self::write_chunk(self.state, self.seed, chunk, block).await?;
+            let sent = bytes_from_server(
+                &self.from_server,
+                u64::from(chunk.offset)..u64::from(chunk.offset) + u64::from(chunk.size),
+            );
+            Self::write_chunk(self.state, self.seed, chunk, block, sent).await?;
         }
     }
 
@@ -667,17 +688,20 @@ impl<I: Iterator<Item = ChunkInfo>> PieceWriter<'_, I> {
         seed: &SeedState,
         chunk: ChunkInfo,
         block: &[u8],
+        sent: u64,
     ) -> Result<(), PieceError> {
         // Like for a peer: a chunk of nothing but padding is not part of the download.
         if state.padding.is_padding_chunk(&state.lengths, &chunk) {
             return Ok(());
         }
+        // A chunk that is partly padding was sent in part: the limits and the counters are for
+        // what came over the network.
+        let size = sent;
         state
-            .wait_for_download_ratelimits(chunk.size)
+            .wait_for_download_ratelimits(u32::try_from(size).unwrap_or(chunk.size))
             .await
             .map_err(PieceError::Limits)?;
         let message = Piece::from_data(chunk.piece_index.get(), chunk.offset, block);
-        let size = u64::from(chunk.size);
         // Counted when the chunk is known to be wanted and before it is written: the write of
         // the last chunk of the torrent completes it, and whoever sees it complete must see these
         // bytes counted.

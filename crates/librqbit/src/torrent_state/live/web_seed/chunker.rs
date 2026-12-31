@@ -6,6 +6,8 @@
 //! per chunk (16 KiB, the last one of a piece may be shorter), so whatever arrives is put
 //! together here. The most it holds is one chunk, whatever the length of the piece is.
 
+use std::ops::Range;
+
 use librqbit_core::lengths::ChunkInfo;
 
 /// More bytes were given than the piece has.
@@ -93,6 +95,18 @@ impl<I: Iterator<Item = ChunkInfo>> ChunkAssembler<I> {
     }
 }
 
+/// How many bytes of `chunk` (a range of the piece) come from the server, that is lie in
+/// `from_server`: sorted ranges of the piece that are not padding. The zeros of padding are not
+/// sent by anyone and so are not fetched bytes.
+pub(super) fn bytes_from_server(from_server: &[Range<u64>], chunk: Range<u64>) -> u64 {
+    let first = from_server.partition_point(|range| range.end <= chunk.start);
+    from_server[first..]
+        .iter()
+        .take_while(|range| range.start < chunk.end)
+        .map(|range| range.end.min(chunk.end) - range.start.max(chunk.start))
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::cast_possible_truncation)]
@@ -100,6 +114,26 @@ mod tests {
     use librqbit_core::{constants::CHUNK_SIZE, lengths::Lengths};
 
     use super::*;
+
+    #[test]
+    fn only_the_bytes_that_the_server_sends_are_counted() {
+        // 0..10 and 20..25 and 30..31 come from the server, the rest is padding.
+        let ranges = [0..10, 20..25, 30..31];
+        let count = |chunk: Range<u64>| bytes_from_server(&ranges, chunk);
+        assert_eq!(count(0..10), 10);
+        assert_eq!(count(0..40), 16);
+        assert_eq!(count(5..22), 5 + 2);
+        assert_eq!(count(10..20), 0);
+        assert_eq!(count(9..21), 2);
+        assert_eq!(count(25..30), 0);
+        assert_eq!(count(24..31), 2);
+        assert_eq!(count(31..100), 0);
+        assert_eq!(count(0..0), 0);
+        assert_eq!(bytes_from_server(&[], 0..10), 0);
+        // Chunks that tile a piece add up to what the server sends.
+        let total: u64 = (0..40).step_by(7).map(|s| count(s..(s + 7).min(40))).sum();
+        assert_eq!(total, 16);
+    }
 
     /// The `n`th byte of the test data: it does not repeat in a short period, so that a shifted
     /// or repeated byte shows.
