@@ -251,7 +251,6 @@ async fn startup_does_not_wait_for_a_magnet_that_cannot_resolve() -> Result<()> 
 /// Trackers given when a torrent is added (they are not in its metainfo) are part of it: they
 /// must still be there after a restart that restores it from its saved file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "restoring from the saved file drops trackers that were given at add time"]
 async fn trackers_added_with_a_torrent_survive_a_restart() -> Result<()> {
     let tracker_url = "http://127.0.0.1:9/announce".to_owned();
     let saved = saved_torrent(vec![tracker_url.clone()]).await?;

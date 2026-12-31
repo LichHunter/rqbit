@@ -75,12 +75,21 @@ fn tracker_tiers_of(
                 .unwrap_or_default()
         };
     if let Some(custom_trackers) = custom_trackers {
-        tracker_tiers.push(
-            custom_trackers
-                .iter()
-                .filter_map(|tracker| url::Url::parse(tracker).ok())
-                .collect(),
-        );
+        // One that the file lists already is in its tier; it is not announced to twice.
+        let custom: Vec<url::Url> = custom_trackers
+            .iter()
+            .filter_map(|tracker| url::Url::parse(tracker).ok())
+            .filter(|tracker| {
+                !tracker_tiers
+                    .iter()
+                    .flatten()
+                    .any(|listed| listed == tracker)
+            })
+            .unique()
+            .collect();
+        if !custom.is_empty() {
+            tracker_tiers.push(custom);
+        }
     }
     tracker_tiers
 }
@@ -263,5 +272,70 @@ impl Session {
             .context("error adding to session")?;
 
         Ok((torrent, handle))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::needless_return)]
+
+    use super::*;
+
+    /// A v1 torrent with the given `announce` and nothing else.
+    fn torrent_announcing(announce: &str) -> ParsedTorrentFile {
+        let mut bytes = format!(
+            "d8:announce{}:{announce}4:infod6:lengthi1e4:name1:a",
+            announce.len()
+        )
+        .into_bytes();
+        bytes.extend_from_slice(b"12:piece lengthi16384e6:pieces20:");
+        bytes.extend_from_slice(&[0u8; 20]);
+        bytes.extend_from_slice(b"ee");
+        return torrent_from_bytes(bytes.into()).unwrap();
+    }
+
+    fn urls(tiers: &[Vec<url::Url>]) -> Vec<Vec<String>> {
+        return tiers
+            .iter()
+            .map(|tier| tier.iter().map(|t| t.to_string()).collect())
+            .collect();
+    }
+
+    #[test]
+    fn a_custom_tracker_is_a_tier_of_its_own() {
+        let torrent = torrent_announcing("http://a.example/announce");
+        let tiers = tracker_tiers_of(&torrent, Some(&["http://b.example/announce".to_owned()]));
+        assert_eq!(
+            urls(&tiers),
+            vec![
+                vec!["http://a.example/announce"],
+                vec!["http://b.example/announce"]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_custom_tracker_the_file_lists_is_not_added_again() {
+        let torrent = torrent_announcing("http://a.example/announce");
+        let custom = [
+            "http://a.example/announce".to_owned(),
+            "http://b.example/announce".to_owned(),
+            "http://b.example/announce".to_owned(),
+        ];
+        let tiers = tracker_tiers_of(&torrent, Some(&custom));
+        assert_eq!(
+            urls(&tiers),
+            vec![
+                vec!["http://a.example/announce"],
+                vec!["http://b.example/announce"]
+            ]
+        );
+    }
+
+    #[test]
+    fn custom_trackers_that_are_all_listed_add_no_empty_tier() {
+        let torrent = torrent_announcing("http://a.example/announce");
+        let tiers = tracker_tiers_of(&torrent, Some(&["http://a.example/announce".to_owned()]));
+        assert_eq!(urls(&tiers), vec![vec!["http://a.example/announce"]]);
     }
 }

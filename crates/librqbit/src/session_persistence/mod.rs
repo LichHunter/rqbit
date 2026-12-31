@@ -82,6 +82,7 @@ impl SerializedTorrent {
     }
 
     pub fn into_add_torrent(self) -> anyhow::Result<(AddTorrent<'static>, AddTorrentOptions)> {
+        let trackers: Vec<String> = self.trackers.iter().cloned().collect();
         let add_torrent = if !self.torrent_bytes.is_empty() {
             AddTorrent::TorrentFileBytes(self.torrent_bytes)
         } else {
@@ -106,6 +107,10 @@ impl SerializedTorrent {
             ),
             only_files: self.only_files,
             overwrite: true,
+            // The stored trackers are all the torrent had: its own and those it was given. A
+            // magnet carries them already; for a saved file they are added to the file's own
+            // (the ones it lists are not repeated).
+            trackers: (!trackers.is_empty()).then_some(trackers),
             ..Default::default()
         };
 
