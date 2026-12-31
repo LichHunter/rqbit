@@ -112,9 +112,7 @@ fn validate_path_component(bit: &[u8]) -> crate::Result<()> {
     if memchr(b'/', bit).is_some() || memchr(b'\\', bit).is_some() {
         return Err(Error::BadTorrentSeparatorInName);
     }
-    if memchr(0, bit).is_some() {
-        return Err(Error::BadTorrentNulInName);
-    }
+    // (A NUL is found in the decoded name, see `check_decoded_component`.)
     return Ok(());
 }
 

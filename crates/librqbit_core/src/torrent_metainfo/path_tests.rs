@@ -422,3 +422,18 @@ fn what_is_refused_does_not_depend_on_the_platform() {
         assert!(check(&error), "{path:?}: {error}");
     }
 }
+
+#[test]
+fn a_decoded_component_is_refused_for_what_is_wrong_on_every_platform_only() {
+    let error = |component: &str| check_decoded_component(component).unwrap_err().to_string();
+    assert_eq!(error(""), Error::BadTorrentEmptyFilename.to_string());
+    assert_eq!(error("."), Error::BadTorrentDotComponent.to_string());
+    assert_eq!(error(".."), Error::BadTorrentPathTraversal.to_string());
+    assert_eq!(error("a/b"), Error::BadTorrentSeparatorInName.to_string());
+    assert_eq!(error("a\\b"), Error::BadTorrentSeparatorInName.to_string());
+    assert_eq!(error("a\0b"), Error::BadTorrentNulInName.to_string());
+    // What only Windows does not like is rewritten, not refused.
+    for name in ["C:", "a:b", "CON", "x.", "a<b", "tab\t"] {
+        assert!(check_decoded_component(name).is_ok(), "{name:?}");
+    }
+}

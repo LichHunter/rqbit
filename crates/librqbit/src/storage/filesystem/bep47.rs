@@ -195,9 +195,6 @@ fn plan_one(
         .symlink_target
         .as_deref()
         .ok_or(SymlinkRefusal::NoTarget)?;
-    if !is_plain_relative(target) || !is_plain_relative(link) {
-        return Err(SymlinkRefusal::TargetOutsideRoot(target.to_owned()));
-    }
 
     // A link that is a directory of another entry would redirect that entry's writes.
     if let Some(child) = others.iter().find(|p| **p != link && p.starts_with(link)) {
@@ -222,6 +219,8 @@ fn plan_one(
         }
     }
 
+    // `relative_target` refuses a link or a target that is not a plain relative path of names,
+    // and content that would not read back as the target.
     return relative_target(link, target)
         .ok_or_else(|| SymlinkRefusal::TargetOutsideRoot(target.to_owned()));
 }
