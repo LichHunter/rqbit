@@ -1088,6 +1088,33 @@ struct DnsState {
     queries: Vec<DnsQueryObservation>,
 }
 
+/// How many UDP ports are tried for a UDP socket and a TCP listener on the same port.
+const SAME_PORT_ATTEMPTS: usize = 64;
+
+/// A UDP socket on a port that the system chose, and a TCP listener on the same port number (a
+/// DNS server is reached on both). The system picks the port for the UDP socket without knowing
+/// whether another TCP socket holds that number, so a TCP bind that finds it taken is not an
+/// error of the test: the UDP socket is dropped and another port is tried. `bind_tcp` is how the
+/// listener is bound (a parameter so that a test can make it fail).
+async fn bind_udp_and_tcp<F, Fut>(
+    address: IpAddr,
+    mut bind_tcp: F,
+) -> Result<(UdpSocket, TcpListener)>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<TcpListener>>,
+{
+    for _ in 0..SAME_PORT_ATTEMPTS {
+        let socket = UdpSocket::bind(SocketAddr::new(address, 0)).await?;
+        match bind_tcp(socket.local_addr()?).await {
+            Ok(listener) => return Ok((socket, listener)),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    bail!("no port was free for both UDP and TCP on {address} in {SAME_PORT_ATTEMPTS} tries");
+}
+
 pub struct Phase3DnsServer {
     address: SocketAddr,
     state: Arc<Mutex<DnsState>>,
@@ -1103,9 +1130,8 @@ impl Phase3DnsServer {
         validate_loopback(address)?;
         let domain = normalize_domain(domain.as_ref())?;
         validate_dns_records(&records)?;
-        let socket = UdpSocket::bind(SocketAddr::new(address, 0)).await?;
+        let (socket, listener) = bind_udp_and_tcp(address, TcpListener::bind).await?;
         let address = socket.local_addr()?;
-        let listener = TcpListener::bind(address).await?;
         let state = Arc::new(Mutex::new(DnsState {
             domain,
             records,
@@ -1444,6 +1470,64 @@ async fn serve_dns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A TCP port that is taken by someone else is no reason to give up: the next UDP port is
+    /// tried, and the pair that is returned shares one port number.
+    #[tokio::test]
+    async fn a_udp_and_tcp_pair_is_found_when_the_first_tcp_ports_are_taken() -> Result<()> {
+        let mut refused = Vec::new();
+        let (socket, listener) = bind_udp_and_tcp(Ipv4Addr::LOCALHOST.into(), |address| {
+            let taken = refused.len() < 5;
+            if taken {
+                refused.push(address.port());
+            }
+            async move {
+                if taken {
+                    return Err(std::io::Error::from(std::io::ErrorKind::AddrInUse));
+                }
+                return TcpListener::bind(address).await;
+            }
+        })
+        .await?;
+        assert_eq!(refused.len(), 5);
+        assert_eq!(socket.local_addr()?, listener.local_addr()?);
+        assert!(
+            !refused.contains(&socket.local_addr()?.port()),
+            "the refused port was used"
+        );
+        return Ok(());
+    }
+
+    /// Ports are not tried for ever, and an error that is not "in use" is not retried.
+    #[tokio::test]
+    async fn a_udp_and_tcp_pair_gives_up_after_its_attempts_and_does_not_retry_other_errors()
+    -> Result<()> {
+        let mut tries = 0;
+        let error = bind_udp_and_tcp(Ipv4Addr::LOCALHOST.into(), |_| {
+            tries += 1;
+            async { Err(std::io::Error::from(std::io::ErrorKind::AddrInUse)) }
+        })
+        .await
+        .err()
+        .context("every port was taken, and it succeeded")?;
+        assert_eq!(tries, SAME_PORT_ATTEMPTS);
+        assert!(error.to_string().contains("no port was free"), "{error}");
+
+        let mut tries = 0;
+        let error = bind_udp_and_tcp(Ipv4Addr::LOCALHOST.into(), |_| {
+            tries += 1;
+            async { Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)) }
+        })
+        .await
+        .err()
+        .context("the bind was refused, and it succeeded")?;
+        assert_eq!(tries, 1);
+        assert!(
+            error.to_string().to_lowercase().contains("permission"),
+            "{error}"
+        );
+        return Ok(());
+    }
 
     fn loopbacks() -> [IpAddr; 2] {
         return [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
