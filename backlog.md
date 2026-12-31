@@ -25,8 +25,10 @@
   - [ ] [P1] Desktop: write logs to files, set RUST_LOG through API *(tags: desktop, id: i-eqtt1lgd, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
   - [ ] [P1] Persist total uploaded bytes across restarts *(tags: persistence, id: i-uapowk41, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
   - [ ] [P1] Forget old peers once a torrent is completed *(tags: efficiency, id: i-ub57qew4, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
-  - [ ] [P1] .rqbit-session.json ends up 0 bytes when disk is full *(tags: persistence bug, id: i-32v5m20v, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
+  - [ ] [P1] .rqbit-session.json ends up 0 bytes when disk is full *(tags: persistence bug, id: i-32v5m20v, created: 2026-12-30T17:08:10Z, updated: 2026-12-31T10:10:39Z)*
     > Suspected `fs::rename` behaviour on disk full, seen on Linux; not reproducible on macOS.
+    > 
+    > 2026-12-31 (4b51f2de): session.json, the .torrent and the .bitv file are now written by write_atomically (tmp file, sync_all, rename, tmp removed on error) as one blocking task on a tracker that Session::stop() waits for. That covers a stop mid-write and a rename of unsynced data, which is the likely mechanism here. Not verified on a full disk, so left open: check with a small tmpfs.
   - [ ] [P3] Nit: avoid open write/read/write on first start *(tags: storage, priority: P3, id: i-vpjkeutn, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
   - [ ] [P1] File priority *(id: i-or40ckhx, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
   - [ ] [P1] Start/end priority pieces per selected file, not per torrent *(id: i-mn0su61f, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
@@ -127,8 +129,10 @@
     > Fixed in 0715975f: the `/stream_logs` handler and its route are now gated on `tracing-subscriber-utils`. Checked with clippy (warnings denied) for `http-api,upnp-serve-adapter` and for `http-api,tracing-subscriber-utils`. The route is simply absent (404) when the feature is off; the `GET /stream_logs` line in the API root listing still mentions it.
   - [ ] [P2] BEP 52 v2-only: magnet `so` indices differ from API file indices *(tags: bep52 api, priority: P2, id: i-wl530cwb, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > Magnet `so` counts only data files, but API `only_files` and file lists for v2-only torrents include the virtual gap pads. Consider hiding virtual pads from the API's user-facing indices. libtorrent's file indexes also include pads; interop selection resolves files by path.
-  - [ ] [P3] BEP 52: live peer transiently reports `protocol_v2=false` *(tags: bep52, priority: P3, id: i-sgec6ot3, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
-    > Reported briefly before the handshake is processed; tests judge the settled state.
+  - [x] [P3] BEP 52: live peer transiently reports `protocol_v2=false` *(tags: bep52, priority: P3, progress: 100, id: i-sgec6ot3, created: 2026-12-30T17:12:05Z, updated: 2026-12-31T10:10:39Z)*
+    > Fixed in 90ef08e1: LivePeerState::{supports_v2, protocol_v2} are None until on_handshake sets them, so a snapshot never claims "not v2" for a connection that settles on v2.
+    > 
+    > It was the cause of the interop "peers not all v2 ... regressed: true" failures (both shapes: `last: {}` and `(Some(false), Some(true))`): rqbit redials a finished torrent's peer when the tracker announces it again, the redial is live with default flags for a moment, and the test's 1 ms peer watcher saw v2 -> not v2 -> v2. Proven by widening the window by 30 ms (the same scenario then failed every time with that peer view, and passes with the fix). Regression tests: peer::v2_flags_tests.
   - [x] [P1] Flake: `protocol_phase4_dht::metainfo_nodes_bootstraps_empty_dht_and_transfers_without_other_discovery` *(tags: flake tests, progress: 100, id: i-r46bx78f, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T21:50:56Z)*
     > Fixed in f7935308. Root cause: the DHT socket is bound with SO_REUSEADDR by librqbit-dualstack-sockets, and with that option bind(0) can return a port another such socket already holds (11 of 900 binds on IPv4 loopback; the kernel then delivers each datagram to only one of the two sockets). In this test file all nodes share 127.0.0.1, so another test's node could reach this downloader and be admitted to its table (`routing_table_size == 0 (1 vs 0)`, the failure in the original report), or keep a node's port occupied (`DHT socket ... was not released`, a second symptom of the same cause, seen once in 12 CPU-starved runs). The port is now chosen with a plain UDP socket, which is never given a port in use (`librqbit_core::udp_port::exclusive_udp_addr`, used by the DHT node and the UDP tracker client). The precondition is unchanged. Evidence: a unit test binds 600 SO_REUSEADDR sockets through the helper and finds no shared port (12 and 8 shared without it); the test file passed 36 of 36 concurrent runs pinned to two cores, against 1 failure in 12 before. The original `1 vs 0` failure was not itself reproduced; the second symptom was, and the mechanism is demonstrated.
   - [ ] [P1] Flake: `tracker_comms_udp::phase3_tests::local_default_dualstack_client_accepts_ipv4_response` *(tags: flake tests, id: i-ftkpwfeh, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T22:33:35Z)*
@@ -139,6 +143,8 @@
     > Follow-up: the vendored copy in vendor/librqbit-dualstack-sockets should be dropped once upstream (ikatson/librqbit-dualstack-sockets) makes the same change; an upstream issue or PR has not been opened.
   - [ ] [P3] MSE/PE (protocol encryption) is not implemented *(tags: feature mse, priority: P3, id: i-mcol5sl3, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > No Message Stream Encryption for v1 or v2; libtorrent falls back to plaintext with it. Work: DH key exchange, RC4 stream on TCP and uTP, required/preferred/off policy, matching incoming SKEY hashes against every 20-byte protocol id of a hybrid. Not a BEP; mainly useful against ISP throttling.
+  - [ ] [P2] Restore silently drops a torrent whose .torrent is empty and which has no peer source *(tags: persistence bug, priority: P2, id: i-3055mva3, created: 2026-12-31T10:10:39Z, updated: 2026-12-31T10:10:39Z)*
+    > Found through the restart interop failure (cause fixed in 4b51f2de). When the persisted .torrent file is empty or unreadable, restore falls back to a bare magnet; with no tracker, no DHT and no initial peers it can never resolve, and the failure is only logged. The torrent is gone from the list with no error the user sees. Decide: keep it listed in an error state with the reason, or refuse to fall back to a magnet when the file existed.
 - [x] [P2] Pay down the clippy clarity baseline *(tags: lint refactor, priority: P2, progress: 100, id: i-rpxzn1dd, created: 2026-12-30T17:19:55Z, updated: 2026-12-30T19:45:02Z)*
   > Done. All 27 `#[expect(clippy::too_many_lines)]` and 11 `#![expect(clippy::excessive_nesting)]` baselines are removed; `rg 'expect\(clippy::(too_many_lines|excessive_nesting)\)' crates` finds nothing. The five largest files were split into modules: `torrent_state/live/mod.rs` (3816 to 599 lines), `session.rs` (2867 to 302), `create_torrent_file.rs` (1987 to 162), `tracker_comms/src/client.rs` (1884 to 164) and `peer_connection.rs` (1821 to 240).
   > 
@@ -161,19 +167,26 @@
     > `tracker_comms_udp.rs` (1775 lines), `dns.rs` (1641), `dht.rs` (1648) and `torrent_metainfo.rs` (1606) were left out of the five-file split. Inline tests are about 55% of `tracker_comms_udp.rs` (from line 807), 60% of `dns.rs` (from 655) and 43% of `torrent_metainfo.rs` (from 912), so moving tests out is the cheap first step for those three. `dht.rs` has no inline tests; it needs a real split of the worker, bootstrap and routing code.
   - [ ] [P3] API root listing mentions /stream_logs when the feature is off *(tags: http-api nit, priority: P3, id: i-m6l3cwxe, created: 2026-12-30T22:03:11Z, updated: 2026-12-30T22:03:11Z)*
     > `crates/librqbit/src/http_api/handlers/mod.rs` (the root listing text, near line 48) still lists `GET /stream_logs` when `tracing-subscriber-utils` is off, although the route is gated out (0715975f) and returns 404.
-  - [ ] [P2] Interop suite fails at 12 concurrent runs; causes not found *(tags: flake tests, priority: P2, id: i-qm3dujns, created: 2026-12-30T22:33:47Z, updated: 2026-12-30T22:33:47Z)*
-    > With 12 full protocol_interop runs at once (each takes 55-65 s instead of ~15 s) some runs fail. Not seen at 6 concurrent traced runs (6/6 passed, 135 each, after b006c192). Seen at 12x, 2026-12-30:
+  - [ ] [P2] Interop suite fails at 12 concurrent runs; causes not found *(tags: flake tests, priority: P2, id: i-qm3dujns, created: 2026-12-30T22:33:47Z, updated: 2026-12-31T10:10:39Z)*
+    > With 12 full protocol_interop runs at once (each takes 55-65 s instead of ~15 s) some runs fail. Status 2026-12-31, by group:
     > 
-    > Current tree (4 of 12 runs failed): `fast_superseed_oracle_requests_its_last_announced_piece` (content length mismatch for final-have.bin: expected 32768, received 0); `legacy_superseed_oracle_requests_its_last_announced_piece` (No such file or directory); `bep52::v2_restart_keeps_the_piece_layers_and_serves_libtorrent` (the torrent was not restored); `bep52::trackers::udp_hybrid_rqbit_downloads_from_libtorrent` twice (peers not all v2, regressed: true; matches i-sgec6ot3).
-    > 
-    > Commit cce234f0, before today's fixes (2 of 12 failed): `bep52::utp::utp_v2_rqbit_torrent_libtorrent_downloads_from_rqbit` (saw a connection that was not v2); `bep52::utp::utp_hybrid_libtorrent_torrent_libtorrent_downloads_from_rqbit` (oracle response timed out).
-    > 
-    > So the old commit also fails at this load, with different tests; the two sets are not shown to differ. Not yet traced. Method that found the bind cause: run under `strace -f -tt --seccomp-bpf -e trace=...` through loglense and read the failing syscall's neighbourhood. Next: rerun 12x with tracing for the two superseed tests and the restart test (file open/unlink, bind, clone/execve) and read what happened before the failure. The "No such file or directory" and "received 0" cases look like the oracle reading a file before it exists, or a TempDir removed early.
+    > - Restart / final-have group: fixed. final-have in dc29c029; the restart failure had a root cause: Session::stop() cancelled the task writing the .torrent between truncate and write, leaving a 0-byte file (4b51f2de, must-finish tracker).
+    > - "peers not all v2 ... regressed: true" (udp_v2_rqbit_downloads..., http_hybrid_rqbit_downloads..., udp_hybrid_rqbit_downloads...): fixed in 90ef08e1, see i-sgec6ot3. 24 concurrent full runs after the fix: 23 passed.
+    > - New, 1 of 24 runs after the fix: `bep52::trackers::http_hybrid_libtorrent_downloads_from_rqbit`: "libtorrent did not end with `stopped` under <v1 id>: [Started, Completed]" (oracle.shutdown_within returned success, but the tracker saw no stopped under the v1 id). The tracker records an announce before it answers, and delaying every stopped announce by 1 s does not fail the test, so libtorrent waits for the answer at shutdown: tracker lag up to 1 s is ruled out. Not explained: either libtorrent never sent it (an announce for that id in flight while the torrent was removed?) or it gave up after its stop timeout under load. Next: log the oracle's tracker alerts to stderr (tracker_announce / tracker_reply / tracker_error) so the next occurrence shows which. Interop tests can log rqbit with RQBIT_INTEROP_TRACE=librqbit=debug (one scenario per process).
+    > - Still untraced: superseed `uploaded == grants` (prints both sets when it fails), uTP rendezvous "oracle never connected".
+  - [ ] [P3] Tests fail after a suspend: wall-clock deadlines and CPU-cycle clocks *(tags: tests flake, priority: P3, id: i-nqfe7b9w, created: 2026-12-31T10:10:39Z, updated: 2026-12-31T10:10:39Z)*
+    > A full suite run that spans a laptop suspend fails in whatever test is running (seen 2026-12-31: protocol_phase2_fast, a rate-limited upload that never arrived). The rate limiter part is fixed (d79784fd: MonotonicClock instead of governor's CPU-cycle quanta clock). Tests with real-time deadlines (5 s frame timeouts, 45 s DEADLINE) can still be hit by a suspend through other clocks, so a failure whose run duration is hours is not a test failure: check `journalctl -g suspend` first.
 
 <!-- SECTION: HISTORY -->
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-31T10:10:39.545Z | i-nqfe7b9w | item_created | Tests fail after a suspend: wall-clock deadlines and CPU-cycle clocks |
+| 2026-12-31T10:10:39.481Z | i-3055mva3 | item_created | Restore silently drops a torrent whose .torrent is empty and which has no peer source |
+| 2026-12-31T10:10:39.413Z | i-32v5m20v | item_edited | body |
+| 2026-12-31T10:10:39.345Z | i-qm3dujns | item_edited | body |
+| 2026-12-31T10:10:39.323Z | i-sgec6ot3 | item_edited | body |
+| 2026-12-31T10:10:39.323Z | i-sgec6ot3 | status_changed | open → done |
 | 2026-12-30T22:33:47.016Z | i-qm3dujns | item_created | Interop suite fails at 12 concurrent runs; causes not found |
 | 2026-12-30T22:33:35.877Z | i-je9xr9mr | item_edited | body |
 | 2026-12-30T22:33:35.844Z | i-ftkpwfeh | item_edited | body |
@@ -274,4 +287,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-30T22:33:47Z | checksum: sha256:966fe4b0547933082711719ada3c65b773a9c100e8920ab43799079ea5c067ce | entries: 67 | history: 97 -->
+<!-- saved: 2026-12-31T10:10:39Z | checksum: sha256:50210bc91cc34e13cf3df60383dfed8e69f14cecd283070471189fae5a586ec8 | entries: 69 | history: 103 -->
