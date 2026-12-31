@@ -4,16 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-rqbit is a BitTorrent client written in Rust with an HTTP API and Web UI. The library (`librqbit`) can also be used standalone.
+rqbit is a BitTorrent client written in Rust with an HTTP API. The library (`librqbit`) can also be used standalone.
 
 ## Build Commands
 
 ```bash
 # Build (release)
 cargo build --release
-
-# Build with webui feature (requires npm installed)
-cargo build --release --features webui
 
 # Run tests
 cargo test                    # default members only
@@ -26,24 +23,15 @@ cargo test -p librqbit <test_name>   # test in specific crate
 # Lint
 cargo fmt --all -- --check
 cargo clippy --all-targets
-
-# Format webui TypeScript (run from repo root)
-npm run format           # format all
-npm run format:check     # check only
 ```
 
 ## Development Server
 
 ```bash
-# Run test server that simulates traffic. Points to http://localhost:3030 for the main session's web UI and API.
+# Run test server that simulates traffic. Points to http://localhost:3030 for the main session's API.
 # If you make changes to Rust this needs to be restarted.
 make testserver
-
-# Run webui in dev mode (hot reload vite server). Points to http://localhost:3031.
-make webui-dev
 ```
-
-@crates/librqbit/webui/CLAUDE.md has some details on webui if needed.
 
 ### Log Files
 
@@ -79,9 +67,6 @@ The main library - the binary is just a thin CLI wrapper. Key components:
 - `buffers` - Binary buffer utilities, small wrappers around bytes::Bytes and &[u8].
 - `sha1w` - SHA1 wrapper (supports crypto-hash or openssl backends)
 
-### Web UI (`crates/librqbit/webui`)
-React + TypeScript + Tailwind CSS frontend. Served by the HTTP API.
-
 ## Rust Development
 
 ### Warnings & Linting
@@ -105,4 +90,3 @@ React + TypeScript + Tailwind CSS frontend. Served by the HTTP API.
 ## Other directives
 - If you need to resort to running shell commands, always use "rg" instead of "grep".
 - Prefer using Serena MCP instead of searching / reading / writing raw files when makes sense.
-- **Always run `npm run format` after modifying webui TypeScript/TSX files.**

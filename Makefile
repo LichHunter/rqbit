@@ -1,14 +1,5 @@
 all:
 
-@PHONY: webui-deps
-webui-deps:
-	cd crates/librqbit/webui && npm install
-
-@PHONY: webui-dev
-webui-dev: webui-deps
-	cd crates/librqbit/webui && \
-	npm run dev
-
 # NOTE: on LG TV using hostname is unstable for some reason, use IP address.
 export RQBIT_UPNP_SERVER_ENABLE ?= true
 export RQBIT_UPNP_SERVER_FRIENDLY_NAME ?= rqbit-dev
@@ -47,7 +38,7 @@ devserver-postgres:
 
 @PHONY: testserver
 testserver:
-	ulimit -n unlimited && cargo run -p librqbit --features http-api,tracing-subscriber-utils,webui,prometheus --example simulate_traffic
+	ulimit -n unlimited && cargo run -p librqbit --features http-api,tracing-subscriber-utils,prometheus --example simulate_traffic
 
 @PHONY: docker-build-xx-one-platform
 docker-build-xx-one-platform:

@@ -4,7 +4,7 @@
 
 # rqbit - bittorrent client in Rust
 
-**rqbit** is a bittorrent client written in Rust. Has HTTP API and Web UI, and can be used as a library.
+**rqbit** is a bittorrent client written in Rust. Has an HTTP API, and can be used as a library.
 
 ## Usage quick start
 
@@ -19,12 +19,6 @@ Assuming you are downloading to ~/Downloads.
 Assuming you are downloading to ~/Downloads. By default it'll download to current directory.
 
     rqbit download [-o ~/Downloads] 'magnet:?....' [https?://url/to/.torrent] [/path/to/local/file.torrent]
-
-## Web UI
-
-Access at http://localhost:3030/web/. See screenshot below (torrent names and speeds are simulated).
-
-<img width="1000" src="https://github.com/user-attachments/assets/d916b3d9-ebbd-462a-889d-df3916cc2681" />
 
 ## Streaming support
 
@@ -109,8 +103,6 @@ Just a regular Rust binary build process.
 
     cargo build --release
 
-The "webui" feature requires npm installed.
-
 ## Some useful options
 
 Run ```rqbit --help``` to see all available CLI options.
@@ -161,7 +153,6 @@ Use a regex here to select files by their names.
 - HTTP API
 - Pausing / unpausing / deleting (with files or not) APIs
 - Stateful server
-- Web UI
 - Streaming, with seeking
 - UPNP port forwarding to your router
 - UPNP Media Server
@@ -194,7 +185,6 @@ curl -s 'http://127.0.0.1:3030/'
     "GET /torrents/{id_or_infohash}/playlist": "Playlist for supported players",
     "GET /torrents/{id_or_infohash}/stats/v1": "Torrent stats",
     "GET /torrents/{id_or_infohash}/stream/{file_idx}": "Stream a file. Accepts Range header to seek.",
-    "GET /web/": "Web UI",
     "POST /rust_log": "Set RUST_LOG to this post launch (for debugging)",
     "POST /torrents": "Add a torrent here. magnet: or http:// or a local file.",
     "POST /torrents/create": "Create a torrent and start seeding. Body should be a local folder",

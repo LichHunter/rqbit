@@ -5,12 +5,6 @@
   # rustc, cargo, clippy, rustfmt and rust-analyzer from nixpkgs.
   languages.rust.enable = true;
 
-  # Web UI front end (`make webui-dev`, `npm run format`).
-  languages.javascript = {
-    enable = true;
-    npm.enable = true;
-  };
-
   # scripts/protocol_acceptance.py and scripts/protocol_oracle.py.
   languages.python.enable = true;
 

@@ -18,7 +18,6 @@ tokio-console = ["console-subscriber", "tokio/tracing"]
 http-api = ["axum", "tower-http"]
 http-api-client = []
 upnp-serve-adapter = ["upnp-serve"]
-webui = []
 timed_existence = []
 default-tls = [
     "reqwest/default-tls",
@@ -119,9 +118,6 @@ thiserror.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32", "Win32_System", "Win32_System_IO", "Win32_System_Ioctl"] }
 
-[build-dependencies]
-anyhow.workspace = true
-
 [dev-dependencies]
 tracing-subscriber = { workspace = true, features = ["fmt", "std", "env-filter"] }
 tokio-test.workspace = true
@@ -150,7 +146,7 @@ required-features = ["protocol-interop-tests"]
 
 [[example]]
 name = "simulate_traffic"
-required-features = ["http-api", "webui", "tracing-subscriber-utils", "prometheus"]
+required-features = ["http-api", "tracing-subscriber-utils", "prometheus"]
 
 [lints]
 workspace = true

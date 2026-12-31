@@ -8,34 +8,16 @@ mod torrents;
 
 use std::sync::Arc;
 
-#[cfg(feature = "webui")]
-use axum::response::Redirect;
-
 use axum::{
     Router,
     response::IntoResponse,
     routing::{get, post},
 };
-use http::request::Parts;
 
 use super::HttpApi;
 type ApiState = Arc<HttpApi>;
 
-#[allow(unused_variables)]
-async fn h_api_root(parts: Parts) -> impl IntoResponse {
-    // If browser, and webui enabled, redirect to web
-    #[cfg(feature = "webui")]
-    {
-        if parts
-            .headers
-            .get("Accept")
-            .and_then(|h| h.to_str().ok())
-            .is_some_and(|h| h.contains("text/html"))
-        {
-            return Redirect::temporary("./web/").into_response();
-        }
-    }
-
+async fn h_api_root() -> impl IntoResponse {
     let json = serde_json::json!({
         "apis": {
             "GET /": "list all available APIs",

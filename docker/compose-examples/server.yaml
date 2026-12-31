@@ -14,7 +14,7 @@ services:
       RQBIT_UPNP_SERVER_ENABLE: "true"
       RQBIT_UPNP_SERVER_FRIENDLY_NAME: rqbit-docker
 
-      # Replace this if you want to change the HTTP/Web UI port
+      # Replace this if you want to change the HTTP API port
       # RQBIT_HTTP_API_LISTEN_ADDR: 0.0.0.0:3030
     volumes:
       - db:/home/rqbit/db

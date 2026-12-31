@@ -2,7 +2,7 @@ use anyhow::Context;
 use axum::extract::{ConnectInfo, Request};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
-#[cfg(any(feature = "webui", feature = "prometheus"))]
+#[cfg(feature = "prometheus")]
 use axum::routing::get;
 use base64::Engine;
 use futures::FutureExt;
@@ -22,8 +22,6 @@ use crate::api::Result;
 
 mod handlers;
 mod timeout;
-#[cfg(feature = "webui")]
-mod webui;
 
 /// An HTTP server for the API.
 pub struct HttpApi {
@@ -112,15 +110,6 @@ impl HttpApi {
 
         let mut main_router = handlers::make_api_router(state.clone());
 
-        #[cfg(feature = "webui")]
-        {
-            use axum::response::Redirect;
-
-            let webui_router = webui::make_webui_router();
-            main_router = main_router.nest("/web/", webui_router);
-            main_router = main_router.route("/web", get(|| async { Redirect::permanent("./web/") }))
-        }
-
         #[cfg(feature = "prometheus")]
         if let Some(handle) = prometheus_handle.take() {
             let session = state.api.session().clone();
@@ -137,23 +126,16 @@ impl HttpApi {
         let cors_layer = {
             use tower_http::cors::{AllowHeaders, AllowOrigin};
 
-            const ALLOWED_ORIGINS: [&[u8]; 2] = [
-                // Webui-dev
-                b"http://localhost:3031",
-                b"http://127.0.0.1:3031",
-            ];
-
             let allow_regex = std::env::var("CORS_ALLOW_REGEXP")
                 .ok()
                 .and_then(|value| regex::bytes::Regex::new(&value).ok());
 
             tower_http::cors::CorsLayer::default()
                 .allow_origin(AllowOrigin::predicate(move |v, _| {
-                    ALLOWED_ORIGINS.contains(&v.as_bytes())
-                        || allow_regex
-                            .as_ref()
-                            .map(move |r| r.is_match(v.as_bytes()))
-                            .unwrap_or(false)
+                    allow_regex
+                        .as_ref()
+                        .map(move |r| r.is_match(v.as_bytes()))
+                        .unwrap_or(false)
                 }))
                 .allow_headers(AllowHeaders::any())
         };
