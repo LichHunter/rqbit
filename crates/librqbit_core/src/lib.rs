@@ -8,6 +8,7 @@ pub mod lengths;
 pub mod magnet;
 #[cfg(any(feature = "sha1-ring", feature = "sha1-crypto-hash"))]
 pub mod merkle;
+pub mod path_safety;
 pub mod peer_id;
 pub mod peer_priority;
 pub mod spawn_utils;

@@ -1648,3 +1648,154 @@ fn corpus_invalid_root_hash_is_wrong_by_a_naive_computation() {
     }
     assert_ne!(level[0], root.to_vec());
 }
+
+// ---------------------------------------------------------------------------------------
+// Names on Windows and on Linux.
+// ---------------------------------------------------------------------------------------
+
+fn validate_for(info: &[u8], windows: bool) -> ValidatedTorrentMetaV2Info {
+    return validate_v2_info_for(info, None, windows).unwrap();
+}
+
+fn paths(v2: &ValidatedTorrentMetaV2Info) -> Vec<String> {
+    return v2.files.iter().map(|f| f.display_path()).collect();
+}
+
+#[test]
+fn windows_names_are_rewritten_and_linux_names_are_not() {
+    let info = info_of(vec![
+        ("d/CON", file(1, Some(root_for("1")))),
+        ("a:b", file(1, Some(root_for("2")))),
+        ("x.", file(1, Some(root_for("3")))),
+        ("C:", file(1, Some(root_for("4")))),
+        ("n/nul.txt", file(1, Some(root_for("5")))),
+        ("ok.txt", file(1, Some(root_for("6")))),
+    ]);
+    // Sorted by key: "C:", "a:b", "d/CON", "n/nul.txt", "ok.txt", "x."
+    assert_eq!(
+        paths(&validate_for(&info, true)),
+        ["C_", "a_b", "d/_CON", "n/_nul.txt", "ok.txt", "x_"]
+    );
+    assert_eq!(
+        paths(&validate_for(&info, false)),
+        ["C:", "a:b", "d/CON", "n/nul.txt", "ok.txt", "x."]
+    );
+    // What the torrent said is kept, for the comparison with the v1 half of a hybrid.
+    assert_eq!(
+        validate_for(&info, true).files[0].raw_path,
+        vec![b"C:".to_vec()]
+    );
+}
+
+#[test]
+fn names_that_are_one_file_on_windows_are_made_unique() {
+    for (a, b, expected) in [
+        ("a:b", "a_b", ["a_b", "a_b.1"]),
+        ("CON", "_CON", ["_CON", "_CON.1"]),
+        ("x.", "x_", ["x_", "x_.1"]),
+        ("File.TXT", "file.txt", ["File.TXT", "file.txt.1"]),
+    ] {
+        let info = info_of(vec![
+            (a, file(1, Some(root_for("1")))),
+            (b, file(1, Some(root_for("2")))),
+        ]);
+        // The names are taken in the order of their keys; the later one gets the suffix.
+        assert_eq!(paths(&validate_for(&info, true)), expected, "{a:?} {b:?}");
+    }
+    // A name that is a directory on Windows can't be a file with other letter case.
+    let info = info_of(vec![
+        ("D/f", file(1, Some(root_for("1")))),
+        ("d", file(1, Some(root_for("2")))),
+    ]);
+    let got = paths(&validate_for(&info, true));
+    assert_eq!(got, ["D/f", "d.1"]);
+    // On Linux they are different names.
+    assert_eq!(paths(&validate_for(&info, false)), ["D/f", "d"]);
+    let info = info_of(vec![
+        ("a:b", file(1, Some(root_for("1")))),
+        ("a_b", file(1, Some(root_for("2")))),
+    ]);
+    assert_eq!(paths(&validate_for(&info, false)), ["a:b", "a_b"]);
+}
+
+#[test]
+fn a_symlink_target_is_the_name_the_file_got() {
+    let link = |target: Vec<B>| {
+        file_with(
+            0,
+            None,
+            vec![("attr", s("l")), ("symlink path", B::L(target))],
+        )
+    };
+    let info = info_of(vec![
+        ("d/CON", file(1, Some(root_for("1")))),
+        ("l1", link(vec![s("d"), s("CON")])),
+        ("a:b", file(1, Some(root_for("2")))),
+        ("l2", link(vec![s("a:b")])),
+        ("l3", link(vec![s("t\u{1}c"), s("x.")])),
+    ]);
+    for windows in [true, false] {
+        let v2 = validate_for(&info, windows);
+        let by_name = |name: &str| v2.files.iter().find(|f| f.raw_path == [name.as_bytes()]);
+        let con = v2
+            .files
+            .iter()
+            .find(|f| f.raw_path.last().unwrap() == b"CON")
+            .unwrap();
+        assert_eq!(
+            by_name("l1").unwrap().symlink_path.as_ref().unwrap(),
+            &con.path,
+            "windows={windows}"
+        );
+        assert_eq!(
+            by_name("l2").unwrap().symlink_path.as_ref().unwrap(),
+            &by_name("a:b").unwrap().path,
+            "windows={windows}"
+        );
+    }
+    // Control characters and a trailing dot, in a target, as in a name.
+    let v2 = validate_for(&info, true);
+    let l3 = v2
+        .files
+        .iter()
+        .find(|f| f.raw_path == [b"l3".to_vec()])
+        .unwrap();
+    assert_eq!(
+        l3.symlink_path,
+        Some(vec!["t_c".to_owned(), "x_".to_owned()])
+    );
+}
+
+#[test]
+fn the_name_of_a_v2_torrent_is_a_name_on_windows() {
+    let info = |name: &str| {
+        enc(&dict(vec![
+            ("file tree", tree(vec![("a", file(1, Some(root_for("a"))))])),
+            ("meta version", B::I(2)),
+            ("name", s(name)),
+            ("piece length", B::I(16384)),
+        ]))
+    };
+    assert_eq!(validate_for(&info("CON"), true).name, "_CON");
+    assert_eq!(validate_for(&info("CON"), false).name, "CON");
+    assert_eq!(validate_for(&info("a:b"), true).name, "a_b");
+    assert_eq!(validate_for(&info("a:b"), false).name, "a:b");
+    assert_eq!(validate_for(&info("dir."), true).name, "dir_");
+}
+
+#[test]
+fn a_byte_order_mark_in_a_v2_name_stays_in_the_name() {
+    // A v2 name is read as UTF-8 text, a mark included: there is no other encoding to switch to.
+    let info = info_of(vec![
+        ("\u{feff}..", file(1, Some(root_for("1")))),
+        ("\u{feff}a", file(1, Some(root_for("2")))),
+    ]);
+    let v2 = validate_for(&info, false);
+    for file in &v2.files {
+        assert!(
+            file.path.iter().all(|c| c != ".." && c != "."),
+            "{:?}",
+            file.path
+        );
+    }
+}

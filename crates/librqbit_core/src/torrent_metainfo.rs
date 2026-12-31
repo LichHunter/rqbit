@@ -8,7 +8,12 @@ use serde_derive::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::HashSet, iter::once, path::PathBuf};
 use tracing::debug;
 
-use crate::{Error, hash_id::Id20, lengths::Lengths};
+use crate::{
+    Error,
+    hash_id::Id20,
+    lengths::Lengths,
+    path_safety::{PathProblem, component_problem, name_key, portable_component},
+};
 
 pub type TorrentMetaV1Borrowed<'a> = TorrentMetaV1<ByteBuf<'a>>;
 pub type TorrentMetaV1Owned = TorrentMetaV1<ByteBufOwned>;
@@ -107,7 +112,55 @@ fn validate_path_component(bit: &[u8]) -> crate::Result<()> {
     if memchr(b'/', bit).is_some() || memchr(b'\\', bit).is_some() {
         return Err(Error::BadTorrentSeparatorInName);
     }
+    if memchr(0, bit).is_some() {
+        return Err(Error::BadTorrentNulInName);
+    }
     return Ok(());
+}
+
+/// The error for a structural problem of a component. Platform problems are not errors, they
+/// are rewritten (see [`portable_component`]).
+#[allow(clippy::needless_return)]
+fn structural_error(problem: PathProblem) -> Option<Error> {
+    return match problem {
+        PathProblem::Empty => Some(Error::BadTorrentEmptyFilename),
+        PathProblem::CurrentDir => Some(Error::BadTorrentDotComponent),
+        PathProblem::ParentDir => Some(Error::BadTorrentPathTraversal),
+        PathProblem::Separator => Some(Error::BadTorrentSeparatorInName),
+        PathProblem::Nul => Some(Error::BadTorrentNulInName),
+        PathProblem::DrivePrefix
+        | PathProblem::ForbiddenChar
+        | PathProblem::ReservedDeviceName
+        | PathProblem::TrailingDotOrSpace => None,
+    };
+}
+
+/// Refuse a decoded component that names another place than the raw bytes seemed to
+/// (see [`decode_component`]). The structural rules are the same for every platform.
+#[allow(clippy::needless_return)]
+fn check_decoded_component(component: &str) -> crate::Result<()> {
+    return match component_problem(component, false).and_then(structural_error) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    };
+}
+
+/// A name, decoded the way every consumer sees it.
+///
+/// A byte order mark is NOT looked at: `Encoding::decode` would switch to UTF-16 (or UTF-8)
+/// when the bytes start with one, whatever encoding was detected for the torrent. That lets
+/// bytes that pass the checks for the raw name (`FF FE 2E 00 2E 00` has no `/`, `\` or `..`)
+/// decode to `..`. Invalid bytes become U+FFFD.
+fn decode_component<'a>(encoding: &'static Encoding, bytes: &'a [u8]) -> Cow<'a, str> {
+    return encoding.decode_without_bom_handling(bytes).0;
+}
+
+/// A decoded component, made portable for the platform (see [`portable_component`]).
+fn portable<'a>(component: Cow<'a, str>, windows: bool) -> Cow<'a, str> {
+    return match portable_component(&component, windows) {
+        Cow::Borrowed(_) => component,
+        Cow::Owned(rewritten) => Cow::Owned(rewritten),
+    };
 }
 
 /// Whether a BEP 47 `attr` string contains the given flag.
@@ -537,6 +590,8 @@ pub struct TorrentMetaV1Info<BufType> {
 #[derive(Clone, Copy)]
 pub struct FileIteratorName<'a, BufType> {
     encoding: &'static Encoding,
+    /// Whether the names are made for Windows (see [`portable_component`]).
+    windows: bool,
     data: FileIteratorNameData<'a, BufType>,
 }
 
@@ -591,13 +646,26 @@ where
         buf
     }
 
-    /// Iterate path components as strings. Will decode using the detected encoding, replacing
-    /// unknown characters with a placeholder.
+    /// Iterate path components as strings, as they are put on the filesystem: decoded using the
+    /// detected encoding (unknown characters become a placeholder), and made portable for the
+    /// platform (see [`portable_component`]).
+    ///
+    /// This is what every consumer of a file's name gets: the file list, the storage, the
+    /// symlink targets, the display. A torrent whose components have a structural problem
+    /// (see [`PathProblem::is_structural`]) is refused by `validate`, so a validated torrent
+    /// never has one.
     pub fn iter_components(&self) -> impl Iterator<Item = Cow<'a, str>> + use<'a, BufType> {
+        let windows = self.windows;
+        self.iter_components_decoded()
+            .map(move |component| portable(component, windows))
+    }
+
+    /// The components as they are decoded, before they are made portable.
+    fn iter_components_decoded(&self) -> impl Iterator<Item = Cow<'a, str>> + use<'a, BufType> {
         let encoding = self.encoding;
         self.iter_components_bytes().map(move |part| match part {
-            Cow::Borrowed(part) => encoding.decode(part).0,
-            Cow::Owned(part) => Cow::Owned(encoding.decode(&part).0.into_owned()),
+            Cow::Borrowed(part) => decode_component(encoding, part),
+            Cow::Owned(part) => Cow::Owned(decode_component(encoding, &part).into_owned()),
         })
     }
 
@@ -697,9 +765,11 @@ where
             return None;
         }
         let components = self.symlink_path.filter(|c| !c.is_empty())?;
+        // Like the file's own name, so a link to `CON` points at the file that `CON` became.
         let mut buf = PathBuf::new();
         for component in components {
-            buf.push(&*self.filename.encoding.decode(component.as_ref()).0);
+            let decoded = decode_component(self.filename.encoding, component.as_ref());
+            buf.push(&*portable(decoded, self.filename.windows));
         }
         return Some(buf);
     }
@@ -723,6 +793,8 @@ impl<BufType> FileDetailsExt<'_, BufType> {
 #[derive(Clone, Debug)]
 pub struct ValidatedTorrentMetaV1Info<BufType> {
     encoding: &'static Encoding,
+    /// Whether the file names are made for Windows (see [`portable_component`]).
+    windows: bool,
     lengths: Lengths,
     info: TorrentMetaV1Info<BufType>,
 }
@@ -732,7 +804,7 @@ impl<BufType: AsRef<[u8]>> ValidatedTorrentMetaV1Info<BufType> {
         self.info
             .name
             .as_ref()
-            .map(|n| self.encoding.decode(n.as_ref()).0)
+            .map(|n| decode_component(self.encoding, n.as_ref()))
             .filter(|n| !n.is_empty())
     }
 
@@ -754,7 +826,9 @@ impl<BufType: AsRef<[u8]>> ValidatedTorrentMetaV1Info<BufType> {
     /// Guaranteed to produce at least one file.
     pub fn iter_file_details(&self) -> impl Iterator<Item = FileDetails<'_, BufType>> {
         // .unwrap is ok here() as we checked errors at creation time.
-        self.info.iter_file_details_raw(self.encoding).unwrap()
+        self.info
+            .iter_file_details_raw_for(self.encoding, self.windows)
+            .unwrap()
     }
 
     pub fn iter_file_lengths(&self) -> impl Iterator<Item = u64> + '_ {
@@ -779,7 +853,17 @@ impl<BufType: AsRef<[u8]>> ValidatedTorrentMetaV1Info<BufType> {
 }
 
 impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
+    /// Validate for the platform this runs on: the names of the files are made for Windows
+    /// there (see [`portable_component`]).
     pub fn validate(self) -> crate::Result<ValidatedTorrentMetaV1Info<BufType>> {
+        return self.validate_for(cfg!(windows));
+    }
+
+    /// Validate, with the names of the files made for Windows or not. What names are refused
+    /// does not depend on the platform (see [`PathProblem::is_structural`]), only how the
+    /// others are rewritten does.
+    #[allow(clippy::needless_return)]
+    pub fn validate_for(self, windows: bool) -> crate::Result<ValidatedTorrentMetaV1Info<BufType>> {
         let lengths = Lengths::from_torrent(&self)?;
         let encoding = self.detect_encoding();
         // One 20-byte SHA-1 per piece, exactly. This is what bounds the size of the piece space
@@ -794,6 +878,7 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
         }
         let validated = ValidatedTorrentMetaV1Info {
             encoding,
+            windows,
             lengths,
             info: self,
         };
@@ -804,7 +889,10 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
         // - there's no path traversal
         // - all filenames are unique
         let mut seen_files = 0;
-        for file in validated.info.iter_file_details_raw(encoding)? {
+        for file in validated
+            .info
+            .iter_file_details_raw_for(encoding, windows)?
+        {
             seen_files += 1;
             let bits: Vec<_> = file.filename.iter_components_bytes().collect();
             // No components, or a single empty one: the file has no name.
@@ -813,6 +901,10 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
             }
             for bit in &bits {
                 validate_path_component(bit)?;
+            }
+            // And again once decoded: the decoding of bytes that pass is what is put on disk.
+            for component in file.filename.iter_components_decoded() {
+                check_decoded_component(&component)?;
             }
 
             // BEP 47: a symlink must say where it points to, under the same path policy.
@@ -823,6 +915,7 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
                     .ok_or(Error::BadTorrentSymlinkNoTarget)?;
                 for bit in target {
                     validate_path_component(bit.as_ref())?;
+                    check_decoded_component(&decode_component(encoding, bit.as_ref()))?;
                 }
             }
         }
@@ -833,6 +926,8 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
         // Padding files are named `.pad/<length>` (BEP 47), which legitimately repeats, whether
         // the name is synthetic (the `path` was omitted) or explicit. They are never written to
         // disk, so they don't take part in the uniqueness check.
+        // Names are compared as the platform does, after they are made portable: two names that
+        // end up the same file are duplicates.
         let mut unique_filenames = HashSet::<PathBuf>::new();
         let mut checked_files = 0;
         for fd in validated.iter_file_details() {
@@ -844,7 +939,12 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
             if pb.as_os_str().is_empty() {
                 return Err(Error::BadTorrentFileNoName);
             }
-            unique_filenames.insert(pb);
+            unique_filenames.insert(
+                fd.filename
+                    .iter_components()
+                    .map(|component| name_key(&component, windows).into_owned())
+                    .collect(),
+            );
         }
         if unique_filenames.len() != checked_files {
             return Err(Error::BadTorrentDuplicateFilenames);
@@ -886,11 +986,20 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
         &self,
         encoding: &'static Encoding,
     ) -> crate::Result<impl Iterator<Item = FileDetails<'_, BufType>>> {
+        return self.iter_file_details_raw_for(encoding, cfg!(windows));
+    }
+
+    pub(crate) fn iter_file_details_raw_for(
+        &self,
+        encoding: &'static Encoding,
+        windows: bool,
+    ) -> crate::Result<impl Iterator<Item = FileDetails<'_, BufType>>> {
         match (self.length, self.files.as_ref()) {
             // Single-file
             (Some(length), None) => Ok(Either::Left(once(FileDetails {
                 filename: FileIteratorName {
                     encoding,
+                    windows,
                     data: FileIteratorNameData::Single(self.name.as_ref()),
                 },
                 len: length,
@@ -904,6 +1013,7 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
                 Ok(Either::Left(once(FileDetails {
                     filename: FileIteratorName {
                         encoding,
+                        windows,
                         data: FileIteratorNameData::Single(self.name.as_ref()),
                     },
                     len: 0,
@@ -921,6 +1031,7 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
                 Ok(Either::Right(files.iter().map(move |f| FileDetails {
                     filename: FileIteratorName {
                         encoding,
+                        windows,
                         data: match &f.path {
                             Some(path) => FileIteratorNameData::Tree(path),
                             None => FileIteratorNameData::Padding(f.length),
@@ -1881,3 +1992,6 @@ mod tests {
         assert_eq!(top.url_list.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod path_tests;

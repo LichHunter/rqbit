@@ -22,6 +22,7 @@ use serde_derive::Deserialize;
 use crate::{
     hash_id::Id32,
     merkle::{self, BLOCK_SIZE, Hash, ZERO_HASH},
+    path_safety::{name_key, portable_component},
     torrent_metainfo::{FileDetailsAttrs, TorrentMetaV1Info},
 };
 
@@ -387,7 +388,8 @@ fn parse_symlink_target(
                 path: display_path.to_owned(),
             });
         }
-        target.push(String::from_utf8_lossy(component).into_owned());
+        // Like the name of the file it points at (see `make_safe_files`).
+        target.push(sanitize_component(component));
     }
     return Ok(target);
 }
@@ -522,17 +524,27 @@ fn walk_file_tree(
 /// Make the path unique among the paths already taken, by adding `.1`, `.2`, ... to its last
 /// component, like libtorrent does for names that collide after sanitizing. A file may not
 /// also be a directory of another.
+///
+/// The sets hold the paths as the platform compares them ([`name_key`]): on Windows, `A` and
+/// `a` are one name.
 fn make_unique(
     mut path: Vec<String>,
     files: &mut HashSet<Vec<String>>,
     dirs: &mut HashSet<Vec<String>>,
+    windows: bool,
 ) -> Vec<String> {
+    let key = |path: &[String]| -> Vec<String> {
+        path.iter()
+            .map(|component| name_key(component, windows).into_owned())
+            .collect()
+    };
     let base = path.last().cloned().unwrap_or_default();
     let mut attempt = 0u32;
     loop {
-        let taken = files.contains(&path)
-            || dirs.contains(&path)
-            || (1..path.len()).any(|n| files.contains(&path[..n]));
+        let folded = key(&path);
+        let taken = files.contains(&folded)
+            || dirs.contains(&folded)
+            || (1..folded.len()).any(|n| files.contains(&folded[..n]));
         if !taken {
             break;
         }
@@ -540,10 +552,11 @@ fn make_unique(
         let last = path.len() - 1;
         path[last] = format!("{base}.{attempt}");
     }
-    for n in 1..path.len() {
-        dirs.insert(path[..n].to_vec());
+    let folded = key(&path);
+    for n in 1..folded.len() {
+        dirs.insert(folded[..n].to_vec());
     }
-    files.insert(path.clone());
+    files.insert(folded);
     return path;
 }
 
@@ -552,9 +565,23 @@ fn make_unique(
 /// `info_bytes` is the raw info dict (exactly what the info hashes are over). `piece_layers`
 /// is the `.torrent`'s top-level `piece layers`, or `None` for magnet metadata or a
 /// `.torrent` without any.
+///
+/// The names of the files are made for the platform this runs on, see
+/// [`validate_v2_info_for`].
 pub fn validate_v2_info(
     info_bytes: &[u8],
     piece_layers: Option<&PieceLayers<'_>>,
+) -> Result<ValidatedTorrentMetaV2Info, MetaV2Error> {
+    return validate_v2_info_for(info_bytes, piece_layers, cfg!(windows));
+}
+
+/// Like [`validate_v2_info`], with the names of the files made for Windows or not: what
+/// Windows does not allow in a name is rewritten ([`portable_component`]), and names that the
+/// platform treats as one are made unique.
+pub fn validate_v2_info_for(
+    info_bytes: &[u8],
+    piece_layers: Option<&PieceLayers<'_>>,
+    windows: bool,
 ) -> Result<ValidatedTorrentMetaV2Info, MetaV2Error> {
     // Bounds the recursion of the parse below.
     let consumed = bencode::canonical::check_well_formed(info_bytes, MAX_INFO_DEPTH)?;
@@ -596,7 +623,7 @@ pub fn validate_v2_info(
 
     let total_pieces = check_file_sizes(&raw_files, piece_length_u64)?;
     check_same_root_same_length(&raw_files)?;
-    let files = make_safe_files(raw_files);
+    let files = make_safe_files(raw_files, windows);
 
     // 4. `piece layers`.
     let layers = match piece_layers {
@@ -605,7 +632,7 @@ pub fn validate_v2_info(
     };
 
     return Ok(ValidatedTorrentMetaV2Info {
-        name: sanitize_component(&raw_name),
+        name: portable_component(&sanitize_component(&raw_name), windows).into_owned(),
         raw_name,
         piece_length: piece_length_u32,
         private,
@@ -687,7 +714,7 @@ fn check_same_root_same_length(raw_files: &[RawFile]) -> Result<(), MetaV2Error>
 }
 
 /// Safe, unique paths.
-fn make_safe_files(raw_files: Vec<RawFile>) -> Vec<V2File> {
+fn make_safe_files(raw_files: Vec<RawFile>, windows: bool) -> Vec<V2File> {
     let mut used_files = HashSet::new();
     let mut used_dirs = HashSet::new();
     let mut files = Vec::with_capacity(raw_files.len());
@@ -695,15 +722,24 @@ fn make_safe_files(raw_files: Vec<RawFile>) -> Vec<V2File> {
         let sanitized: Vec<String> = raw
             .raw_path
             .iter()
-            .map(|component| sanitize_component(component))
+            .map(|component| {
+                portable_component(&sanitize_component(component), windows).into_owned()
+            })
             .collect();
+        // A symlink's target is made like the name of the file it points at.
+        let symlink_path = raw.symlink_path.map(|target| {
+            target
+                .iter()
+                .map(|component| portable_component(component, windows).into_owned())
+                .collect()
+        });
         files.push(V2File {
-            path: make_unique(sanitized, &mut used_files, &mut used_dirs),
+            path: make_unique(sanitized, &mut used_files, &mut used_dirs, windows),
             raw_path: raw.raw_path,
             length: raw.length,
             pieces_root: raw.pieces_root,
             attrs: raw.attrs,
-            symlink_path: raw.symlink_path,
+            symlink_path,
         });
     }
     files

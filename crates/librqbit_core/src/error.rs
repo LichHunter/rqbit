@@ -24,6 +24,8 @@ pub enum Error {
     BadTorrentEmptyFilename,
     #[error("\".\" path component in a filename in torrent")]
     BadTorrentDotComponent,
+    #[error("NUL byte in a filename in torrent")]
+    BadTorrentNulInName,
     #[error("torrent has a piece length of 0")]
     BadTorrentZeroPieceLength,
     #[error("torrent piece length {piece_length} is larger than the {max} bytes supported")]
