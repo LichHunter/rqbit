@@ -11,7 +11,7 @@ use std::ops::Range;
 use librqbit_core::torrent_metainfo::MAX_WEB_SEEDS;
 use url::Url;
 
-use crate::file_info::FileInfo;
+use crate::{file_info::FileInfo, torrent_state::TorrentMetadata};
 
 /// A `url-list` entry longer than this is not used.
 pub(crate) const MAX_WEB_SEED_URL_LEN: usize = 2048;
@@ -57,48 +57,123 @@ pub(crate) fn parse_web_seed(entry: &[u8]) -> Option<Url> {
 
 /// The URL of a file of the torrent, from the web seed's URL (BEP 19).
 ///
-/// - A single-file torrent: the URL itself, or, when it ends in `/`, the URL with the torrent's
-///   name.
+/// The name and the path are the torrent's own bytes, not the names made safe for a filesystem.
+///
+/// - A single-file torrent: the URL itself, or, when its path ends in `/`, the URL with the
+///   torrent's name.
 /// - A torrent with a folder: the URL, then the torrent's name, then the components of the
 ///   file's path. A `/` is added after the URL if it has none.
 ///
-/// Each component is percent-encoded. A query of the web seed's URL stays where it is.
+/// Each component is percent-encoded, every byte but the unreserved characters of RFC 3986. A
+/// query of the web seed's URL stays where it is.
 ///
 /// `None` if there is no way to name the file: a folder torrent without a name, or a component
-/// that is empty, `.` or `..`.
+/// that is empty, `.`, `..` or holds a NUL.
 pub(crate) fn file_url(
     web_seed: &Url,
-    torrent_name: Option<&str>,
+    torrent_name: Option<&[u8]>,
     single_file: bool,
-    path: &[String],
+    path: &[&[u8]],
 ) -> Option<Url> {
-    let mut url = web_seed.clone();
+    let mut components: Vec<&[u8]> = Vec::new();
     if single_file {
         if !web_seed.path().ends_with('/') {
-            return Some(url);
+            return Some(web_seed.clone());
         }
-        let name = torrent_name.or(path.last().map(String::as_str))?;
-        push_segments(&mut url, [name])?;
-        return Some(url);
+        components.push(torrent_name.or(path.last().copied())?);
+    } else {
+        components.push(torrent_name?);
+        components.extend_from_slice(path);
     }
-    push_segments(
-        &mut url,
-        std::iter::once(torrent_name?).chain(path.iter().map(String::as_str)),
-    )?;
+    let mut new_path = web_seed.path().trim_end_matches('/').to_owned();
+    for component in components {
+        if component.is_empty() || component == b"." || component == b".." || component.contains(&0)
+        {
+            return None;
+        }
+        new_path.push('/');
+        new_path.push_str(&urlencoding::encode_binary(component));
+    }
+    let mut url = web_seed.clone();
+    url.set_path(&new_path);
     Some(url)
 }
 
-fn push_segments<'a>(url: &mut Url, segments: impl IntoIterator<Item = &'a str>) -> Option<()> {
-    let mut path = url.path_segments_mut().ok()?;
-    // The empty last segment of a path that ends in `/` is not a name.
-    path.pop_if_empty();
-    for segment in segments {
-        if segment.is_empty() || segment == "." || segment == ".." || segment.contains('\0') {
-            return None;
+/// The torrent's own names, which the URLs of its files are made of: [`file_url`] for each file
+/// of the torrent.
+pub(crate) struct WebSeedLayout {
+    name: Option<Vec<u8>>,
+    single_file: bool,
+    /// For each entry of the file list, the components of its path as the `.torrent` has them.
+    /// `None` for padding that the `.torrent` does not name.
+    paths: Vec<Option<Vec<Vec<u8>>>>,
+}
+
+impl WebSeedLayout {
+    /// The layout of a torrent. A hybrid is read as the v1 torrent it also is.
+    pub(crate) fn new(metadata: &TorrentMetadata) -> Self {
+        if let Some(v1) = &metadata.v1 {
+            let info = v1.info();
+            let name = info
+                .name
+                .as_ref()
+                .map(|name| name.as_ref().to_vec())
+                .filter(|name| !name.is_empty());
+            let (single_file, paths) = match &info.files {
+                None => (true, vec![name.clone().map(|name| vec![name])]),
+                Some(files) => (
+                    false,
+                    files
+                        .iter()
+                        .map(|file| {
+                            file.path.as_ref().map(|path| {
+                                path.iter().map(|part| part.as_ref().to_vec()).collect()
+                            })
+                        })
+                        .collect(),
+                ),
+            };
+            return Self {
+                name,
+                single_file,
+                paths,
+            };
         }
-        path.push(segment);
+        let Some(v2) = &metadata.v2 else {
+            return Self {
+                name: None,
+                single_file: false,
+                paths: Vec::new(),
+            };
+        };
+        // The file list of a v2 torrent has a padding entry (that no `.torrent` names) in front
+        // of each file that starts after a gap.
+        let mut files = v2.files.iter();
+        let paths = metadata
+            .file_infos
+            .iter()
+            .map(|info| {
+                if info.attrs.padding {
+                    return None;
+                }
+                files.next().map(|file| file.raw_path.clone())
+            })
+            .collect();
+        let name = Some(v2.raw_name.clone()).filter(|name| !name.is_empty());
+        let single_file = v2.files.len() == 1 && v2.files[0].raw_path == [v2.raw_name.clone()];
+        Self {
+            name,
+            single_file,
+            paths,
+        }
     }
-    Some(())
+
+    /// The URL of the file with this index in the file list, on this web seed.
+    pub(crate) fn url(&self, web_seed: &Url, file_index: usize) -> Option<Url> {
+        let path = self.paths.get(file_index)?.as_ref()?;
+        let path: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
+        file_url(web_seed, self.name.as_deref(), self.single_file, &path)
+    }
 }
 
 /// Bytes of the torrent that a request covers, or that need no request.
@@ -182,10 +257,6 @@ mod tests {
         return Url::parse(s).unwrap();
     }
 
-    fn components(path: &str) -> Vec<String> {
-        return path.split('/').map(str::to_owned).collect();
-    }
-
     #[test]
     fn only_http_and_https_urls_with_a_host_are_web_seeds() {
         let entries: &[&[u8]] = &[
@@ -235,85 +306,74 @@ mod tests {
         assert_eq!(seeds[0], url("http://h0.test/"));
     }
 
+    fn file_url_of(seed: &str, name: Option<&str>, single_file: bool, path: &str) -> Option<Url> {
+        let path: Vec<&[u8]> = path.split('/').map(str::as_bytes).collect();
+        return file_url(&url(seed), name.map(str::as_bytes), single_file, &path);
+    }
+
     #[test]
     fn a_single_file_is_the_url_or_the_url_with_the_name_after_a_slash() {
-        let name = Some("movie.mkv");
+        let single = |seed: &str| file_url_of(seed, Some("movie.mkv"), true, "movie.mkv");
         assert_eq!(
-            file_url(
-                &url("http://a.test/files/movie.mkv"),
-                name,
-                true,
-                &components("movie.mkv")
-            ),
+            single("http://a.test/files/movie.mkv"),
             Some(url("http://a.test/files/movie.mkv"))
         );
         // The URL is used as it is, whatever its name.
         assert_eq!(
-            file_url(
-                &url("http://a.test/files/other.bin"),
-                name,
-                true,
-                &components("movie.mkv")
-            ),
+            single("http://a.test/files/other.bin"),
             Some(url("http://a.test/files/other.bin"))
         );
         assert_eq!(
-            file_url(
-                &url("http://a.test/files/"),
-                name,
-                true,
-                &components("movie.mkv")
-            ),
+            single("http://a.test/files/"),
             Some(url("http://a.test/files/movie.mkv"))
         );
         assert_eq!(
-            file_url(&url("http://a.test/"), name, true, &components("movie.mkv")),
+            single("http://a.test/"),
             Some(url("http://a.test/movie.mkv"))
         );
         // A URL with no path is the root, which ends in a slash.
         assert_eq!(
-            file_url(&url("http://a.test"), name, true, &components("movie.mkv")),
+            single("http://a.test"),
             Some(url("http://a.test/movie.mkv"))
         );
     }
 
     #[test]
     fn a_file_of_a_folder_torrent_is_the_url_the_name_and_the_path() {
-        let name = Some("album");
-        let path = components("cd 1/track 01.flac");
-        let expected = url("http://a.test/music/album/cd%201/track%2001.flac");
+        let folder = |seed: &str, path: &str| file_url_of(seed, Some("album"), false, path);
+        let expected = Some(url("http://a.test/music/album/cd%201/track%2001.flac"));
         // With and without the slash after the URL.
         assert_eq!(
-            file_url(&url("http://a.test/music/"), name, false, &path),
-            Some(expected.clone())
+            folder("http://a.test/music/", "cd 1/track 01.flac"),
+            expected
         );
         assert_eq!(
-            file_url(&url("http://a.test/music"), name, false, &path),
-            Some(expected)
+            folder("http://a.test/music", "cd 1/track 01.flac"),
+            expected
         );
         assert_eq!(
-            file_url(&url("http://a.test"), name, false, &components("a.bin")),
+            folder("http://a.test", "a.bin"),
             Some(url("http://a.test/album/a.bin"))
         );
         // A one-file torrent that has a folder is still a folder torrent.
         assert_eq!(
-            file_url(
-                &url("http://a.test/music/"),
-                name,
-                false,
-                &components("only.bin")
-            ),
+            folder("http://a.test/music/", "only.bin"),
             Some(url("http://a.test/music/album/only.bin"))
         );
     }
 
     #[test]
-    fn names_are_percent_encoded_as_utf8_and_separators_stay_inside_a_component() {
-        let path = vec!["b\u{fc}cher & more".to_owned(), "100% #1?.txt".to_owned()];
-        let got = file_url(&url("http://a.test/"), Some("na/me"), false, &path).unwrap();
+    fn components_are_percent_encoded_byte_by_byte_and_separators_stay_inside_a_component() {
+        let got = file_url_of(
+            "http://a.test/",
+            Some("na/me"),
+            false,
+            "b\u{fc}cher & more/100% #1?.txt",
+        )
+        .unwrap();
         assert_eq!(
             got.as_str(),
-            "http://a.test/na%2Fme/b%C3%BCcher%20&%20more/100%25%20%231%3F.txt"
+            "http://a.test/na%2Fme/b%C3%BCcher%20%26%20more/100%25%20%231%3F.txt"
         );
         // And a server that decodes gets the names back.
         let decoded: Vec<String> = got
@@ -322,40 +382,27 @@ mod tests {
             .map(|s| urlencoding::decode(s).unwrap().into_owned())
             .collect();
         assert_eq!(decoded, ["na/me", "b\u{fc}cher & more", "100% #1?.txt"]);
+        // Names that are not UTF-8 (the torrent has an `encoding`) are sent as the bytes they are.
+        let latin1: &[&[u8]] = &[b"caf\xe9.txt"];
+        let got = file_url(&url("http://a.test/"), Some(b"d"), false, latin1).unwrap();
+        assert_eq!(got.as_str(), "http://a.test/d/caf%E9.txt");
     }
 
     #[test]
     fn the_query_of_the_web_seed_stays_a_query() {
-        let got = file_url(
-            &url("http://a.test/dir?token=abc"),
-            Some("t"),
-            false,
-            &components("f.bin"),
-        )
-        .unwrap();
+        let got = file_url_of("http://a.test/dir?token=abc", Some("t"), false, "f.bin").unwrap();
         assert_eq!(got.as_str(), "http://a.test/dir/t/f.bin?token=abc");
     }
 
     #[test]
     fn a_file_that_cannot_be_named_has_no_url() {
-        let seed = url("http://a.test/");
+        let seed = "http://a.test/";
         for bad in ["", ".", ".."] {
-            assert_eq!(
-                file_url(&seed, Some("t"), false, &[bad.to_owned()]),
-                None,
-                "{bad:?}"
-            );
-            assert_eq!(
-                file_url(&seed, Some(bad), false, &components("f")),
-                None,
-                "{bad:?}"
-            );
+            assert_eq!(file_url_of(seed, Some("t"), false, bad), None, "{bad:?}");
+            assert_eq!(file_url_of(seed, Some(bad), false, "f"), None, "{bad:?}");
         }
-        assert_eq!(
-            file_url(&seed, Some("t"), false, &["a\0b".to_owned()]),
-            None
-        );
-        assert_eq!(file_url(&seed, None, false, &components("f")), None);
+        assert_eq!(file_url_of(seed, Some("t"), false, "a\0b"), None);
+        assert_eq!(file_url_of(seed, None, false, "f"), None);
     }
 
     fn file(offset: u64, len: u64, padding: bool) -> FileInfo {
@@ -446,5 +493,49 @@ mod tests {
         assert_eq!(segments(&files, 100..110), None);
         assert_eq!(segments(&[], 0..1), None);
         assert_eq!(segments(&files, 90..100), Some(vec![data(0, 90..100)]));
+    }
+
+    /// The layout of a v1 torrent whose info dictionary (without `pieces`, `piece length` and
+    /// the closing `e`) is given.
+    fn layout_of(info_fields: &[u8]) -> WebSeedLayout {
+        let mut bytes = b"d4:infod".to_vec();
+        bytes.extend_from_slice(info_fields);
+        bytes.extend_from_slice(b"12:piece lengthi16384e6:pieces20:");
+        bytes.extend_from_slice(&[0; 20]);
+        bytes.extend_from_slice(b"ee");
+        let parsed = crate::session::torrent_file::torrent_from_bytes(bytes.into()).unwrap();
+        let (metadata, _) = parsed.into_metadata().unwrap();
+        return WebSeedLayout::new(&metadata);
+    }
+
+    #[test]
+    fn the_layout_of_a_single_file_torrent() {
+        let layout = layout_of(b"6:lengthi5e4:name7:x y.bin");
+        assert_eq!(
+            layout.url(&url("http://h.test/dir/"), 0),
+            Some(url("http://h.test/dir/x%20y.bin"))
+        );
+        assert_eq!(
+            layout.url(&url("http://h.test/dir/file"), 0),
+            Some(url("http://h.test/dir/file"))
+        );
+        assert_eq!(layout.url(&url("http://h.test/"), 1), None);
+    }
+
+    #[test]
+    fn the_layout_of_a_folder_with_padding_the_torrent_does_not_name() {
+        // a/b c (100 bytes), padding (28, no path), c (72).
+        let layout = layout_of(
+            b"5:filesld6:lengthi100e4:pathl1:a3:b cee\
+              d4:attr1:p6:lengthi28eed6:lengthi72e4:pathl1:ceee4:name5:album",
+        );
+        let seed = url("http://h.test/m");
+        assert_eq!(
+            layout.url(&seed, 0),
+            Some(url("http://h.test/m/album/a/b%20c"))
+        );
+        assert_eq!(layout.url(&seed, 1), None);
+        assert_eq!(layout.url(&seed, 2), Some(url("http://h.test/m/album/c")));
+        assert_eq!(layout.url(&seed, 3), None);
     }
 }

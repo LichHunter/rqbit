@@ -9,7 +9,7 @@ mod magnet;
 mod options;
 mod peers;
 mod register;
-mod torrent_file;
+pub(crate) mod torrent_file;
 
 #[cfg(test)]
 mod listener_tests;
