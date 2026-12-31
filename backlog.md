@@ -46,8 +46,8 @@
     > - `crates/librqbit/src/dht_utils.rs:162`: `ReadMetainfoResult::ChannelClosed` => `todo!`
     > - `crates/librqbit/src/read_buf.rs:512`: `unimplemented!("don't need this")`
     > - `crates/librqbit/src/tests/e2e.rs:256-257`: `AlreadyManaged` / `ListOnly` => `todo!()`
-  - [ ] [P0] HTTP API: constant-time compare for auth *(tags: code-todo security, priority: P0, id: i-r05ssi49, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
-    > `crates/librqbit/src/http_api/mod.rs:71`.
+  - [x] [P0] HTTP API: constant-time compare for auth *(tags: code-todo security, priority: P0, progress: 100, id: i-r05ssi49, created: 2026-12-30T17:08:28Z, updated: 2026-12-31T10:43:19Z)*
+    > Fixed in ecff3e03: `credentials_match` compares both halves with subtle's `ct_eq`; unit tests in `http_api::credentials_tests` (need `--features http-api`).
   - [ ] [P1] Listen: upgrade default to both TCP and uTP once uTP is stable *(tags: code-todo utp, id: i-5llthhh3, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
     > `crates/librqbit/src/listen.rs:65`. Related: `stream_connect.rs:154` (validate other combinations; no way to disable TCP for now).
   - [ ] [P1] Live torrent: wait for notifications instead of polling; send cancellations; make config knob *(tags: code-todo peers, id: i-1xxb50fw, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
@@ -145,6 +145,14 @@
     > No Message Stream Encryption for v1 or v2; libtorrent falls back to plaintext with it. Work: DH key exchange, RC4 stream on TCP and uTP, required/preferred/off policy, matching incoming SKEY hashes against every 20-byte protocol id of a hybrid. Not a BEP; mainly useful against ISP throttling.
   - [ ] [P2] Restore silently drops a torrent whose .torrent is empty and which has no peer source *(tags: persistence bug, priority: P2, id: i-3055mva3, created: 2026-12-31T10:10:39Z, updated: 2026-12-31T10:10:39Z)*
     > Found through the restart interop failure (cause fixed in 4b51f2de). When the persisted .torrent file is empty or unreadable, restore falls back to a bare magnet; with no tracker, no DHT and no initial peers it can never resolve, and the failure is only logged. The torrent is gone from the list with no error the user sees. Decide: keep it listed in an error state with the reason, or refuse to fall back to a magnet when the file existed.
+  - [ ] [P2] Duplicate-connection rule trusts the unauthenticated peer ID: a stranger can evict a peer *(tags: security peers, priority: P2, id: i-5fa9xp83, created: 2026-12-31T10:43:19Z, updated: 2026-12-31T10:43:19Z)*
+    > Found by reading `live/duplicate.rs` (466d0598); not reproduced by a test yet.
+    > 
+    > `resolve_duplicate_connection` matches rivals by `remote_peer_id` and direction only. It never compares the IP. A remote that connects to us (incoming) with the peer ID of a peer we dialled (outgoing) wins the tie when its claimed ID is greater than ours (about half the IDs). We then send `Disconnect(Ok(()))` to the real peer's connection, which ends in `NotNeeded` with no requeue ("peer died without errors, not re-queueing"). The real peer is lost until it dials us or is announced again. Peer IDs are not secret (any peer that connects to the victim sees it), so the cost is one connection per evicted peer.
+    > 
+    > A legitimate crossing always has both connections from the same remote IP, so requiring `peer.addr.ip() == addr.ip()` in the rival filter removes the attack at no cost to the real case. The one thing it gives up is a dual-stack peer that connects over v4 and v6 at once: both connections are then kept, as they are today for peers with different IDs.
+    > 
+    > Needs a test with a raw remote on a second loopback IP (127.0.0.2) that claims the ID of the first, using the setup in tests/protocol_duplicate_connections.rs.
 - [x] [P2] Pay down the clippy clarity baseline *(tags: lint refactor, priority: P2, progress: 100, id: i-rpxzn1dd, created: 2026-12-30T17:19:55Z, updated: 2026-12-30T19:45:02Z)*
   > Done. All 27 `#[expect(clippy::too_many_lines)]` and 11 `#![expect(clippy::excessive_nesting)]` baselines are removed; `rg 'expect\(clippy::(too_many_lines|excessive_nesting)\)' crates` finds nothing. The five largest files were split into modules: `torrent_state/live/mod.rs` (3816 to 599 lines), `session.rs` (2867 to 302), `create_torrent_file.rs` (1987 to 162), `tracker_comms/src/client.rs` (1884 to 164) and `peer_connection.rs` (1821 to 240).
   > 
@@ -155,8 +163,10 @@
   > Root cause: a real bug in the DNS client. `UdpSocket::bind_udp` (librqbit-dualstack-sockets 0.7.0, socket.rs:140) sets SO_REUSEADDR on every UDP socket on Unix, so Linux can give two ephemeral binds the same port (18 duplicate ports in 900 binds, 0 without the option). A reply then reaches only one of the two sockets, the other lookup waits out QUERY_TIMEOUT (1 s) and repeats the query without EDNS. That second query is the duplicate in the fixture log. Seen in logs: host1 queried with EDNS at 21 ms and again without EDNS at 1.02 s, while the other 49 names were answered within 29 ms. Fixed in 28e928f0 by binding the per-query socket with socket2 and no reuse, plus a regression test that fails when reuse is turned back on. 24 of 24 concurrent suite runs passed afterwards. The same load made `udp_truncation_retries_over_tcp_for_a_and_aaaa` fail once before the fix, with the same likely cause. Upstream: ephemeral UDP binds in librqbit-dualstack-sockets should not set SO_REUSEADDR.
 - [ ] [P2] Tech debt and test infrastructure *(tags: tech-debt, priority: P2, id: i-7ba09p6q, created: 2026-12-30T22:02:56Z, updated: 2026-12-30T22:02:56Z)*
   > Follow-ups left by the lint-gate, refactor and flaky-test work (2026-12-30).
-  - [ ] [P1] Run the protocol-interop-tests suite and review the live/ and peer_connection refactor *(tags: tests interop refactor, id: i-oxfams6c, created: 2026-12-30T22:03:10Z, updated: 2026-12-30T22:03:10Z)*
-    > The `protocol-interop-tests` suite (real independent clients) has not been run since the file splits and clippy-gate refactor; only the `protocol-linux-tests` suite has (998 passed). The `live/` and `peer_connection` refactor diffs were produced by a subagent and have not been reviewed by a human. Run the interop suite first, then review those two diffs. Also review `live/duplicate.rs` (new, concurrent peer-state code).
+  - [ ] [P1] Run the protocol-interop-tests suite and review the live/ and peer_connection refactor *(tags: tests interop refactor, id: i-oxfams6c, created: 2026-12-30T22:03:10Z, updated: 2026-12-31T10:43:19Z)*
+    > 2026-12-31: the full suite incl. protocol-interop-tests is green (1405 passed, 0 failed, 6 ignored); the interop part of this item is done. `live/duplicate.rs` reviewed: the rule and the handshake race are sound (see the peer-ID finding under i-88tw28uj). Still unreviewed by a human: the rest of `live/` (about 11k lines incl. tests; start with peer_admission.rs, death.rs, peer_tasks.rs, handler.rs) and the peer_connection refactor diff.
+    > 
+    > Original: the `live/` and `peer_connection` refactor diffs were produced by a subagent and have not been reviewed by a human.
   - [ ] [P2] Upstream the port-0 SO_REUSEADDR fix, then drop the vendored dualstack-sockets *(tags: upstream tech-debt sockets, priority: P2, id: i-je9xr9mr, created: 2026-12-30T22:03:10Z, updated: 2026-12-30T22:33:35Z)*
     > `vendor/librqbit-dualstack-sockets` is 0.7.0 plus one change (no SO_REUSEADDR on a UDP socket bound to port 0), wired in through `[patch.crates-io]` in the root `Cargo.toml` (commit 98017a6d). Open an issue or PR at ikatson/librqbit-dualstack-sockets (public, so ask first). Evidence to include: 11 of 900 `bind(0)` calls with SO_REUSEADDR returned a port already in use on IPv4 loopback; datagrams then reach only one of the two sockets. When a release has it: delete `vendor/`, the `[patch]` and the `exclude` entry, and bump the dependency. Note that librqbit-dht and librqbit-tracker-comms depend on the fix through the patch only; consumers of the published crates get the unpatched dualstack-sockets until upstream releases it. The probe helper `exclusive_udp_addr` that was meant to cover that was removed in b006c192 because it was racy (fork inheritance), so there is no stopgap for them.
   - [ ] [P2] Test the duplicate-connection race with both ends resolving at once *(tags: tests peers, priority: P2, id: i-ysb32s7m, created: 2026-12-30T22:03:10Z, updated: 2026-12-30T22:03:10Z)*
@@ -182,6 +192,10 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-31T10:43:19.219Z | i-r05ssi49 | item_edited | body |
+| 2026-12-31T10:43:19.219Z | i-r05ssi49 | status_changed | open → done |
+| 2026-12-31T10:43:19.152Z | i-oxfams6c | item_edited | body |
+| 2026-12-31T10:43:19.125Z | i-5fa9xp83 | item_created | Duplicate-connection rule trusts the unauthenticated peer ID: a stranger can evict a peer |
 | 2026-12-31T10:36:25.539Z | i-qm3dujns | item_edited | title |
 | 2026-12-31T10:28:45.506Z | i-qm3dujns | item_edited | body |
 | 2026-12-31T10:10:39.545Z | i-nqfe7b9w | item_created | Tests fail after a suspend: wall-clock deadlines and CPU-cycle clocks |
@@ -290,4 +304,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-31T10:36:25Z | checksum: sha256:a488eaaeaa777eb1bd5d528cc1bbb3f87021ee686db9e656ee5e5fc97eed6e23 | entries: 69 | history: 105 -->
+<!-- saved: 2026-12-31T10:43:19Z | checksum: sha256:b23578e472b4a94d5eed55a06ae73293ea3c204c0cd275e2bb42db148b5c14d8 | entries: 70 | history: 109 -->
