@@ -448,3 +448,98 @@ async fn libtorrent_oracle_rejects_unsafe_web_seeds_and_combinations() -> Result
     }
     return Ok(());
 }
+
+/// Torrents that rqbit creates with `CreateTorrentOptions::web_seeds` (v1, v2 and hybrid; the
+/// `url-list` as a byte string for one URL and as a list for two) are read by libtorrent, which
+/// downloads them from the web seed alone: the `url-list` rqbit writes is one an independent
+/// client understands in both forms, and the layout of the files is the one it requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn libtorrent_downloads_rqbit_created_torrents_from_their_web_seeds() -> Result<()> {
+    use librqbit::{
+        CreateTorrentOptions, TorrentVersion, create_torrent, spawn_utils::BlockingSpawner,
+    };
+
+    let name = "created é torrent";
+    let files: [(&[&str], usize); 3] = [
+        (&["first dir", "é ü ñ.bin"], 40_000),
+        (&["plus+percent%.bin"], 20_000),
+        (&["a", "b c", "deep.bin"], 33_333),
+    ];
+    let source = TempDir::new()?;
+    let tree = source.path().join(name);
+    let mut served = Vec::new();
+    for (path, length) in files {
+        let bytes: Vec<u8> = (0..length as u32).map(|i| (i % 251) as u8).collect();
+        let mut on_disk = tree.clone();
+        on_disk.extend(path);
+        std::fs::create_dir_all(on_disk.parent().context("no parent")?)?;
+        std::fs::write(&on_disk, &bytes)?;
+        let mut url_path = vec!["base dir", name];
+        url_path.extend(path);
+        served.push(WebSeedFile::new(&url_path, bytes));
+    }
+
+    for version in [
+        TorrentVersion::V1,
+        TorrentVersion::V2,
+        TorrentVersion::Hybrid,
+    ] {
+        for second_seed in [false, true] {
+            let server = WebSeedServer::bind(Ipv4Addr::LOCALHOST.into(), served.clone()).await?;
+            // The second web seed has nothing: it only has to be read.
+            let nothing = WebSeedServer::bind(Ipv4Addr::LOCALHOST.into(), Vec::new()).await?;
+            let mut urls = vec![server.base_url(&["base dir"])];
+            if second_seed {
+                urls.push(nothing.base_url(&[]));
+            }
+            let created = create_torrent(
+                &tree,
+                CreateTorrentOptions {
+                    piece_length: Some(16 * 1024),
+                    version,
+                    web_seeds: urls.clone(),
+                    ..Default::default()
+                },
+                &BlockingSpawner::new(1),
+            )
+            .await?;
+            let metainfo = created.as_bytes()?;
+            ensure!(
+                metainfo.windows(8).any(|window| window == b"url-list")
+                    && (urls.len() == 1)
+                        == metainfo.ends_with(
+                            format!("8:url-list{}:{}e", urls[0].len(), urls[0]).as_bytes()
+                        ),
+                "{version:?}: not the expected form of url-list"
+            );
+
+            let mut expected = urls.clone();
+            expected.sort();
+            let downloaded = libtorrent_downloads(&metainfo, &expected)
+                .await
+                .with_context(|| format!("{version:?}, {} web seeds", urls.len()))?;
+            for (path, length) in files {
+                let mut on_disk = downloaded.download_root.join(name);
+                on_disk.extend(path);
+                let bytes = std::fs::read(&on_disk)
+                    .with_context(|| format!("read {}", on_disk.display()))?;
+                let expected: Vec<u8> = (0..length as u32).map(|i| (i % 251) as u8).collect();
+                ensure!(bytes == expected, "{version:?}: {path:?} differs");
+            }
+            // What it asked this server for is real files only, and every byte of them.
+            let covered: Vec<(Vec<&str>, usize)> = files
+                .iter()
+                .map(|(path, length)| {
+                    let mut full = vec!["base dir", name];
+                    full.extend(*path);
+                    (full, *length)
+                })
+                .collect();
+            let requests = server.requests();
+            assert_ranges_cover(&requests, &covered)
+                .with_context(|| format!("{version:?}, {} web seeds", urls.len()))?;
+            downloaded.oracle.shutdown().await?;
+        }
+    }
+    return Ok(());
+}
