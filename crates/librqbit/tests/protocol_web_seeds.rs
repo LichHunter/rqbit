@@ -481,6 +481,11 @@ async fn web_seeds_survive_a_restart_and_are_used_after_it() -> Result<()> {
                 disable_local_service_discovery: true,
                 // The web seed server of the test is on loopback.
                 allow_local_web_seeds: true,
+                // One request per piece, as this test counts.
+                web_seed: librqbit::WebSeedOptions {
+                    max_batch_bytes: 0,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )

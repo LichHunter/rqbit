@@ -77,6 +77,12 @@ async fn start_with(
             listen: None,
             disable_trackers: true,
             disable_local_service_discovery: true,
+            // One request per piece, as these tests count; batches are in
+            // `protocol_web_seeds_batch`.
+            web_seed: WebSeedOptions {
+                max_batch_bytes: 0,
+                ..options.web_seed
+            },
             ..options
         },
     )

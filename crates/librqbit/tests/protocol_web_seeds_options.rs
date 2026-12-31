@@ -65,7 +65,12 @@ async fn add_files(
             disable_local_service_discovery: true,
             // The test servers are on loopback.
             allow_local_web_seeds: true,
-            web_seed,
+            // One request per piece, as these tests count; batches are in
+            // `protocol_web_seeds_batch`.
+            web_seed: WebSeedOptions {
+                max_batch_bytes: 0,
+                ..web_seed
+            },
             ..Default::default()
         },
     )
@@ -99,6 +104,7 @@ fn the_defaults_are_the_documented_ones() {
     assert_eq!(options.max_backoff, Duration::from_secs(60));
     assert_eq!(options.max_strikes, 3);
     assert_eq!(options.idle_recheck, Duration::from_secs(5));
+    assert_eq!(options.max_batch_bytes, 4 << 20);
     // The session gets the same defaults.
     assert_eq!(SessionOptions::default().web_seed, options);
 }

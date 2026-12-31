@@ -323,6 +323,29 @@ pub async fn add(torrent: Bytes, options: AddTorrentOptions) -> Result<Download>
     });
 }
 
+/// Like [`add`], in a session with these web seed options (`add` is for one request per piece).
+pub async fn add_with(
+    torrent: Bytes,
+    options: AddTorrentOptions,
+    web_seed: librqbit::WebSeedOptions,
+) -> Result<Download> {
+    let root = TempDir::new()?;
+    let session = LocalSession::new_with_web_seeds(
+        root.path(),
+        ListenerMode::TcpOnly,
+        false,
+        (LOCALHOST, 0).into(),
+        web_seed,
+    )
+    .await?;
+    let handle = add_to(&session, torrent, options).await?;
+    return Ok(Download {
+        session,
+        root,
+        handle,
+    });
+}
+
 pub async fn add_to(
     session: &LocalSession,
     torrent: Bytes,

@@ -141,7 +141,25 @@ fn another_peer_reserves_a_piece(live: &TorrentStateLive) -> Result<ValidPieceIn
 /// to a piece: the piece is given back at once, not held for a task that is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_web_seed_gives_back_the_piece_it_was_getting() -> Result<()> {
-    let setup = setup(WebSeedOptions::default()).await?;
+    return cancelled_while_waiting(
+        WebSeedOptions {
+            max_batch_bytes: 0,
+            ..Default::default()
+        },
+        1,
+    )
+    .await;
+}
+
+/// The same with a batch: the one request is for all four pieces of the file, they are all
+/// reserved while it is waited for, and all are given back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_web_seed_gives_back_every_piece_of_its_batch() -> Result<()> {
+    return cancelled_while_waiting(WebSeedOptions::default(), 4).await;
+}
+
+async fn cancelled_while_waiting(options: WebSeedOptions, reserved: usize) -> Result<()> {
+    let setup = setup(options).await?;
     let hold = setup.server.hold_responses();
     let url: url::Url = setup.server.base_url(&[]).parse()?;
     let addr = web_seed_address(0);
@@ -150,9 +168,9 @@ async fn a_cancelled_web_seed_gives_back_the_piece_it_was_getting() -> Result<()
     let status = WebSeedStatus::new(0, &url);
     let seen = status.clone();
     let task = tokio::spawn(async move { live.run_web_seed(url, 0, status).await });
-    // The request is at the server, so the piece is reserved and the task waits for the answer.
+    // The request is at the server, so the pieces are reserved and the task waits for the answer.
     timeout(DEADLINE, setup.server.wait_for_requests(1)).await??;
-    ensure!(reserved_by(&setup.live, addr)? == 1);
+    ensure!(reserved_by(&setup.live, addr)? == reserved);
     ensure!(matches!(
         seen.snapshot().state,
         WebSeedState::Fetching { .. }
@@ -212,6 +230,9 @@ async fn a_dropped_web_seed_says_why_and_has_nothing_reserved() -> Result<()> {
 async fn a_banned_web_seed_says_how_many_pieces_failed_and_has_nothing_reserved() -> Result<()> {
     let setup = setup(WebSeedOptions {
         max_strikes: 2,
+        // A request for each piece: the strikes come with different requests (a batch has its
+        // own test, see `batch_tests`).
+        max_batch_bytes: 0,
         ..Default::default()
     })
     .await?;

@@ -3,7 +3,7 @@ use std::{ops::Deref, path::Path, sync::Arc, time::Duration};
 use anyhow::{Context, Result};
 use librqbit::{
     AddTorrent, AddTorrentOptions, ConnectionOptions, ListenerMode, ListenerOptions,
-    ManagedTorrent, Session, SessionOptions,
+    ManagedTorrent, Session, SessionOptions, WebSeedOptions,
 };
 use librqbit_protocol_test_support::fixtures::TorrentFixture;
 use tokio::time::timeout;
@@ -26,6 +26,23 @@ impl LocalSession {
         trackers: bool,
         listen_addr: std::net::SocketAddr,
     ) -> Result<Self> {
+        // One request per piece: the web seed tests that were written for that count requests,
+        // reservations and states per piece. Getting pieces in batches has tests of its own
+        // (`protocol_web_seeds_batch`), which choose their options.
+        let web_seed = WebSeedOptions {
+            max_batch_bytes: 0,
+            ..Default::default()
+        };
+        return Self::new_with_web_seeds(root, mode, trackers, listen_addr, web_seed).await;
+    }
+
+    pub async fn new_with_web_seeds(
+        root: &Path,
+        mode: ListenerMode,
+        trackers: bool,
+        listen_addr: std::net::SocketAddr,
+        web_seed: WebSeedOptions,
+    ) -> Result<Self> {
         let session = timeout(
             DEADLINE,
             Session::new_with_opts(
@@ -37,6 +54,7 @@ impl LocalSession {
                     disable_local_service_discovery: true,
                     // The test servers, web seeds included, are on loopback.
                     allow_local_web_seeds: true,
+                    web_seed,
                     ipv4_only: listen_addr.is_ipv4(),
                     listen: Some(ListenerOptions {
                         mode,

@@ -63,6 +63,12 @@ impl Persistent {
                     disable_trackers: true,
                     disable_local_service_discovery: true,
                     allow_local_web_seeds: true,
+                    // One request per piece, as these tests count; batches are in
+                    // `protocol_web_seeds_batch`.
+                    web_seed: librqbit::WebSeedOptions {
+                        max_batch_bytes: 0,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             ),

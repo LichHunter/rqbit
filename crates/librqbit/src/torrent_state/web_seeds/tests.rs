@@ -273,14 +273,17 @@ async fn a_web_seed_added_to_a_live_torrent_gets_it_going() -> Result<()> {
     ensure!(setup.handle.add_web_seed(&server.base_url(&[])).await?);
     ensure!(setup.running() == 1);
     setup.completed().await?;
-    ensure!(server.request_count() >= PIECES);
+    // The six pieces lie in one file and fit in a batch (`WebSeedOptions::max_batch_bytes`):
+    // one request for all of them, not one each.
+    ensure!(server.request_count() == 1, "{:?}", server.requests());
     setup.session.stop().await;
     return Ok(());
 }
 
 /// Removing a web seed whose answer is awaited: the request is abandoned (the server sees the
-/// client go), its piece is given back, no request is made after it, and another web seed that
-/// is added afterwards completes the torrent, the abandoned piece included.
+/// client go), every piece that it had reserved for the request (all of the file: one batch) is
+/// given back, no request is made after it, and another web seed that is added afterwards
+/// completes the torrent, the abandoned pieces included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removing_a_web_seed_abandons_its_request_and_gives_its_piece_back() -> Result<()> {
     let setup = setup(false).await?;
@@ -292,13 +295,19 @@ async fn removing_a_web_seed_abandons_its_request_and_gives_its_piece_back() -> 
     ensure!(setup.handle.add_web_seed(&first_url).await?);
     timeout(DEADLINE, first.wait_for_requests(1)).await??;
     let id = id_of(&setup.handle, &first_url)?;
-    ensure!(reserved_by(&live, id)? == 1, "the piece is not reserved");
+    ensure!(
+        reserved_by(&live, id)? == PIECES,
+        "the pieces of the batch are not all reserved"
+    );
 
     // (It waits for the worker to end: a worker that is not told to end hangs it.)
     ensure!(timeout(DEADLINE, setup.handle.remove_web_seed(&first_url)).await??);
-    // It has returned: the worker is gone and has given its piece back.
+    // It has returned: the worker is gone and has given its pieces back.
     ensure!(setup.running() == 0);
-    ensure!(reserved_by(&live, id)? == 0, "the piece is still reserved");
+    ensure!(
+        reserved_by(&live, id)? == 0,
+        "the pieces are still reserved"
+    );
     ensure!(setup.handle.web_seeds().is_empty());
     // The client closed the connection of the request that was awaited.
     timeout(DEADLINE, first.wait_for_disconnects(1)).await??;
@@ -314,7 +323,7 @@ async fn removing_a_web_seed_abandons_its_request_and_gives_its_piece_back() -> 
         "the removed web seed was asked again: {:?}",
         first.requests()
     );
-    ensure!(second.request_count() >= PIECES);
+    ensure!(second.request_count() == 1, "{:?}", second.requests());
     setup.session.stop().await;
     return Ok(());
 }

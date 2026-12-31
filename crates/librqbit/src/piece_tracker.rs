@@ -163,6 +163,22 @@ impl PieceTracker {
         AcquireResult::NoneAvailable
     }
 
+    /// Reserves this very piece for `peer`, if it is waiting in the queue: selected, not had and
+    /// not reserved by anyone. Nothing is stolen. For a requester that wants a run of
+    /// neighbouring pieces after [`Self::acquire_piece`] gave it the first.
+    pub fn reserve_if_queued(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> bool {
+        if self.inflight.contains_key(&piece) || !self.chunks.is_piece_queued(piece) {
+            return false;
+        }
+        self.reserve_piece(piece, peer);
+        true
+    }
+
+    /// Whether the piece is in a file that is selected for download.
+    pub fn is_piece_selected(&self, piece: ValidPieceIndex) -> bool {
+        self.chunks.is_piece_selected(piece)
+    }
+
     /// Reserve a piece: remove from queue, add to inflight.
     fn reserve_piece(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> AcquireResult {
         self.chunks.reserve_needed_piece(piece);
@@ -430,6 +446,61 @@ mod tests {
         }
         // Pieces 0, 4999, 1 to 6 were turned down, 7 was taken: 9 questions, not 5000.
         assert_eq!(asked.get(), 9);
+    }
+
+    fn piece_of(tracker: &PieceTracker, index: u32) -> ValidPieceIndex {
+        tracker
+            .chunks
+            .get_lengths()
+            .validate_piece_index(index)
+            .unwrap()
+    }
+
+    /// A requester that wants the neighbours of the piece it got reserves exactly those that
+    /// wait in the queue: not one that someone else has, nor one it has already, and it never
+    /// takes a piece from a peer that has it.
+    #[test]
+    fn reserve_if_queued_takes_only_what_waits_in_the_queue() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(6));
+        let (p1, p2, p3) = (
+            piece_of(&tracker, 1),
+            piece_of(&tracker, 2),
+            piece_of(&tracker, 3),
+        );
+        assert!(tracker.reserve_if_queued(p1, peer(1)));
+        assert!(tracker.is_inflight(p1));
+        // Already reserved, by the same peer or by another: not given again, not stolen.
+        assert!(!tracker.reserve_if_queued(p1, peer(1)));
+        assert!(!tracker.reserve_if_queued(p1, peer(2)));
+        assert_eq!(tracker.inflight_count(), 1);
+
+        // Done: not in the queue either.
+        tracker.reserve_if_queued(p2, peer(1));
+        tracker.take_inflight(p2);
+        tracker.chunks.mark_piece_downloaded(p2);
+        assert!(!tracker.reserve_if_queued(p2, peer(1)));
+        assert!(!tracker.is_inflight(p2));
+
+        // Given back: it waits in the queue again.
+        assert!(tracker.reserve_if_queued(p3, peer(2)));
+        tracker.release_pieces_owned_by(peer(2));
+        assert!(!tracker.is_inflight(p3));
+        assert!(tracker.reserve_if_queued(p3, peer(1)));
+    }
+
+    /// A piece of a file that is not selected is not for the taking, even when it is queued.
+    #[test]
+    fn reserve_if_queued_does_not_take_a_piece_that_is_not_selected() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(4));
+        let file_infos = make_test_file_infos(4);
+        tracker
+            .chunks
+            .update_only_files(&file_infos, &std::collections::HashSet::new())
+            .unwrap();
+        let p0 = piece_of(&tracker, 0);
+        assert!(!tracker.is_piece_selected(p0));
+        assert!(!tracker.reserve_if_queued(p0, peer(1)));
+        assert_eq!(tracker.inflight_count(), 0);
     }
 
     #[test]

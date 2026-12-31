@@ -243,6 +243,66 @@ pub(crate) fn segments(file_infos: &[FileInfo], range: Range<u64>) -> Option<Vec
     Some(found)
 }
 
+/// How far a run of consecutive pieces may reach if it is to be got with one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatchSpan {
+    /// The one file of the torrent's file list that the run takes its bytes from.
+    pub file_index: usize,
+    /// The run may not start before this byte of the torrent: it is the end of the last file
+    /// before this one that holds bytes of its own, or 0. What lies between that and the start of
+    /// the file is padding, which no request is made for.
+    pub start_limit: u64,
+    /// The run may not end after this byte of the torrent: it is the start of the next file that
+    /// holds bytes of its own, or the end of the torrent. What lies between the end of the file
+    /// and this is padding, which no request is made for.
+    pub end_limit: u64,
+}
+
+/// The limit of a run of pieces that starts with the piece at `first` (a range of the torrent's
+/// bytes) and is got with a single request.
+///
+/// A run is got with one request when all of its bytes that a server has are one range of one
+/// file. A piece that holds the end of one file and the start of another (with or without empty
+/// files between them) ends the run before it, and is got on its own. Padding before the file's
+/// first byte and after its last is fine: it is made up locally.
+///
+/// `None` if `first` is no such piece itself: it holds bytes of two files or none, or it is not
+/// in the file list. A piece like that is got on its own.
+pub(crate) fn batch_span(file_infos: &[FileInfo], first: Range<u64>) -> Option<BatchSpan> {
+    let mut files = segments(file_infos, first)?
+        .into_iter()
+        .filter_map(|segment| match segment {
+            Segment::File { file_index, .. } => Some(file_index),
+            Segment::Zeros { .. } => None,
+        });
+    let file_index = files.next()?;
+    if files.next().is_some() {
+        return None;
+    }
+    let end_limit = file_infos
+        .iter()
+        .skip(file_index + 1)
+        .find(|file| file.len > 0 && !file.attrs.padding)
+        .map_or_else(
+            || {
+                file_infos
+                    .last()
+                    .map_or(0, |last| last.offset_in_torrent + last.len)
+            },
+            |next| next.offset_in_torrent,
+        );
+    let start_limit = file_infos[..file_index]
+        .iter()
+        .rev()
+        .find(|file| file.len > 0 && !file.attrs.padding)
+        .map_or(0, |previous| previous.offset_in_torrent + previous.len);
+    Some(BatchSpan {
+        file_index,
+        start_limit,
+        end_limit,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::needless_return)]
@@ -491,6 +551,60 @@ mod tests {
         assert_eq!(segments(&files, 100..110), None);
         assert_eq!(segments(&[], 0..1), None);
         assert_eq!(segments(&files, 90..100), Some(vec![data(0, 90..100)]));
+    }
+
+    fn span(file_index: usize, start_limit: u64, end_limit: u64) -> Option<BatchSpan> {
+        return Some(BatchSpan {
+            file_index,
+            start_limit,
+            end_limit,
+        });
+    }
+
+    #[test]
+    fn a_run_may_reach_the_files_neighbours() {
+        // Files: 0..100, 100..250, 250..300.
+        let files = [
+            file(0, 100, false),
+            file(100, 150, false),
+            file(250, 50, false),
+        ];
+        // The first piece of a file inside it: the run may go to the ends of the file.
+        assert_eq!(batch_span(&files, 100..150), span(1, 100, 250));
+        assert_eq!(batch_span(&files, 0..50), span(0, 0, 100));
+        assert_eq!(batch_span(&files, 250..300), span(2, 250, 300));
+    }
+
+    #[test]
+    fn a_piece_of_two_files_is_a_run_of_its_own() {
+        let files = [file(0, 100, false), file(100, 150, false)];
+        // The end of the first file and the start of the second.
+        assert_eq!(batch_span(&files, 90..110), None);
+        // Nothing but zeros, and past the end.
+        let padded = [file(0, 100, false), file(100, 28, true)];
+        assert_eq!(batch_span(&padded, 100..128), None);
+        assert_eq!(batch_span(&files, 240..260), None);
+        assert_eq!(batch_span(&[], 0..1), None);
+    }
+
+    #[test]
+    fn padding_and_empty_files_are_between_runs_not_in_them() {
+        // 0..100 data, 100..128 padding, an empty file at 128, 128..200 data, empty file at the
+        // end.
+        let files = [
+            file(0, 100, false),
+            file(100, 28, true),
+            file(128, 0, false),
+            file(128, 72, false),
+            file(200, 0, false),
+        ];
+        // The first file ends where its data does: the padding is not a part of the run.
+        assert_eq!(batch_span(&files, 0..50), span(0, 0, 128));
+        // A piece that holds the end of the first file and the padding is still of that file.
+        assert_eq!(batch_span(&files, 90..128), span(0, 0, 128));
+        // The next file starts where the padding ends, not at the end of the first file's data.
+        assert_eq!(batch_span(&files, 128..160), span(3, 100, 200));
+        assert_eq!(batch_span(&files, 190..200), span(3, 100, 200));
     }
 
     /// The layout of a v1 torrent whose info dictionary (without `pieces`, `piece length` and

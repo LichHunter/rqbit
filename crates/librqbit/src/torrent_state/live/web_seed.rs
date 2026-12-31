@@ -9,8 +9,19 @@
 //!
 //! What a web seed sends is not trusted more than what a peer sends: a piece is checked as
 //! always, and a web seed that sends pieces that fail the check is dropped for good.
+//!
+//! # Batches
+//!
+//! A web seed reserves a run of consecutive pieces that lie in one file, up to
+//! `WebSeedOptions::max_batch_bytes`, and gets all of them with one `Range` request: the body of
+//! the answer is cut into pieces as it comes in, and each piece goes through exactly what a piece
+//! got on its own goes through (chunks are written as they arrive, the piece is checked when its
+//! last chunk is written, a piece that fails is a strike, a piece that was taken over by someone
+//! else is dropped without being written). What is held is a chunk, not a piece and not a batch.
+//! The reservations of a batch are all given back whichever way the task ends.
 
 use std::{
+    collections::VecDeque,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     ops::Range,
     sync::{Arc, atomic::Ordering},
@@ -31,17 +42,18 @@ use url::Url;
 
 use crate::{
     WebSeedOptions,
-    piece_tracker::{AcquireRequest, AcquireResult},
+    piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
     session::{WebSeedHttp, web_seed_http::WebSeedHttpError},
     torrent_state::web_seeds::{WebSeedId, WebSeedWorker},
     url_redact::redact_url,
-    web_seed::{Segment, WebSeedLayout, segments},
+    web_seed::{Segment, WebSeedLayout, batch_span, segments},
     web_seed_status::{WebSeedDisabledReason, WebSeedFailureKind, WebSeedStatus},
 };
 
 use self::{
     blocked::BlockedFiles,
     chunker::{ChunkAssembler, bytes_from_server},
+    stream::ServerStream,
     timing::{Backoff, Strikes, TransferBudget},
 };
 use super::{
@@ -50,12 +62,15 @@ use super::{
     piece_receive::{CorruptPiece, WriteOutcome, write_to_disk_counting},
 };
 
+#[cfg(test)]
+mod batch_tests;
 mod blocked;
 mod chunker;
 #[cfg(test)]
 mod exit_tests;
 #[cfg(test)]
 mod steal_tests;
+mod stream;
 mod timing;
 
 /// Why a request for part of a file did not give the bytes.
@@ -157,8 +172,49 @@ enum PieceError {
     /// Not a failure: someone else took the piece over or completed it while it was being got,
     /// so what the web seed sends for it is of no use. Getting it stopped at once.
     NoLongerOurs,
+    /// Not a failure: the server answered with less of the range than was asked (which a server
+    /// may do, a range is a request that it may answer in part) and what it sent holds no more
+    /// of the pieces that are waiting. They are given back and asked for again.
+    AnswerEnds,
     /// Something that no server can fix (a write failed, the torrent is shutting down).
     Other(anyhow::Error),
+}
+
+/// What ended a batch before its last piece.
+enum BatchStop {
+    /// A request failed. `file` is the entry of the file list it was for.
+    Fetch { file: usize, error: FetchError },
+    /// Waiting for the download limits failed; trying again may work.
+    Limits(crate::Error),
+    /// A piece of the batch used up the strikes of the web seed.
+    Banned,
+    /// Something that no server can fix (a write failed, the torrent is shutting down).
+    Other(anyhow::Error),
+}
+
+/// How a batch that did not fail ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Completion {
+    /// Every piece of it was dealt with (got, or taken over by someone else).
+    All,
+    /// It stopped with pieces left: they are still reserved and are to be given back.
+    Cut,
+}
+
+/// How a web seed stands with its server: what it keeps count of while it runs.
+struct Standing {
+    /// Pieces that failed their check.
+    strikes: Strikes,
+    /// The wait after failures in a row that may go away.
+    backoff: Backoff,
+}
+
+/// Which of the pieces of a batch that are still to come are the web seed's.
+struct Ownership {
+    /// The next one.
+    first: bool,
+    /// Any of them.
+    any: bool,
 }
 
 /// The made-up address of the web seed with id `index` (never reused in a torrent, see
@@ -197,10 +253,6 @@ struct SeedState {
     /// Entries of the file list that the server can't give: those with no usable URL, and those
     /// that it turned out not to have.
     blocked: BlockedFiles,
-    /// Pieces that failed their check.
-    strikes: Strikes,
-    /// The wait after failures in a row that may go away.
-    backoff: Backoff,
     /// What is said about this web seed to whoever asks: only this task writes to it.
     status: Arc<WebSeedStatus>,
 }
@@ -316,8 +368,6 @@ impl TorrentStateLive {
             layout,
             http: session.web_seed_http().clone(),
             counters: PeerCountersAtomic::default(),
-            strikes: Strikes::new(options.max_strikes),
-            backoff: Backoff::new(options.first_backoff, options.max_backoff),
             options,
             shown: redact_url(&url),
             url,
@@ -333,7 +383,11 @@ impl TorrentStateLive {
             seed.status.disabled(WebSeedDisabledReason::NoFiles);
         }
 
-        let exit = self.web_seed_loop(&mut seed).await;
+        let mut standing = Standing {
+            strikes: Strikes::new(seed.options.max_strikes),
+            backoff: Backoff::new(seed.options.first_backoff, seed.options.max_backoff),
+        };
+        let exit = self.web_seed_loop(&mut seed, &mut standing).await;
         if let Err(error) = &exit {
             // Not the server's doing, and nothing that another try would change.
             seed.status.error(&error);
@@ -342,8 +396,13 @@ impl TorrentStateLive {
         exit
     }
 
-    /// The work of [`Self::run_web_seed`]: reserve a piece, get it, deal with what went wrong.
-    async fn web_seed_loop(&self, seed: &mut SeedState) -> crate::Result<WebSeedExit> {
+    /// The work of [`Self::run_web_seed`]: reserve a batch of pieces, get it, deal with what went
+    /// wrong.
+    async fn web_seed_loop(
+        &self,
+        seed: &mut SeedState,
+        standing: &mut Standing,
+    ) -> crate::Result<WebSeedExit> {
         loop {
             // Created before looking, so that a piece that turns up meanwhile is not missed.
             let notified = self.new_pieces_notify.notified();
@@ -354,48 +413,36 @@ impl TorrentStateLive {
                 seed.wait_for(notified).await;
                 continue;
             }
-            let Some(piece) = self.acquire_piece_for_web_seed(seed)? else {
+            let Some(batch) = self.acquire_batch_for_web_seed(seed)? else {
                 debug!(url = %seed.shown, "web seed: no piece to get from it");
                 seed.wait_for(notified).await;
                 continue;
             };
-            trace!(url = %seed.shown, piece = piece.get(), "web seed: getting a piece");
-            seed.status.fetching(piece.get());
+            trace!(url = %seed.shown, piece = batch[0].get(), pieces = batch.len(), "web seed: getting pieces");
+            // Until the stream gets to another piece, this is the one that is being got.
+            seed.status.fetching(batch[0].get());
 
-            match self.get_piece_from_web_seed(seed, piece).await {
-                Ok(()) => {
-                    seed.backoff.reset();
-                    seed.status.piece_ok();
+            match self.get_batch_from_web_seed(seed, standing, &batch).await {
+                Ok(Completion::All) => seed.status.idle(),
+                Ok(Completion::Cut) => {
+                    // Nothing is wrong with the server: what was not got is given back for
+                    // others (or for the next request) to get.
+                    self.release_pieces_of(seed.addr)?;
                     seed.status.idle();
                 }
-                Err(PieceError::NoLongerOurs) => {
-                    // Nothing is wrong with the server, and the piece is not ours to release.
-                    debug!(url = %seed.shown, piece = piece.get(), "web seed: the piece was taken over, not getting it any more");
-                    seed.status.idle();
-                }
-                Err(PieceError::Other(e)) => {
+                Err(BatchStop::Other(e)) => {
                     // The reservations are given back as this returns.
                     return Err(crate::Error::Anyhow(e));
                 }
-                Err(PieceError::Corrupt) => {
-                    let banned = seed.strikes.add();
+                Err(BatchStop::Banned) => {
                     self.release_pieces_of(seed.addr)?;
-                    seed.status.failed(
-                        WebSeedFailureKind::CorruptPiece,
-                        &format_args!("piece {} failed its check", piece.get()),
-                    );
-                    seed.status.struck(seed.strikes.count(), banned);
-                    if banned {
-                        return Ok(WebSeedExit::Banned {
-                            strikes: seed.strikes.count(),
-                        });
-                    }
-                    seed.status.idle();
-                    warn!(url = %seed.shown, strikes = seed.strikes.count(), "web seed sent a piece that failed its check");
+                    return Ok(WebSeedExit::Banned {
+                        strikes: standing.strikes.count(),
+                    });
                 }
-                Err(PieceError::Limits(error)) => {
+                Err(BatchStop::Limits(error)) => {
                     self.release_pieces_of(seed.addr)?;
-                    let wait = seed.backoff.failed();
+                    let wait = standing.backoff.failed();
                     seed.status
                         .failed(WebSeedFailureKind::DownloadLimits, &error);
                     seed.status
@@ -404,7 +451,7 @@ impl TorrentStateLive {
                     tokio::time::sleep(wait).await;
                     seed.status.idle();
                 }
-                Err(PieceError::Fetch { file, error }) => {
+                Err(BatchStop::Fetch { file, error }) => {
                     self.release_pieces_of(seed.addr)?;
                     seed.status.failed(error.kind(), &error);
                     match error.remedy() {
@@ -422,7 +469,7 @@ impl TorrentStateLive {
                             }
                         }
                         Remedy::Retry => {
-                            let wait = seed.backoff.failed();
+                            let wait = standing.backoff.failed();
                             seed.status.backing_off(wait, error.kind());
                             debug!(url = %seed.shown, ?wait, "web seed failed, will retry: {error}");
                             tokio::time::sleep(wait).await;
@@ -434,12 +481,30 @@ impl TorrentStateLive {
         }
     }
 
-    /// Reserves the next piece that the web seed can give, as a peer's requester does.
-    fn acquire_piece_for_web_seed(
+    /// Whether the web seed can give this piece: the files it has bytes of are not blocked, and
+    /// the piece can be checked once it is there.
+    fn web_seed_can_give(&self, seed: &SeedState, piece: ValidPieceIndex) -> bool {
+        let offset = self.lengths.piece_offset(piece);
+        let end = offset + u64::from(self.lengths.piece_length(piece));
+        seed.blocked
+            .can_serve(&self.metadata.file_infos, offset..end)
+            && !self.piece_awaits_layer(piece)
+    }
+
+    /// Reserves the next piece that the web seed can give, as a peer's requester does, and the
+    /// pieces next to it that go with it in one request. Gives them all, in the order of the
+    /// torrent.
+    ///
+    /// The other pieces are the ones that come right after (and, with room left, right before)
+    /// the first in the torrent, in the same file (see [`batch_span`]), that are waiting for
+    /// someone to get them (selected, not had, not reserved) and that the web seed can give,
+    /// while the bytes of the pieces stay within `max_batch_bytes` (a batch is never shorter than
+    /// one piece). Nothing is stolen for them. The batch is in the order of the torrent.
+    fn acquire_batch_for_web_seed(
         &self,
         seed: &SeedState,
-    ) -> crate::Result<Option<ValidPieceIndex>> {
-        let result = {
+    ) -> crate::Result<Option<Vec<ValidPieceIndex>>> {
+        let (result, neighbours) = {
             let mut guard = self.lock_write("acquire_piece_for_web_seed");
             let TorrentStateLocked {
                 pieces,
@@ -447,36 +512,105 @@ impl TorrentStateLive {
                 ..
             } = &mut **guard;
             let pieces = pieces.as_mut().ok_or(crate::Error::ChunkTrackerEmpty)?;
-            pieces.acquire_piece(AcquireRequest {
+            let result = pieces.acquire_piece(AcquireRequest {
                 peer: seed.addr,
                 peer_avg_time: None,
                 priority_pieces: self.streams.iter_next_pieces(&self.lengths),
                 file_priorities,
                 file_infos: &self.metadata.file_infos,
-                peer_has_piece: |piece| {
-                    let offset = self.lengths.piece_offset(piece);
-                    let end = offset + u64::from(self.lengths.piece_length(piece));
-                    seed.blocked
-                        .can_serve(&self.metadata.file_infos, offset..end)
-                        && !self.piece_awaits_layer(piece)
-                },
+                peer_has_piece: |piece| self.web_seed_can_give(seed, piece),
                 can_steal: |piece| {
                     self.per_piece_locks[piece.get_usize()]
                         .try_write()
                         .is_some()
                 },
-            })
+            });
+            let neighbours = match &result {
+                AcquireResult::Reserved(first) => self.reserve_neighbours(seed, pieces, *first),
+                _ => (Vec::new(), Vec::new()),
+            };
+            (result, neighbours)
         };
         // With the lock released, as for peers.
         match result {
-            AcquireResult::Reserved(piece) => Ok(Some(piece)),
+            AcquireResult::Reserved(piece) => {
+                let (before, after) = neighbours;
+                let mut batch = before;
+                batch.push(piece);
+                batch.extend(after);
+                Ok(Some(batch))
+            }
             AcquireResult::Stolen { piece, from_peer } => {
                 debug!(%from_peer, piece = piece.get(), "web seed took a piece over");
                 self.peers.on_steal(from_peer, seed.addr, piece);
-                Ok(Some(piece))
+                Ok(Some(vec![piece]))
             }
             AcquireResult::NoneAvailable => Ok(None),
         }
+    }
+
+    /// Reserves the pieces that go with `first` in one request, see
+    /// [`Self::acquire_batch_for_web_seed`]: those after it, as many as fit, and then those
+    /// before it with what room is left (the order in which a file is got has its last piece
+    /// early, and that one has nothing after it). Gives those before, in the order of the
+    /// torrent, and those after. With the torrent's lock held, so it does not wait for anything
+    /// and builds no URLs.
+    fn reserve_neighbours(
+        &self,
+        seed: &SeedState,
+        pieces: &mut PieceTracker,
+        first: ValidPieceIndex,
+    ) -> (Vec<ValidPieceIndex>, Vec<ValidPieceIndex>) {
+        let first_start = self.lengths.piece_offset(first);
+        let first_len = u64::from(self.lengths.piece_length(first));
+        let Some(span) = batch_span(
+            &self.metadata.file_infos,
+            first_start..first_start + first_len,
+        ) else {
+            return (Vec::new(), Vec::new());
+        };
+        // Reserves `candidate` if it goes with the batch, which has `bytes` so far.
+        let mut take = |candidate: ValidPieceIndex, bytes: &mut u64| {
+            let start = self.lengths.piece_offset(candidate);
+            let len = u64::from(self.lengths.piece_length(candidate));
+            if *bytes + len > seed.options.max_batch_bytes
+                || start < span.start_limit
+                || start + len > span.end_limit
+                || !self.web_seed_can_give(seed, candidate)
+                || !pieces.reserve_if_queued(candidate, seed.addr)
+            {
+                return false;
+            }
+            *bytes += len;
+            true
+        };
+        let mut bytes = first_len;
+        let mut after = Vec::new();
+        let mut next = first.get();
+        while let Some(candidate) = next
+            .checked_add(1)
+            .and_then(|index| self.lengths.validate_piece_index(index))
+        {
+            if !take(candidate, &mut bytes) {
+                break;
+            }
+            after.push(candidate);
+            next = candidate.get();
+        }
+        let mut before = Vec::new();
+        let mut previous = first.get();
+        while let Some(candidate) = previous
+            .checked_sub(1)
+            .and_then(|index| self.lengths.validate_piece_index(index))
+        {
+            if !take(candidate, &mut bytes) {
+                break;
+            }
+            before.push(candidate);
+            previous = candidate.get();
+        }
+        before.reverse();
+        (before, after)
     }
 
     /// How many pieces the web seed with this id has reserved.
@@ -507,40 +641,317 @@ impl TorrentStateLive {
         Ok(())
     }
 
-    /// Whether the piece is still reserved for the web seed: it is not if a peer stole it or
-    /// someone completed it.
-    fn web_seed_owns_piece(
+    /// Which of `pieces` (the ones of a batch that are still to come) are still reserved for the
+    /// web seed: a piece is not if a peer stole it or someone completed it.
+    fn web_seed_ownership(
         &self,
         seed: &SeedState,
-        piece: ValidPieceIndex,
-    ) -> anyhow::Result<bool> {
-        Ok(self
-            .lock_read("web_seed_owns_piece")
-            .get_pieces()?
-            .get_inflight(piece)
-            .is_some_and(|inflight| inflight.peer == seed.addr))
+        pieces: &[ValidPieceIndex],
+    ) -> anyhow::Result<Ownership> {
+        let guard = self.lock_read("web_seed_owns_piece");
+        let tracker = guard.get_pieces()?;
+        let ours = |piece: &ValidPieceIndex| {
+            tracker
+                .get_inflight(*piece)
+                .is_some_and(|inflight| inflight.peer == seed.addr)
+        };
+        let first = pieces.first().is_some_and(ours);
+        Ok(Ownership {
+            first,
+            any: first || pieces.iter().skip(1).any(ours),
+        })
     }
 
-    /// Gets all of a piece from the web seed, and has it written and checked.
+    /// Whether anyone still wants the piece: it is in a file that is selected, or a stream needs
+    /// it. A file that is deselected while a batch is on its way is not got on.
+    fn web_seed_piece_is_wanted(&self, piece: ValidPieceIndex) -> anyhow::Result<bool> {
+        if self
+            .lock_read("web_seed_piece_is_wanted")
+            .get_pieces()?
+            .is_piece_selected(piece)
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .streams
+            .iter_next_pieces(&self.lengths)
+            .any(|needed| needed == piece))
+    }
+
+    /// Gets the pieces of a batch from the web seed with as few requests as it takes (one, when
+    /// they are all in one file), and has them written and checked, one after the other, as the
+    /// answer comes in.
     ///
     /// The bytes are not collected: they are cut into chunks as they come in and each chunk is
     /// written at once, so what is held is a chunk and a part of an HTTP body, however long the
-    /// piece is.
-    async fn get_piece_from_web_seed(
+    /// piece or the batch is.
+    ///
+    /// A piece that comes through is final whatever happens to the rest of the batch. A piece
+    /// that fails its check is a strike and the batch goes on (the answer is still where it
+    /// should be), unless it was the last strike. A piece that someone else took over or
+    /// completed is skipped without being written or counted. When the answer breaks off, or
+    /// ends before the batch does, the pieces that were not completed stay reserved for the
+    /// caller to give back.
+    async fn get_batch_from_web_seed(
+        &self,
+        seed: &SeedState,
+        standing: &mut Standing,
+        batch: &[ValidPieceIndex],
+    ) -> Result<Completion, BatchStop> {
+        let (Some(first), Some(last)) = (batch.first(), batch.last()) else {
+            return Ok(Completion::All);
+        };
+        let start = self.lengths.piece_offset(*first);
+        let end = self.lengths.piece_offset(*last) + u64::from(self.lengths.piece_length(*last));
+        // What the server has of it: one range of one file for a batch of several pieces, and one
+        // for each file that a lone piece has bytes of.
+        let mut requests: VecDeque<(usize, Range<u64>)> =
+            segments(&self.metadata.file_infos, start..end)
+                .context("bug: the batch is not in the file list")
+                .map_err(BatchStop::Other)?
+                .into_iter()
+                .filter_map(|part| match part {
+                    Segment::File {
+                        file_index,
+                        range_in_file,
+                    } => Some((file_index, range_in_file)),
+                    Segment::Zeros { .. } => None,
+                })
+                .collect();
+        let mut stream: Option<ServerStream> = None;
+
+        for (index, piece) in batch.iter().copied().enumerate() {
+            let ownership = self
+                .web_seed_ownership(seed, &batch[index..])
+                .map_err(BatchStop::Other)?;
+            if !ownership.any {
+                // Everything that is left was taken over: nothing more to ask for.
+                return Ok(Completion::Cut);
+            }
+            if index > 0
+                && !self
+                    .web_seed_piece_is_wanted(piece)
+                    .map_err(BatchStop::Other)?
+            {
+                debug!(url = %seed.shown, piece = piece.get(), "web seed: the piece is not wanted any more, not getting the rest of the batch");
+                return Ok(Completion::Cut);
+            }
+            let offset = self.lengths.piece_offset(piece);
+            let len = u64::from(self.lengths.piece_length(piece));
+            let parts = segments(&self.metadata.file_infos, offset..offset + len)
+                .context("bug: the piece is not in the file list")
+                .map_err(BatchStop::Other)?;
+            let outcome = if ownership.first {
+                seed.status.fetching(piece.get());
+                self.get_piece_from_stream(seed, piece, &parts, &mut stream, &mut requests)
+                    .await
+            } else {
+                // Taken over: its bytes are in the answer all the same, and are read and thrown
+                // away to get to the pieces after it.
+                Err(PieceError::NoLongerOurs)
+            };
+            match outcome {
+                Ok(()) => {
+                    standing.backoff.reset();
+                    seed.status.piece_ok();
+                }
+                Err(PieceError::AnswerEnds) => return Ok(Completion::Cut),
+                Err(PieceError::NoLongerOurs) => {
+                    // Nothing is wrong with the server, and the piece is not ours to release.
+                    debug!(url = %seed.shown, piece = piece.get(), "web seed: the piece was taken over, not getting it any more");
+                    self.skip_rest_of_piece(
+                        seed,
+                        &parts,
+                        &mut stream,
+                        &mut requests,
+                        index + 1 < batch.len(),
+                    )
+                    .await?;
+                }
+                Err(PieceError::Corrupt) => {
+                    let banned = standing.strikes.add();
+                    seed.status.failed(
+                        WebSeedFailureKind::CorruptPiece,
+                        &format_args!("piece {} failed its check", piece.get()),
+                    );
+                    seed.status.struck(standing.strikes.count(), banned);
+                    if banned {
+                        return Err(BatchStop::Banned);
+                    }
+                    warn!(url = %seed.shown, strikes = standing.strikes.count(), "web seed sent a piece that failed its check");
+                    // The piece was all there (that is how it came to be checked): the answer is
+                    // where the next piece starts.
+                    self.skip_rest_of_piece(
+                        seed,
+                        &parts,
+                        &mut stream,
+                        &mut requests,
+                        index + 1 < batch.len(),
+                    )
+                    .await?;
+                }
+                Err(PieceError::Fetch { file, error }) => {
+                    return Err(BatchStop::Fetch { file, error });
+                }
+                Err(PieceError::Limits(error)) => return Err(BatchStop::Limits(error)),
+                Err(PieceError::Other(error)) => return Err(BatchStop::Other(error)),
+            }
+        }
+        // The answer ends where the batch does, and says nothing more.
+        if let Some(mut stream) = stream.take() {
+            let file = stream.file_index();
+            stream
+                .finish()
+                .await
+                .map_err(|error| BatchStop::Fetch { file, error })?;
+        }
+        Ok(Completion::All)
+    }
+
+    /// Reads and drops the bytes of the piece that the answer still holds (all of them if the
+    /// piece was skipped before it was begun), so that the answer is where the next piece starts.
+    /// Only matters when `more` pieces follow in the batch: a lone piece has no next one.
+    async fn skip_rest_of_piece(
+        &self,
+        seed: &SeedState,
+        parts: &[Segment],
+        stream: &mut Option<ServerStream>,
+        requests: &mut VecDeque<(usize, Range<u64>)>,
+        more: bool,
+    ) -> Result<(), BatchStop> {
+        if !more {
+            return Ok(());
+        }
+        for part in parts {
+            let Segment::File {
+                file_index,
+                range_in_file,
+            } = part
+            else {
+                continue;
+            };
+            let skipped = async {
+                let open = if stream
+                    .as_ref()
+                    .is_some_and(|open| open.is_reading(*file_index, range_in_file))
+                {
+                    match stream.as_mut() {
+                        Some(open) => open,
+                        None => return Err(PieceError::Other(anyhow::anyhow!("bug: no answer"))),
+                    }
+                } else {
+                    self.stream_for(seed, stream, requests, *file_index, range_in_file, None)
+                        .await?
+                };
+                let rest = range_in_file.end - range_in_file.start.max(open.next_in_file());
+                if rest > open.remaining() {
+                    return Err(PieceError::AnswerEnds);
+                }
+                open.skip(rest).await.map_err(|error| PieceError::Fetch {
+                    file: *file_index,
+                    error,
+                })
+            };
+            match skipped.await {
+                Ok(()) => {}
+                // The next piece finds out that there is no more: the batch is cut there.
+                Err(PieceError::AnswerEnds) => return Ok(()),
+                Err(PieceError::Fetch { file, error }) => {
+                    return Err(BatchStop::Fetch { file, error });
+                }
+                Err(PieceError::Limits(error)) => return Err(BatchStop::Limits(error)),
+                Err(PieceError::Other(error)) => return Err(BatchStop::Other(error)),
+                Err(PieceError::Corrupt | PieceError::NoLongerOurs) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The answer to the request for this part of the file: the one that is open if the part
+    /// comes next in it, or else (the one before it read to the end) a new one, for the next
+    /// range that the batch needs from a server.
+    ///
+    /// `owner` is the piece that is to be got with it: nothing is asked for if someone else has
+    /// it by now, a request for bytes that are of no use is a waste of the server's time and ours.
+    async fn stream_for<'s>(
+        &self,
+        seed: &SeedState,
+        stream: &'s mut Option<ServerStream>,
+        requests: &mut VecDeque<(usize, Range<u64>)>,
+        file_index: usize,
+        range: &Range<u64>,
+        owner: Option<ValidPieceIndex>,
+    ) -> Result<&'s mut ServerStream, PieceError> {
+        if stream
+            .as_ref()
+            .is_some_and(|open| open.continues_at(file_index, range.start))
+        {
+            return match stream.as_mut() {
+                Some(open) if open.remaining() >= range.end - range.start => Ok(open),
+                // The server sent less than was asked of it, and what is left of its answer
+                // is not enough for this part.
+                Some(_) => Err(PieceError::AnswerEnds),
+                None => Err(PieceError::Other(anyhow::anyhow!("bug: no answer"))),
+            };
+        }
+        if let Some(mut done) = stream.take() {
+            if done.remaining() != 0 {
+                return Err(PieceError::Other(anyhow::anyhow!(
+                    "bug: asked for the next range with {} bytes of the last answer not read",
+                    done.remaining()
+                )));
+            }
+            let file = done.file_index();
+            done.finish()
+                .await
+                .map_err(|error| PieceError::Fetch { file, error })?;
+        }
+        if let Some(piece) = owner
+            && !self
+                .web_seed_ownership(seed, &[piece])
+                .map_err(PieceError::Other)?
+                .first
+        {
+            return Err(PieceError::NoLongerOurs);
+        }
+        let (planned_file, planned) = requests
+            .pop_front()
+            .context("bug: more bytes are wanted than were planned")
+            .map_err(PieceError::Other)?;
+        if planned_file != file_index || planned.start != range.start {
+            return Err(PieceError::Other(anyhow::anyhow!(
+                "bug: the next range {planned:?} of file {planned_file} is not the one wanted, {range:?} of file {file_index}"
+            )));
+        }
+        let url = seed
+            .layout
+            .url(&seed.url, file_index)
+            .context("bug: asked for a file that has no URL")
+            .map_err(PieceError::Other)?;
+        let file_len = self.metadata.file_infos[file_index].len;
+        let opened = ServerStream::open(seed, &url, file_index, file_len, planned, range.end)
+            .await
+            .map_err(|error| PieceError::Fetch {
+                file: file_index,
+                error,
+            })?;
+        Ok(stream.insert(opened))
+    }
+
+    /// Gets one piece out of the answer that is open (or opens it), and has it written and
+    /// checked.
+    async fn get_piece_from_stream(
         &self,
         seed: &SeedState,
         piece: ValidPieceIndex,
+        parts: &[Segment],
+        stream: &mut Option<ServerStream>,
+        requests: &mut VecDeque<(usize, Range<u64>)>,
     ) -> Result<(), PieceError> {
-        let offset = self.lengths.piece_offset(piece);
-        let len = u64::from(self.lengths.piece_length(piece));
-        let parts = segments(&self.metadata.file_infos, offset..offset + len)
-            .context("bug: the piece is not in the file list")
-            .map_err(PieceError::Other)?;
-
         // Where in the piece the bytes come from a server: the rest is padding.
         let mut from_server = Vec::new();
         let mut position = 0u64;
-        for part in &parts {
+        for part in parts {
             match part {
                 Segment::Zeros { len } => position += len,
                 Segment::File { range_in_file, .. } => {
@@ -558,98 +969,32 @@ impl TorrentStateLive {
         };
         for part in parts {
             match part {
-                Segment::Zeros { len } => writer.push_zeros(len).await?,
+                Segment::Zeros { len } => writer.push_zeros(*len).await?,
                 Segment::File {
                     file_index,
                     range_in_file,
                 } => {
-                    // Asking a server for bytes that are of no use is a waste of its time and
-                    // ours: look before each request.
-                    if !self
-                        .web_seed_owns_piece(seed, piece)
-                        .map_err(PieceError::Other)?
-                    {
-                        return Err(PieceError::NoLongerOurs);
-                    }
-                    let url = seed
-                        .layout
-                        .url(&seed.url, file_index)
-                        .context("bug: asked for a file that has no URL")
-                        .map_err(PieceError::Other)?;
-                    let file_len = self.metadata.file_infos[file_index].len;
-                    self.fetch_range(seed, &url, file_len, range_in_file, &mut writer)
-                        .await
-                        .map_err(|error| match error {
-                            RangeError::Fetch(error) => PieceError::Fetch {
-                                file: file_index,
-                                error,
-                            },
-                            RangeError::Piece(error) => error,
-                        })?;
+                    let open = self
+                        .stream_for(
+                            seed,
+                            stream,
+                            requests,
+                            *file_index,
+                            range_in_file,
+                            Some(piece),
+                        )
+                        .await?;
+                    open.pump(range_in_file.end - range_in_file.start, &mut writer)
+                        .await?;
                 }
             }
         }
         if !writer.assembler.is_complete() {
             return Err(PieceError::Other(anyhow::anyhow!(
-                "bug: the parts of piece {} do not add up to its {len} bytes",
+                "bug: the parts of piece {} do not add up to its {} bytes",
                 piece.get(),
+                self.lengths.piece_length(piece)
             )));
-        }
-        Ok(())
-    }
-
-    /// Reads `range` of the file at `url` and gives it to `writer`.
-    async fn fetch_range<I: Iterator<Item = ChunkInfo>>(
-        &self,
-        seed: &SeedState,
-        url: &Url,
-        file_len: u64,
-        range: Range<u64>,
-        writer: &mut PieceWriter<'_, I>,
-    ) -> Result<(), RangeError> {
-        let expected = range.end - range.start;
-        let options = &seed.options;
-        let mut budget =
-            TransferBudget::new(options.first_byte_timeout, expected, options.min_rate);
-        let allowed = budget.remaining();
-        let too_slow = |got: u64| FetchError::TooSlow {
-            got,
-            expected,
-            allowed: allowed.unwrap_or_default(),
-        };
-
-        let mut response = wait_for_server(
-            &mut budget,
-            options.first_byte_timeout,
-            // The time limit covers the lookups of names and every hop of the redirects, not
-            // only the last request. The client counts each request it sends, as it sends it,
-            // so that a request that is waiting for its answer is counted, and so is one that
-            // a timeout cut off.
-            seed.http
-                .send_range(url, range.clone(), seed.status.as_ref()),
-        )
-        .await
-        .map_err(|failure| failure.into_error(options.first_byte_timeout, too_slow(0)))?
-        .map_err(FetchError::Request)?;
-        check_answer(response.status(), response.headers(), &range, file_len)?;
-
-        let mut got = 0u64;
-        loop {
-            let part = wait_for_server(&mut budget, options.read_timeout, response.chunk())
-                .await
-                .map_err(|failure| failure.into_error(options.read_timeout, too_slow(got)))?
-                .map_err(|error| FetchError::Request(WebSeedHttpError::from(error).redacted()))?;
-            let Some(part) = part else {
-                break;
-            };
-            got += part.len() as u64;
-            if got > expected {
-                return Err(FetchError::WrongLength { got, expected }.into());
-            }
-            writer.push(&part).await?;
-        }
-        if got != expected {
-            return Err(FetchError::WrongLength { got, expected }.into());
         }
         Ok(())
     }
@@ -693,13 +1038,19 @@ async fn wait_for_server<F: std::future::Future>(
 }
 
 /// Whether the answer to the request for `range` is what was asked for, by its status and
-/// headers.
+/// headers. Gives the end of the bytes that the answer holds.
+///
+/// That is the end of `range`, unless the server answered with less of it, which RFC 9110 lets a
+/// server do (a limit on what it sends in one answer): an answer that starts where `range` does
+/// and ends no sooner than `shortest_end` is accepted, and the caller gets what it holds. An
+/// answer for any other bytes is the wrong range.
 fn check_answer(
     status: StatusCode,
     headers: &reqwest::header::HeaderMap,
     range: &Range<u64>,
+    shortest_end: u64,
     file_len: u64,
-) -> Result<(), FetchError> {
+) -> Result<u64, FetchError> {
     match status {
         StatusCode::PARTIAL_CONTENT => {}
         StatusCode::OK => return Err(FetchError::RangeIgnored),
@@ -723,7 +1074,11 @@ fn check_answer(
         .and_then(|value| value.to_str().ok())
         .and_then(parse_content_range)
         .ok_or_else(|| FetchError::WrongRange("no usable Content-Range".to_owned()))?;
-    if content_range.first != range.start || content_range.last != range.end - 1 {
+    let answered_end = content_range.last.saturating_add(1);
+    if content_range.first != range.start
+        || answered_end > range.end
+        || answered_end < shortest_end.clamp(range.start + 1, range.end)
+    {
         return Err(FetchError::WrongRange(format!(
             "asked for bytes {}-{}, got {}-{}",
             range.start,
@@ -740,7 +1095,7 @@ fn check_answer(
             expected: file_len,
         });
     }
-    Ok(())
+    Ok(answered_end)
 }
 
 /// The `Content-Encoding` of an answer, if it is anything but `identity` (which says that
@@ -760,24 +1115,6 @@ fn encoding_other_than_identity(headers: &reqwest::header::HeaderMap) -> Option<
         }
     }
     None
-}
-
-/// Why reading a range for a piece stopped.
-enum RangeError {
-    Fetch(FetchError),
-    Piece(PieceError),
-}
-
-impl From<FetchError> for RangeError {
-    fn from(error: FetchError) -> Self {
-        RangeError::Fetch(error)
-    }
-}
-
-impl From<PieceError> for RangeError {
-    fn from(error: PieceError) -> Self {
-        RangeError::Piece(error)
-    }
 }
 
 /// Takes the bytes of a piece as they come and writes them chunk by chunk.
@@ -1193,11 +1530,13 @@ mod tests {
                 StatusCode::from_u16(status).unwrap(),
                 &headers(pairs),
                 &range,
+                // The whole range is needed.
+                range.end,
                 1000,
             )
         };
         let good = [("content-range", "bytes 100-199/1000")];
-        assert!(check(206, &good).is_ok());
+        assert_eq!(check(206, &good).ok(), Some(200));
         // `*` for the length is allowed.
         assert!(check(206, &[("content-range", "bytes 100-199/*")]).is_ok());
         assert!(matches!(check(200, &good), Err(FetchError::RangeIgnored)));
@@ -1242,6 +1581,48 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// A server may answer with the start of the range and no more of it. That is taken when the
+    /// answer holds what the caller needs (`shortest_end`), and is the wrong range when it holds
+    /// less, starts elsewhere, or goes past what was asked.
+    #[test]
+    fn an_answer_may_hold_the_start_of_the_range_when_that_is_enough() {
+        let range = 1000..5000;
+        let check = |shortest_end: u64, content_range: &str| {
+            check_answer(
+                StatusCode::PARTIAL_CONTENT,
+                &headers(&[("content-range", content_range)]),
+                &range,
+                shortest_end,
+                10_000,
+            )
+        };
+        // The whole range, and a start of it that is as long as is needed or longer.
+        assert_eq!(check(2000, "bytes 1000-4999/10000").ok(), Some(5000));
+        assert_eq!(check(2000, "bytes 1000-1999/10000").ok(), Some(2000));
+        assert_eq!(check(2000, "bytes 1000-2999/10000").ok(), Some(3000));
+        // Shorter than needed.
+        assert!(matches!(
+            check(2000, "bytes 1000-1998/10000"),
+            Err(FetchError::WrongRange(_))
+        ));
+        // Not the start, or beyond the end.
+        assert!(matches!(
+            check(2000, "bytes 1001-4999/10000"),
+            Err(FetchError::WrongRange(_))
+        ));
+        assert!(matches!(
+            check(2000, "bytes 1000-5000/10000"),
+            Err(FetchError::WrongRange(_))
+        ));
+        // A `shortest_end` that is out of the range is held to it: never less than one byte
+        // and never more than was asked.
+        assert_eq!(check(0, "bytes 1000-1000/10000").ok(), Some(1001));
+        assert!(matches!(
+            check(9999, "bytes 1000-4998/10000"),
+            Err(FetchError::WrongRange(_))
+        ));
     }
 
     #[test]

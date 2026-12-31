@@ -61,7 +61,11 @@ fn fixture(a_length: usize) -> Result<Bep47TorrentFixture> {
 }
 
 /// What a peer that steals piece 0 does to the piece tracker.
-fn steal_piece(live: &TorrentStateLive, thief: SocketAddr, piece: ValidPieceIndex) -> Result<()> {
+pub(super) fn steal_piece(
+    live: &TorrentStateLive,
+    thief: SocketAddr,
+    piece: ValidPieceIndex,
+) -> Result<()> {
     let result = {
         let mut guard = live.lock_write("test: steal");
         let TorrentStateLocked {
@@ -93,7 +97,7 @@ fn steal_piece(live: &TorrentStateLive, thief: SocketAddr, piece: ValidPieceInde
 }
 
 /// Sends the chunks of the piece the way a peer does, and says what became of them.
-fn write_piece_as(
+pub(super) fn write_piece_as(
     live: &TorrentStateLive,
     who: SocketAddr,
     piece: ValidPieceIndex,
@@ -114,15 +118,12 @@ fn write_piece_as(
     return Ok(());
 }
 
+/// Pieces 1 and 2 are both in `b.bin`, and are got with one request (a batch).
 fn ranges_of_pieces_1_and_2(a_length: usize) -> Vec<String> {
     let total = a_length + B_LENGTH;
-    return (1..3)
-        .map(|piece| {
-            let start = piece * PIECE - a_length;
-            let end = ((piece + 1) * PIECE).min(total) - a_length;
-            return format!("bytes={start}-{}", end - 1);
-        })
-        .collect();
+    let start = PIECE - a_length;
+    let end = total - a_length;
+    return vec![format!("bytes={start}-{}", end - 1)];
 }
 
 /// Piece 0 is stolen while the web seed waits for its first answer. Then:
@@ -177,8 +178,9 @@ async fn run(a_length: usize, thief_completes_first: bool) -> Result<()> {
         hold.release();
     } else {
         hold.release();
-        // The web seed asks for pieces 1 and 2 once it has dealt with the answer for piece 0.
-        timeout(DEADLINE, server.wait_for_requests(3)).await??;
+        // The web seed asks for pieces 1 and 2 (in one request) once it has dealt with the
+        // answer for piece 0.
+        timeout(DEADLINE, server.wait_for_requests(2)).await??;
         write_piece_as(&live, thief, piece, &fixture.stream)?;
     }
     timeout(DEADLINE, handle.wait_until_completed()).await??;
@@ -188,7 +190,7 @@ async fn run(a_length: usize, thief_completes_first: bool) -> Result<()> {
     ensure!(a == deterministic_bytes(1, a_length), "a.bin is wrong");
     ensure!(b == deterministic_bytes(2, B_LENGTH), "b.bin is wrong");
 
-    // One request for piece 0 (which was held), and one each for pieces 1 and 2. In particular
+    // One request for piece 0 (which was held), and one for pieces 1 and 2. In particular
     // no request for the part of `b.bin` that piece 0 has.
     let requests = server.requests();
     let mut summary: Vec<(String, Option<String>)> = requests
@@ -204,7 +206,6 @@ async fn run(a_length: usize, thief_completes_first: bool) -> Result<()> {
             ),
         "the first request was {first:?}"
     );
-    // The order in which the web seed takes pieces 1 and 2 is the piece tracker's business.
     summary.sort();
     let mut expected: Vec<(String, Option<String>)> = ranges_of_pieces_1_and_2(a_length)
         .into_iter()

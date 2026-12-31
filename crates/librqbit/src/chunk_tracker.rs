@@ -286,6 +286,17 @@ impl ChunkTracker {
             .filter_map(|id| self.lengths.validate_piece_index(id))
     }
 
+    /// Whether the piece is waiting to be got: selected, not had, and not reserved by anyone.
+    pub(crate) fn is_piece_queued(&self, id: ValidPieceIndex) -> bool {
+        let index = id.get() as usize;
+        self.queue_pieces[index] && self.selected[index] && !self.have.as_slice()[index]
+    }
+
+    /// Whether the piece belongs to a file that is selected for download.
+    pub(crate) fn is_piece_selected(&self, id: ValidPieceIndex) -> bool {
+        self.selected[id.get() as usize]
+    }
+
     pub(crate) fn is_piece_have(&self, id: ValidPieceIndex) -> bool {
         self.have.as_slice()[id.get() as usize]
     }
@@ -841,6 +852,25 @@ mod tests {
         ct.update_only_files(&files, &HashSet::from([0, 2]))
             .unwrap();
         assert!(ct.queue_pieces[0]);
+    }
+
+    #[test]
+    fn a_piece_is_queued_only_if_it_is_selected_not_had_and_not_reserved() {
+        let (mut ct, files) = padded_tracker(&[1]);
+        let l = *ct.get_lengths();
+        let p0 = l.validate_piece_index(0).unwrap();
+        let p1 = l.validate_piece_index(1).unwrap();
+        assert!(ct.is_piece_queued(p0));
+        // Had.
+        assert!(!ct.is_piece_queued(p1));
+        ct.reserve_needed_piece(p0);
+        assert!(!ct.is_piece_queued(p0));
+        ct.mark_piece_broken_if_not_have(p0);
+        assert!(ct.is_piece_queued(p0));
+        assert!(ct.is_piece_selected(p0));
+        ct.update_only_files(&files, &HashSet::from([2])).unwrap();
+        assert!(!ct.is_piece_queued(p0));
+        assert!(!ct.is_piece_selected(p0));
     }
 
     #[test]
