@@ -378,6 +378,14 @@ impl ManagedTorrent {
             },
         );
 
+        // After the insert, so that whoever wakes up sees the stream. A web seed that has nothing
+        // more to get waits for exactly this (its timer is only the backstop).
+        s.torrent.with_state(|state| {
+            if let crate::ManagedTorrentState::Live(l) = &state {
+                l.wake_piece_getters();
+            }
+        });
+
         debug!(stream_id = s.stream_id, file_id, "started stream");
 
         Ok(s)

@@ -384,6 +384,12 @@ impl TorrentStateLive {
         Err(res)
     }
 
+    /// Wakes the tasks that wait for a piece to be wanted (web seeds, peer requesters), for a
+    /// change that is made outside of this module, such as a stream that was started.
+    pub(crate) fn wake_piece_getters(&self) {
+        self.new_pieces_notify.notify_waiters();
+    }
+
     pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {
         let mut g = self.lock_write("update_only_files");
         let pt = g.get_pieces_mut()?;

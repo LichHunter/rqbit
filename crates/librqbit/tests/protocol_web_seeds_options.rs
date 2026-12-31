@@ -17,11 +17,11 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions, WebSeedOptions,
 };
 use librqbit_protocol_test_support::{
-    fixtures::TorrentFixture,
+    fixtures::{MultiFileTorrentFixture, TorrentFixture},
     web_seed::{WebSeedFault, WebSeedServer},
 };
 use tempfile::TempDir;
-use tokio::time::timeout;
+use tokio::{io::AsyncReadExt, time::timeout};
 
 const PIECE_LENGTH: usize = 16384;
 /// Longer than anything that should take long; it ends a test that would otherwise hang.
@@ -45,6 +45,15 @@ impl Download {
 
 /// Adds the torrent to a session with these web seed options, without trackers, DHT and peers.
 async fn add(metainfo: Vec<u8>, web_seed: WebSeedOptions) -> Result<Download> {
+    return add_files(metainfo, web_seed, None).await;
+}
+
+/// Like [`add`], with only some of the files selected.
+async fn add_files(
+    metainfo: Vec<u8>,
+    web_seed: WebSeedOptions,
+    only_files: Option<Vec<usize>>,
+) -> Result<Download> {
     let root = TempDir::new()?;
     let session = Session::new_with_opts(
         root.path().to_owned(),
@@ -64,6 +73,7 @@ async fn add(metainfo: Vec<u8>, web_seed: WebSeedOptions) -> Result<Download> {
             AddTorrent::from_bytes(metainfo),
             Some(AddTorrentOptions {
                 disable_trackers: true,
+                only_files,
                 ..Default::default()
             }),
         )
@@ -198,6 +208,49 @@ async fn a_server_that_stops_in_the_middle_of_a_body_is_given_up_on_after_the_re
         ..Default::default()
     })
     .await;
+}
+
+/// A web seed whose torrent has everything that was selected waits for something to want. A
+/// stream on a file that was not selected is that: it has to wake the web seed up, and here
+/// nothing else can (the recheck timer is an hour).
+///
+/// The stream is opened after the selected file is complete, when the web seed has nothing
+/// more to get and is on its way to waiting; if it was not yet waiting, it sees the stream
+/// when it looks, so what this test can't do is fail for the wrong reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_on_a_file_that_was_not_selected_wakes_the_web_seed_up() -> Result<()> {
+    let fixture = MultiFileTorrentFixture::new("pair", 56, &[3, 3], PIECE_LENGTH)?;
+    let server = WebSeedServer::multi_file(&fixture, &[]).await?;
+    let fixture = fixture.with_url_list(vec![server.base_url(&[])]);
+
+    let download = add_files(
+        fixture.metainfo.clone(),
+        WebSeedOptions {
+            idle_recheck: Duration::from_secs(3600),
+            ..Default::default()
+        },
+        Some(vec![0]),
+    )
+    .await?;
+    download.completed().await?;
+    // The second file is not wanted: nothing of it was asked for.
+    ensure!(
+        server
+            .requests()
+            .iter()
+            .all(|request| request.path.last().map(String::as_str) == Some("file-0.bin")),
+        "{:?}",
+        server.requests()
+    );
+
+    let mut stream = download.handle.clone().stream(1).await?;
+    let mut bytes = vec![0u8; fixture.files[1].content.len()];
+    timeout(DEADLINE, stream.read_exact(&mut bytes))
+        .await
+        .context("the stream got nothing: the web seed was not woken up")??;
+    ensure!(bytes == fixture.files[1].content);
+    download.session.stop().await;
+    return Ok(());
 }
 
 /// A server error is retried after the backoff, and the second error after twice that.

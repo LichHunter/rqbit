@@ -11,7 +11,6 @@
 //! always, and a web seed that sends pieces that fail the check is dropped for good.
 
 use std::{
-    collections::HashSet,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     ops::Range,
     sync::{Arc, atomic::Ordering},
@@ -35,16 +34,20 @@ use crate::{
 };
 
 use self::{
+    blocked::BlockedFiles,
     chunker::ChunkAssembler,
     timing::{Backoff, Strikes, TransferBudget},
 };
 use super::{
     TorrentStateLive, TorrentStateLocked,
     peer::stats::atomic::PeerCountersAtomic,
-    piece_receive::{CorruptPiece, WriteOutcome, write_to_disk},
+    piece_receive::{CorruptPiece, WriteOutcome, write_to_disk_counting},
 };
 
+mod blocked;
 mod chunker;
+#[cfg(test)]
+mod exit_tests;
 #[cfg(test)]
 mod steal_tests;
 mod timing;
@@ -144,8 +147,9 @@ struct SeedState {
     client: reqwest::Client,
     options: WebSeedOptions,
     counters: PeerCountersAtomic,
-    /// Entries of the file list that the server does not have.
-    dropped_files: HashSet<usize>,
+    /// Entries of the file list that the server can't give: those with no usable URL, and those
+    /// that it turned out not to have.
+    blocked: BlockedFiles,
     /// Pieces that failed their check.
     strikes: Strikes,
     /// The wait after failures in a row that may go away.
@@ -160,46 +164,75 @@ impl SeedState {
     }
 }
 
-impl SeedState {
-    /// Whether the server can give every file that this range of the torrent covers.
-    fn can_serve(&self, file_infos: &[crate::file_info::FileInfo], range: Range<u64>) -> bool {
-        let Some(segments) = segments(file_infos, range) else {
-            return false;
-        };
-        segments.iter().all(|segment| match segment {
-            Segment::Zeros { .. } => true,
-            Segment::File { file_index, .. } => {
-                !self.dropped_files.contains(file_index)
-                    && self.layout.url(&self.url, *file_index).is_some()
-            }
-        })
+/// Why a web seed task ended on its own (it also ends when the torrent is stopped, which
+/// cancels it).
+#[derive(Debug, thiserror::Error)]
+enum WebSeedExit {
+    #[error("not using web seed again: {0}")]
+    Dropped(FetchError),
+    #[error("not using web seed again: {strikes} of its pieces failed their check")]
+    Banned { strikes: u32 },
+    #[error("the session is gone")]
+    SessionGone,
+}
+
+/// Holds the pieces that a web seed has reserved for as long as the task lives: whichever way
+/// the task ends (an error, a ban, being cancelled with the torrent), they are given back, for
+/// others to get.
+struct Reservations<'a> {
+    state: &'a TorrentStateLive,
+    addr: SocketAddr,
+}
+
+impl Drop for Reservations<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.state.release_pieces_of(self.addr) {
+            // The torrent is being torn down: nothing is left to give back to.
+            debug!(addr = %self.addr, "web seed: could not give its pieces back: {error:#}");
+        }
     }
 }
 
 impl TorrentStateLive {
-    /// The task of one web seed: gets pieces from it until the torrent is stopped, the server
-    /// turns out to be no good, or it has nothing more that we need.
+    /// The task of one web seed, see [`Self::run_web_seed`]. Says once why it ended.
     pub(super) async fn task_web_seed(
         self: Arc<Self>,
         url: Url,
         index: usize,
     ) -> crate::Result<()> {
+        match self.run_web_seed(url.clone(), index).await? {
+            WebSeedExit::SessionGone => debug!(%url, "web seed: the session is gone"),
+            exit => warn!(%url, "{exit}"),
+        }
+        Ok(())
+    }
+
+    /// Gets pieces from one web seed until the torrent is stopped (the task is cancelled), the
+    /// server turns out to be no good, or something fails that no server can fix.
+    async fn run_web_seed(&self, url: Url, index: usize) -> crate::Result<WebSeedExit> {
         let Some(session) = self.torrent().session.upgrade() else {
-            return Ok(());
+            return Ok(WebSeedExit::SessionGone);
         };
         let options = session.web_seed_options().clone();
+        let layout = WebSeedLayout::new(&self.metadata);
         let mut seed = SeedState {
             addr: web_seed_address(index),
-            layout: WebSeedLayout::new(&self.metadata),
+            blocked: BlockedFiles::new(&self.metadata.file_infos, |file| {
+                layout.url(&url, file).is_some()
+            }),
+            layout,
             client: session.web_seed_client().clone(),
             counters: PeerCountersAtomic::default(),
-            dropped_files: HashSet::new(),
             strikes: Strikes::new(options.max_strikes),
             backoff: Backoff::new(options.first_backoff, options.max_backoff),
             options,
             url,
         };
         drop(session);
+        let _reservations = Reservations {
+            state: self,
+            addr: seed.addr,
+        };
 
         loop {
             // Created before looking, so that a piece that turns up meanwhile is not missed.
@@ -224,34 +257,32 @@ impl TorrentStateLive {
                     debug!(url = %seed.url, piece = piece.get(), "web seed: the piece was taken over, not getting it any more");
                 }
                 Err(PieceError::Other(e)) => {
-                    self.release_web_seed_pieces(&seed)?;
+                    // The reservations are given back as this returns.
                     return Err(crate::Error::Anyhow(e));
                 }
                 Err(PieceError::Corrupt) => {
                     let banned = seed.strikes.add();
-                    self.release_web_seed_pieces(&seed)?;
+                    self.release_pieces_of(seed.addr)?;
                     if banned {
-                        warn!(url = %seed.url, "web seed sent {} pieces that failed their check, not using it again", seed.strikes.count());
-                        return Ok(());
+                        return Ok(WebSeedExit::Banned {
+                            strikes: seed.strikes.count(),
+                        });
                     }
                     warn!(url = %seed.url, strikes = seed.strikes.count(), "web seed sent a piece that failed its check");
                 }
                 Err(PieceError::Limits(error)) => {
-                    self.release_web_seed_pieces(&seed)?;
+                    self.release_pieces_of(seed.addr)?;
                     let wait = seed.backoff.failed();
                     debug!(url = %seed.url, ?wait, "web seed could not wait for the download limits, will retry: {error}");
                     tokio::time::sleep(wait).await;
                 }
                 Err(PieceError::Fetch { file, error }) => {
-                    self.release_web_seed_pieces(&seed)?;
+                    self.release_pieces_of(seed.addr)?;
                     match error.remedy() {
-                        Remedy::DropSeed => {
-                            warn!(url = %seed.url, "not using web seed again: {error}");
-                            return Ok(());
-                        }
+                        Remedy::DropSeed => return Ok(WebSeedExit::Dropped(error)),
                         Remedy::DropFile => {
                             warn!(url = %seed.url, file, "web seed does not have a file: {error}");
-                            seed.dropped_files.insert(file);
+                            seed.blocked.block(file);
                         }
                         Remedy::Retry => {
                             let wait = seed.backoff.failed();
@@ -286,7 +317,8 @@ impl TorrentStateLive {
                 peer_has_piece: |piece| {
                     let offset = self.lengths.piece_offset(piece);
                     let end = offset + u64::from(self.lengths.piece_length(piece));
-                    seed.can_serve(&self.metadata.file_infos, offset..end)
+                    seed.blocked
+                        .can_serve(&self.metadata.file_infos, offset..end)
                         && !self.piece_awaits_layer(piece)
                 },
                 can_steal: |piece| {
@@ -309,11 +341,11 @@ impl TorrentStateLive {
     }
 
     /// Gives the pieces that the web seed had reserved back, for others to get.
-    fn release_web_seed_pieces(&self, seed: &SeedState) -> crate::Result<()> {
+    fn release_pieces_of(&self, addr: SocketAddr) -> crate::Result<()> {
         let released = self
             .lock_write("release_web_seed_pieces")
             .get_pieces_mut()?
-            .release_pieces_owned_by(seed.addr);
+            .release_pieces_owned_by(addr);
         if released > 0 {
             self.new_pieces_notify.notify_waiters();
         }
@@ -645,11 +677,27 @@ impl<I: Iterator<Item = ChunkInfo>> PieceWriter<'_, I> {
             .await
             .map_err(PieceError::Limits)?;
         let message = Piece::from_data(chunk.piece_index.get(), chunk.offset, block);
+        let size = u64::from(chunk.size);
+        // Counted when the chunk is known to be wanted and before it is written: the write of
+        // the last chunk of the torrent completes it, and whoever sees it complete must see these
+        // bytes counted.
+        let count = || {
+            seed.counters
+                .fetched_bytes
+                .fetch_add(size, Ordering::Relaxed);
+            seed.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
+            state.stats.fetched_bytes.fetch_add(size, Ordering::Relaxed);
+            state
+                .session_stats
+                .counters
+                .fetched_bytes
+                .fetch_add(size, Ordering::Relaxed);
+        };
         let written = state
             .torrent()
             .spawner
             .block_in_place_with_semaphore(|| {
-                write_to_disk(state, seed.addr, &seed.counters, &message, &chunk)
+                write_to_disk_counting(state, seed.addr, &seed.counters, &message, &chunk, count)
             })
             .await;
         let corrupt = match written {
@@ -664,17 +712,6 @@ impl<I: Iterator<Item = ChunkInfo>> PieceWriter<'_, I> {
                 ))));
             }
         };
-        let size = u64::from(chunk.size);
-        seed.counters
-            .fetched_bytes
-            .fetch_add(size, Ordering::Relaxed);
-        seed.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
-        state.stats.fetched_bytes.fetch_add(size, Ordering::Relaxed);
-        state
-            .session_stats
-            .counters
-            .fetched_bytes
-            .fetch_add(size, Ordering::Relaxed);
         if corrupt {
             return Err(PieceError::Corrupt);
         }

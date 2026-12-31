@@ -1,0 +1,200 @@
+#![allow(clippy::needless_return)]
+
+//! What a web seed task leaves behind when it ends, and what it says about why.
+//!
+//! The task under test is started by the test (`run_web_seed`), on a torrent that has no web
+//! seeds of its own, so that it is the only one and the test sees when it ends.
+
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use librqbit_core::lengths::ValidPieceIndex;
+use librqbit_protocol_test_support::{
+    fixtures::TorrentFixture,
+    web_seed::{WebSeedFault, WebSeedServer},
+};
+use tempfile::TempDir;
+use tokio::time::timeout;
+
+use super::{FetchError, WebSeedExit, web_seed_address};
+use crate::{
+    AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions, WebSeedOptions,
+    piece_tracker::{AcquireRequest, AcquireResult},
+    torrent_state::live::{TorrentStateLive, TorrentStateLocked},
+};
+
+const DEADLINE: Duration = Duration::from_secs(30);
+const PIECE: usize = 16384;
+
+struct Setup {
+    _dir: TempDir,
+    _session: Arc<Session>,
+    _handle: Arc<ManagedTorrent>,
+    live: Arc<TorrentStateLive>,
+    server: WebSeedServer,
+}
+
+/// A torrent of 4 pieces that has no web seeds, and a server that has its file.
+async fn setup(options: WebSeedOptions) -> Result<Setup> {
+    let fixture = TorrentFixture::single_file("exits.bin", 61, 4 * PIECE, PIECE)?;
+    let server = WebSeedServer::single_file(&fixture, &[]).await?;
+    let dir = TempDir::new()?;
+    let session = Session::new_with_opts(
+        dir.path().to_owned(),
+        SessionOptions {
+            dht: None,
+            persistence: None,
+            listen: None,
+            disable_trackers: true,
+            disable_local_service_discovery: true,
+            web_seed: options,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let handle = session
+        .add_torrent(
+            AddTorrent::from_bytes(fixture.metainfo.clone()),
+            Some(AddTorrentOptions {
+                disable_trackers: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("the torrent was not added")?;
+    let live = handle
+        .live_wait_initializing(DEADLINE)
+        .await
+        .context("the torrent did not become live")?;
+    return Ok(Setup {
+        _dir: dir,
+        _session: session,
+        _handle: handle,
+        live,
+        server,
+    });
+}
+
+fn pieces(live: &TorrentStateLive) -> Vec<ValidPieceIndex> {
+    return (0..4)
+        .map(|piece| live.lengths.validate_piece_index(piece).unwrap())
+        .collect();
+}
+
+/// How many pieces the made-up address has reserved.
+fn reserved_by(live: &TorrentStateLive, addr: SocketAddr) -> Result<usize> {
+    let guard = live.lock_read("test: reserved_by");
+    let tracker = guard.get_pieces()?;
+    return Ok(pieces(live)
+        .into_iter()
+        .filter(|piece| {
+            tracker
+                .get_inflight(*piece)
+                .is_some_and(|inflight| inflight.peer == addr)
+        })
+        .count());
+}
+
+/// Someone else asks for a piece, as a peer does: gets one if there is one that nobody has.
+fn another_peer_reserves_a_piece(live: &TorrentStateLive) -> Result<ValidPieceIndex> {
+    let mut guard = live.lock_write("test: another peer");
+    let TorrentStateLocked {
+        pieces,
+        file_priorities,
+        ..
+    } = &mut **guard;
+    let result = pieces
+        .as_mut()
+        .context("no piece tracker")?
+        .acquire_piece(AcquireRequest {
+            peer: "127.0.0.9:6881".parse()?,
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities,
+            file_infos: &live.metadata.file_infos,
+            peer_has_piece: |_| true,
+            can_steal: |_| false,
+        });
+    match result {
+        AcquireResult::Reserved(piece) => return Ok(piece),
+        other => anyhow::bail!("no piece was reserved: {other:?}"),
+    }
+}
+
+/// The task is cancelled (as it is when the torrent is stopped) while it waits for the answer
+/// to a piece: the piece is given back at once, not held for a task that is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_web_seed_gives_back_the_piece_it_was_getting() -> Result<()> {
+    let setup = setup(WebSeedOptions::default()).await?;
+    let hold = setup.server.hold_responses();
+    let url: url::Url = setup.server.base_url(&[]).parse()?;
+    let addr = web_seed_address(0);
+
+    let live = setup.live.clone();
+    let task = tokio::spawn(async move { live.run_web_seed(url, 0).await });
+    // The request is at the server, so the piece is reserved and the task waits for the answer.
+    timeout(DEADLINE, setup.server.wait_for_requests(1)).await??;
+    ensure!(reserved_by(&setup.live, addr)? == 1);
+
+    task.abort();
+    ensure!(task.await.unwrap_err().is_cancelled());
+    ensure!(
+        reserved_by(&setup.live, addr)? == 0,
+        "the cancelled task still has a piece reserved"
+    );
+    // And it can be had: the piece went back to the queue, not to nowhere.
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        got.push(another_peer_reserves_a_piece(&setup.live)?.get());
+    }
+    got.sort_unstable();
+    ensure!(got == [0, 1, 2, 3], "{got:?}");
+    drop(hold);
+    return Ok(());
+}
+
+/// A server that has to be dropped: the task ends with the reason, as a value, and has nothing
+/// reserved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_web_seed_says_why_and_has_nothing_reserved() -> Result<()> {
+    let setup = setup(WebSeedOptions::default()).await?;
+    setup.server.set_fault(WebSeedFault::IgnoreRange);
+    let url = setup.server.base_url(&[]);
+
+    let exit = timeout(DEADLINE, setup.live.run_web_seed(url.parse()?, 0)).await??;
+    ensure!(
+        matches!(exit, WebSeedExit::Dropped(FetchError::RangeIgnored)),
+        "{exit:?}"
+    );
+    ensure!(exit.to_string().starts_with("not using web seed again"));
+    ensure!(setup.server.request_count() == 1);
+    ensure!(reserved_by(&setup.live, web_seed_address(0))? == 0);
+    return Ok(());
+}
+
+/// A server whose pieces fail their check is banned after as many as the option says, and the
+/// task says how many that was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_banned_web_seed_says_how_many_pieces_failed_and_has_nothing_reserved() -> Result<()> {
+    let setup = setup(WebSeedOptions {
+        max_strikes: 2,
+        ..Default::default()
+    })
+    .await?;
+    setup.server.set_fault(WebSeedFault::WrongBytes);
+    let url = setup.server.base_url(&[]);
+
+    let exit = timeout(DEADLINE, setup.live.run_web_seed(url.parse()?, 0)).await??;
+    ensure!(
+        matches!(exit, WebSeedExit::Banned { strikes: 2 }),
+        "{exit:?}"
+    );
+    ensure!(
+        exit.to_string()
+            .contains("2 of its pieces failed their check")
+    );
+    ensure!(setup.server.request_count() == 2);
+    ensure!(reserved_by(&setup.live, web_seed_address(0))? == 0);
+    return Ok(());
+}

@@ -127,12 +127,28 @@ pub(super) fn write_to_disk(
     piece: &Piece<ByteBuf<'_>>,
     chunk_info: &ChunkInfo,
 ) -> anyhow::Result<WriteOutcome> {
+    write_to_disk_counting(state, addr, counters, piece, chunk_info, || {})
+}
+
+/// [`write_to_disk`], which calls `on_ours` once it is known that the chunk is wanted (the piece
+/// is `addr`'s) and before anything is written. This is the place to count the bytes of a chunk
+/// that is accepted and only of those: counted after the write, they would trail the
+/// completion of the torrent that the write of the last chunk can cause.
+pub(super) fn write_to_disk_counting(
+    state: &TorrentStateLive,
+    addr: PeerHandle,
+    counters: &AtomicPeerCounters,
+    piece: &Piece<ByteBuf<'_>>,
+    chunk_info: &ChunkInfo,
+    on_ours: impl FnOnce(),
+) -> anyhow::Result<WriteOutcome> {
     let index = piece.index;
 
     let ppl_guard = match lock_piece_for_write(state, addr, piece, chunk_info)? {
         ControlFlow::Continue(guard) => guard,
         ControlFlow::Break(()) => return Ok(WriteOutcome::NotOurs),
     };
+    on_ours();
 
     // While we hold per piece lock, noone can steal it.
     // So we can proceed writing knowing that the piece is ours now and will still be by the time
