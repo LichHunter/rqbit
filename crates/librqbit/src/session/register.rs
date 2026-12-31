@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     net::SocketAddr,
     ops::ControlFlow,
-    path::{Component, Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, atomic::Ordering},
 };
 
@@ -10,7 +10,7 @@ use anyhow::{Context, bail};
 use arc_swap::ArcSwapOption;
 use dht::Id20;
 use futures::StreamExt;
-use librqbit_core::info_hash::InfoHashes;
+use librqbit_core::{info_hash::InfoHashes, path_safety::folder_path};
 use parking_lot::RwLock;
 use tokio::sync::Notify;
 use tracing::{debug, debug_span, info, trace, warn};
@@ -143,6 +143,14 @@ fn select_only_files(
         only_files_regex,
         list_only,
     )
+}
+
+/// The folder a torrent is put in, from the name of the torrent (or of its magnet link, or
+/// of its longest file). The name comes from whoever made the torrent: it is held to the same
+/// rules as the names of the files, so it can't leave the download folder, or be a name that
+/// the platform can't create.
+pub(crate) fn folder_for_name(name: &str) -> anyhow::Result<PathBuf> {
+    folder_path(name, cfg!(windows)).context("path traversal in torrent name detected")
 }
 
 impl Session {
@@ -460,24 +468,13 @@ impl Session {
             return Ok(None);
         }
 
-        fn check_valid(pb: &Path) -> anyhow::Result<()> {
-            if pb.components().any(|x| !matches!(x, Component::Normal(_))) {
-                bail!("path traversal in torrent name detected")
-            }
-            Ok(())
-        }
-
         if let Some(name) = metadata.name.as_deref()
             && !name.is_empty()
         {
-            let pb = PathBuf::from(name);
-            check_valid(&pb)?;
-            return Ok(Some(pb));
+            return Ok(Some(folder_for_name(name)?));
         };
         if let Some(name) = magnet_name {
-            let pb = PathBuf::from(name);
-            check_valid(&pb)?;
-            return Ok(Some(pb));
+            return Ok(Some(folder_for_name(name)?));
         }
         // Let the subfolder name be the longest filename
         let longest = files
@@ -487,7 +484,7 @@ impl Session {
             .0
             .file_stem()
             .context("can't determine longest filename")?;
-        Ok::<_, anyhow::Error>(Some(PathBuf::from(longest)))
+        Ok::<_, anyhow::Error>(Some(folder_for_name(&longest.to_string_lossy())?))
     }
 
     async fn next_torrent_id(&self, preferred_id: Option<usize>) -> anyhow::Result<TorrentId> {
@@ -730,7 +727,30 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::union_file_selection;
+    use std::path::PathBuf;
+
+    use super::{folder_for_name, union_file_selection};
+
+    #[test]
+    fn the_folder_of_a_torrent_is_below_the_download_folder() {
+        assert_eq!(folder_for_name("Album").unwrap(), PathBuf::from("Album"));
+        assert_eq!(
+            folder_for_name("a/b").unwrap(),
+            PathBuf::from("a").join("b")
+        );
+        // Not a name on Windows, one everywhere else.
+        if !cfg!(windows) {
+            assert_eq!(folder_for_name("a:b").unwrap(), PathBuf::from("a:b"));
+            assert_eq!(folder_for_name("CON").unwrap(), PathBuf::from("CON"));
+        }
+        for bad in ["..", ".", "../x", "a/..", "/etc", "a//b", "./a", "a\0b", ""] {
+            let error = folder_for_name(bad).expect_err(bad);
+            assert!(
+                format!("{error:#}").contains("path traversal in torrent name detected"),
+                "{bad:?}: {error:#}"
+            );
+        }
+    }
 
     #[test]
     fn duplicate_file_selection_is_a_union() {

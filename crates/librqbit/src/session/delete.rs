@@ -11,7 +11,7 @@ use crate::{
     torrent_state::{ManagedTorrentHandle, ManagedTorrentState},
 };
 
-fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {
+pub(crate) fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {
     let mut all_dirs = HashSet::new();
     for (id, fi) in infos.iter().enumerate() {
         if fi.attrs.padding {

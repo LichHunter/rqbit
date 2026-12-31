@@ -2,7 +2,7 @@
 
 mod add;
 mod construct;
-mod delete;
+pub(crate) mod delete;
 mod dht_nodes;
 mod listener;
 mod magnet;

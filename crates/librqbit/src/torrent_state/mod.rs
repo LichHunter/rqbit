@@ -203,6 +203,9 @@ impl TorrentMetadata {
             (None, Some(v2)) => v2_file_infos(v2)?,
             (None, None) => bail!("the torrent has neither v1 nor v2 metadata"),
         };
+        // The one place all file names of a torrent come through: from here on, everything
+        // that joins one to the output folder can rely on it staying below it.
+        crate::file_info::check_file_names(&file_infos, cfg!(windows))?;
         let name = match (&v1, &v2) {
             (Some(info), _) => info.name().map(|n| n.into_owned()),
             (None, Some(v2)) => Some(v2.name.clone()).filter(|n| !n.is_empty()),
@@ -375,6 +378,9 @@ fn v2_file_infos(v2: &ValidatedTorrentMetaV2Info) -> anyhow::Result<(Lengths, Fi
         .collect::<FileInfos>();
     return Ok((lengths, file_infos));
 }
+
+#[cfg(test)]
+mod names_tests;
 
 /// Common information about torrent shared among all possible states.
 ///
