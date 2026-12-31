@@ -10,6 +10,7 @@ mod options;
 mod peers;
 mod register;
 pub(crate) mod torrent_file;
+pub(crate) mod web_seed_http;
 
 #[cfg(test)]
 mod listener_tests;
@@ -58,6 +59,7 @@ pub use options::{
 };
 #[cfg(test)]
 pub(crate) use torrent_file::torrent_from_bytes;
+pub(crate) use web_seed_http::WebSeedHttp;
 
 pub type TorrentId = usize;
 
@@ -96,7 +98,7 @@ pub struct Session {
     // Resolver for hostnames in magnet `x.pe`; None means the OS resolver (no bind device).
     peer_dns_resolver: Option<TrackerDnsResolver>,
     reqwest_client: reqwest::Client,
-    web_seed_client: reqwest::Client,
+    web_seed_http: WebSeedHttp,
     tracker_client: TrackerClient,
     tracker_external_addresses: RwLock<Vec<TrackerExternalAddress>>,
     local_addresses: LocalAddressTracker,
@@ -210,9 +212,21 @@ impl Session {
         );
     }
 
-    /// The HTTP client for web seeds.
+    /// The HTTP client for web seeds, which checks every URL against the address policy
+    /// ([`SessionOptions::allow_local_web_seeds`]).
+    #[allow(
+        dead_code,
+        reason = "the web seed worker calls it once it moves off web_seed_client"
+    )]
+    pub(crate) fn web_seed_http(&self) -> &WebSeedHttp {
+        &self.web_seed_http
+    }
+
+    /// The bare client of [`Self::web_seed_http`]: it has the redirect and resolver rules, but
+    /// not the check of the URL of a request. For the callers that have not moved to
+    /// `web_seed_http().get(url)`; remove with the last of them.
     pub(crate) fn web_seed_client(&self) -> &reqwest::Client {
-        &self.web_seed_client
+        self.web_seed_http.client()
     }
 
     pub(crate) fn rs(&self) -> Option<tracing::Id> {

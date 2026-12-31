@@ -293,6 +293,17 @@ pub struct SessionOptions {
     pub tracker_bind_addresses: Vec<IpAddr>,
     pub tracker_dns_resolver: Option<TrackerDnsResolver>,
 
+    /// Turns off the address policy of web seeds (BEP 19), which an untrusted `.torrent` could
+    /// otherwise use to make this client send HTTP requests to services that only it can reach.
+    ///
+    /// By default web seeds may not be on loopback, link-local (such as the cloud metadata
+    /// address), unspecified, multicast, broadcast or reserved addresses, whether the URL says
+    /// so or a host name or a redirect leads there. Web seeds on a private network (RFC 1918,
+    /// CGNAT, unique local) are allowed, but without a query string, and a web seed on a public
+    /// address can not redirect to one. Set to `true` to allow all of it, for tests, or a web
+    /// seed that you run on this machine. The limits on redirects stay.
+    pub allow_local_web_seeds: bool,
+
     /// Override the client name and version used in User-Agent headers and
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
@@ -327,6 +338,7 @@ impl Default for SessionOptions {
             ipv4_only: false,
             tracker_bind_addresses: Vec::new(),
             tracker_dns_resolver: None,
+            allow_local_web_seeds: false,
             client_name_and_version: None,
         }
     }

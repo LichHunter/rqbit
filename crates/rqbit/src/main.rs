@@ -217,6 +217,14 @@ struct Opts {
     #[arg(long = "ipv4-only", env = "RQBIT_IPV4_ONLY")]
     ipv4_only: bool,
 
+    /// Allow web seeds (BEP 19) on this machine and on local addresses: loopback, link-local,
+    /// and the rules of the private networks (no query string, no redirect to them from a
+    /// public address). By default web seeds on loopback, link-local, unspecified, multicast
+    /// and reserved addresses are refused, so that a torrent can't make rqbit send requests to
+    /// services that only it can reach.
+    #[arg(long = "allow-local-web-seeds", env = "RQBIT_ALLOW_LOCAL_WEB_SEEDS")]
+    allow_local_web_seeds: bool,
+
     #[command(subcommand)]
     subcommand: SubCommand,
 
@@ -736,6 +744,7 @@ fn session_options(
         peer_limit: opts.peer_limit,
         runtime_worker_threads: Some(opts.max_blocking_threads as usize),
         ipv4_only: opts.ipv4_only,
+        allow_local_web_seeds: opts.allow_local_web_seeds,
         client_name_and_version: None,
         choke: Default::default(),
     }

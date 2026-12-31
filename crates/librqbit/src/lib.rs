@@ -73,6 +73,7 @@ mod session;
 mod session_persistence;
 pub mod session_stats;
 pub mod spawn_utils;
+mod url_policy;
 
 pub mod storage;
 mod stream_connect;

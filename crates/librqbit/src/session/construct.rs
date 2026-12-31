@@ -16,6 +16,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{Instrument, debug_span, error, info, warn};
 use tracker_comms::{TrackerClient, TrackerDnsResolver, TrackerRoute, UdpTrackerClient};
 
+use super::web_seed_http::{WebSeedHttp, proxy_hosts};
 use super::{Session, SessionOptions, SessionPersistenceConfig, TorrentId};
 use crate::{
     bitv_factory::{BitVFactory, NonPersistentBitVFactory},
@@ -29,6 +30,7 @@ use crate::{
     session_stats::SessionStats,
     spawn_utils::BlockingSpawner,
     stream_connect::{SocksProxyConfig, StreamConnector, StreamConnectorArgs},
+    url_policy::AddressPolicy,
 };
 
 const DEFAULT_BLOCKING_THREADS_IF_NOT_SET: usize = 8;
@@ -196,6 +198,7 @@ struct HttpClientFactory {
     bind_device_name: Option<String>,
     resolver: TrackerDnsResolver,
     user_agent: String,
+    allow_local_web_seeds: bool,
 }
 
 impl HttpClientFactory {
@@ -214,6 +217,7 @@ impl HttpClientFactory {
             bind_device_name: opts.bind_device_name.clone(),
             resolver,
             user_agent: user_agent.to_owned(),
+            allow_local_web_seeds: opts.allow_local_web_seeds,
         })
     }
 
@@ -223,30 +227,29 @@ impl HttpClientFactory {
             .context("error building HTTP(S) client")
     }
 
-    /// The client for web seeds (BEP 19): the same proxy, device and resolver, and redirects
-    /// that are followed a few times and never from https down to http.
-    fn build_web_seed_client(&self) -> anyhow::Result<reqwest::Client> {
-        const MAX_REDIRECTS: usize = 5;
-        self.builder(None)?
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= MAX_REDIRECTS {
-                    return attempt.error("too many redirects");
-                }
-                let downgrade = attempt
-                    .previous()
-                    .last()
-                    .is_some_and(|from| from.scheme() == "https")
-                    && attempt.url().scheme() != "https";
-                if downgrade {
-                    return attempt.error("redirect from https to http");
-                }
-                attempt.follow()
-            }))
-            .build()
-            .context("error building the web seed HTTP(S) client")
+    /// The client for web seeds (BEP 19): the same proxy, device and resolver as the others,
+    /// under the address policy (`allow_local_web_seeds`) and the redirect rules of
+    /// [`crate::url_policy`].
+    fn build_web_seed_http(&self) -> anyhow::Result<WebSeedHttp> {
+        WebSeedHttp::build(
+            self.builder_without_resolver(None)?,
+            Arc::new(self.resolver.clone()),
+            proxy_hosts(self.proxy_url.as_deref(), |name| std::env::var(name).ok()),
+            AddressPolicy::new(self.allow_local_web_seeds),
+        )
+        .context("error building the web seed HTTP(S) client")
     }
 
     fn builder(&self, source: Option<IpAddr>) -> anyhow::Result<reqwest::ClientBuilder> {
+        Ok(self
+            .builder_without_resolver(source)?
+            .dns_resolver(Arc::new(self.resolver.clone())))
+    }
+
+    fn builder_without_resolver(
+        &self,
+        source: Option<IpAddr>,
+    ) -> anyhow::Result<reqwest::ClientBuilder> {
         let builder = if let Some(proxy_url) = self.proxy_url.as_ref() {
             let proxy =
                 reqwest::Proxy::all(proxy_url).context("error creating socks5 proxy for HTTP")?;
@@ -261,7 +264,6 @@ impl HttpClientFactory {
             builder
         };
 
-        let builder = builder.dns_resolver(Arc::new(self.resolver.clone()));
         let builder = if let Some(source) = source {
             builder.local_address(source)
         } else {
@@ -480,7 +482,7 @@ impl Session {
             listen_addr: network.listen.as_ref().map(|l| l.addr),
             default_storage_factory: opts.default_storage_factory,
             reqwest_client,
-            web_seed_client: http.build_web_seed_client()?,
+            web_seed_http: http.build_web_seed_http()?,
             connector: stream_connector,
             peer_dns_resolver,
             root_span: opts.root_span,
