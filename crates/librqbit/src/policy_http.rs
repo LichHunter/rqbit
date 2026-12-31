@@ -64,8 +64,9 @@ use reqwest::{
 use tracing::debug;
 use url::Url;
 
-use crate::url_policy::{
-    AddressPolicy, FilteringResolver, Reach, Target, UrlBlocked, check_redirect,
+use crate::{
+    url_policy::{AddressPolicy, FilteringResolver, Reach, Target, UrlBlocked, check_redirect},
+    url_redact::redacted_url,
 };
 
 /// Why a request failed.
@@ -110,6 +111,23 @@ impl PolicyHttpError {
         self.blocked().is_some_and(UrlBlocked::is_permanent)
     }
 
+    /// The error with the URL of the request as [`redacted_url`] writes it (no query string, no
+    /// userinfo), for callers whose URL may hold a secret in its query but whose messages should
+    /// still say where the request went. The URL of a `reqwest::Error` is the one of the hop that
+    /// failed, which can be a redirect's target.
+    pub(crate) fn redacted(self) -> Self {
+        match self {
+            Self::Request(error) => {
+                let redacted = error.url().map(redacted_url);
+                Self::Request(match redacted {
+                    Some(url) => error.with_url(url),
+                    None => error,
+                })
+            }
+            blocked => blocked,
+        }
+    }
+
     /// The error without the URL of the request, for callers whose URL holds a secret (a
     /// tracker's passkey).
     pub(crate) fn without_url(self) -> Self {
@@ -118,6 +136,22 @@ impl PolicyHttpError {
             blocked => blocked,
         }
     }
+}
+
+/// Told about the requests that [`PolicyHttp::send_logged`] makes, one call per HTTP request
+/// (each hop of a redirect is one), so that whoever counts them counts what left the process.
+pub(crate) trait RequestLog: Send + Sync {
+    /// A request is about to be sent. A URL that the policy refused first is not told about.
+    fn started(&self);
+    /// The request that was told about was refused after all, before any connection was made
+    /// (by the resolver of the client): it was not sent.
+    fn refused(&self);
+}
+
+/// Nobody counts.
+impl RequestLog for () {
+    fn started(&self) {}
+    fn refused(&self) {}
 }
 
 /// An HTTP client under the address policy: all requests whose URL a remote party chose go
@@ -179,6 +213,18 @@ impl PolicyHttp {
         url: &Url,
         prepare: impl Fn(RequestBuilder) -> RequestBuilder,
     ) -> Result<Response, PolicyHttpError> {
+        self.send_logged(url, prepare, &()).await
+    }
+
+    /// As [`Self::send`], and tells `log` about every request of it: see [`RequestLog`]. The
+    /// count is complete on every outcome, a failure and a cancelled future included (it is told
+    /// as it goes, not at the end).
+    pub(crate) async fn send_logged(
+        &self,
+        url: &Url,
+        prepare: impl Fn(RequestBuilder) -> RequestBuilder,
+        log: &dyn RequestLog,
+    ) -> Result<Response, PolicyHttpError> {
         let mut visited: Vec<Url> = Vec::new();
         let mut current = url.clone();
         let mut from: Option<Reach> = None;
@@ -188,7 +234,19 @@ impl PolicyHttp {
                 Reach::Global => &self.strict,
                 Reach::LocalNetwork { .. } => &self.normal,
             };
-            let response = prepare(client.get(current.clone())).send().await?;
+            // Told before it is sent, so that a request that waits for its answer is counted.
+            log.started();
+            let response = match prepare(client.get(current.clone())).send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    if UrlBlocked::in_chain(&error).is_some() {
+                        // The resolver of the client refused the address (a name that moved):
+                        // there was no connection, so there was no request.
+                        log.refused();
+                    }
+                    return Err(error.into());
+                }
+            };
             let Some(next) = redirect_target(&response, &current) else {
                 return Ok(response);
             };

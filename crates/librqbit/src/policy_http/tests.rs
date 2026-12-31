@@ -547,6 +547,36 @@ async fn a_name_that_moves_to_loopback_after_it_was_judged_public_is_not_connect
 }
 
 #[tokio::test]
+async fn a_failed_request_can_keep_its_url_without_the_query_string() {
+    let closed = {
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let client = http(AddressPolicy::tracker(), FakeResolver::new());
+    let error = get(
+        &client,
+        &format!("http://127.0.0.1:{closed}/announce?passkey=secret#frag"),
+    )
+    .await
+    .unwrap_err()
+    .redacted();
+    assert!(matches!(error, PolicyHttpError::Request(_)));
+    for text in [error.to_string(), format!("{error:?}")] {
+        assert!(!text.contains("secret") && !text.contains("frag"), "{text}");
+        assert!(text.contains("/announce"), "{text}");
+    }
+    // An error that has no URL stays as it is, and so does a refusal.
+    let bare = error.without_url().redacted();
+    assert!(matches!(bare, PolicyHttpError::Request(_)));
+    assert!(!bare.to_string().contains("127.0.0.1"), "{bare}");
+    let refused = PolicyHttpError::from(UrlBlocked::HttpsDowngrade).redacted();
+    assert!(matches!(
+        refused,
+        PolicyHttpError::Blocked(UrlBlocked::HttpsDowngrade)
+    ));
+}
+
+#[tokio::test]
 async fn a_failed_request_is_not_a_policy_error_and_hides_the_url() {
     let closed = {
         let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();

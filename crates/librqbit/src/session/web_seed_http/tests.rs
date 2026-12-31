@@ -29,6 +29,7 @@ use url::Url;
 use super::{WebSeedHttp, WebSeedHttpError, proxy_hosts};
 use crate::{
     Session, SessionOptions,
+    policy_http::RequestLog,
     url_policy::{
         AddressClass, AddressPolicy, BlockReason, MAX_REDIRECTS, UrlBlocked, tests::FakeResolver,
     },
@@ -85,7 +86,7 @@ const RANGE_END: u64 = 20;
 const RANGE_HEADER: &str = "bytes=10-19";
 
 async fn send(http: &WebSeedHttp, url: &str) -> Result<reqwest::Response, WebSeedHttpError> {
-    http.send_range(&Url::parse(url).unwrap(), RANGE_START..RANGE_END)
+    http.send_range(&Url::parse(url).unwrap(), RANGE_START..RANGE_END, &())
         .await
 }
 
@@ -1621,4 +1622,326 @@ async fn a_session_with_a_proxy_on_localhost_still_reaches_web_seeds_through_it(
     // Literals on this machine are refused before the proxy is asked.
     assert!(send(http, "http://127.0.0.1:8080/a.bin").await.is_err());
     assert_eq!(proxy.destinations.lock().len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// the count of requests that were sent: each hop is one, a hop refused before it is sent is none
+// ---------------------------------------------------------------------------------------------
+
+/// A [`RequestLog`] that keeps what it was told.
+#[derive(Default)]
+struct Tally {
+    started: AtomicUsize,
+    refused: AtomicUsize,
+}
+
+impl RequestLog for Tally {
+    fn started(&self) {
+        self.started.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn refused(&self) {
+        self.refused.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Tally {
+    /// The requests that were sent, by the count of whoever is told.
+    fn sent(&self) -> usize {
+        self.started.load(Ordering::SeqCst) - self.refused.load(Ordering::SeqCst)
+    }
+}
+
+/// `send`, with the requests counted. The count is checked against the server's own, which is the
+/// truth: what reached it.
+async fn counted(
+    http: &WebSeedHttp,
+    url: &str,
+    server: &WebSeedServer,
+) -> (Result<reqwest::Response, WebSeedHttpError>, usize) {
+    let tally = Tally::default();
+    let result = http
+        .send_range(&Url::parse(url).unwrap(), RANGE_START..RANGE_END, &tally)
+        .await;
+    assert_eq!(
+        tally.sent(),
+        server.request_count(),
+        "the count is not what the server saw"
+    );
+    (result, tally.sent())
+}
+
+#[tokio::test]
+async fn a_request_with_no_redirect_is_one_request() {
+    let server = server_at(LOOPBACK, 0).await;
+    let http = client(global_loopback());
+    let (result, sent) = counted(&http, &server.file_url(&["a.bin"]), &server).await;
+    assert_eq!(result.unwrap().status(), 206);
+    assert_eq!(sent, 1);
+}
+
+#[tokio::test]
+async fn every_hop_of_a_chain_that_succeeds_is_a_request() {
+    // a.bin -> /0 -> /1, which is the file: three requests.
+    let server = server_at(LOOPBACK, 2).await;
+    server.set_path_fault(&["a.bin"], WebSeedFault::Redirect("/0".to_owned()));
+    server.set_path_fault(&["0"], WebSeedFault::Redirect("/1".to_owned()));
+    let http = client(global_loopback());
+    let (result, sent) = counted(&http, &server.file_url(&["a.bin"]), &server).await;
+    assert_eq!(result.unwrap().status(), 206);
+    assert_eq!(sent, 3);
+}
+
+#[tokio::test]
+async fn a_redirect_that_the_policy_refuses_costs_the_request_that_was_sent_and_not_the_refused_hop()
+ {
+    let server = server_at(LOOPBACK, 1).await;
+    let http = client(global_loopback());
+    let port = server.socket_addr().port();
+    for location in [
+        format!("http://127.0.0.2:{port}/0"),
+        "http://169.254.169.254/latest/meta-data/".to_owned(),
+        format!("http://localhost:{port}/0"),
+        "http://10.255.255.1:9/0".to_owned(),
+        "ftp://127.0.0.1/0".to_owned(),
+    ] {
+        server.clear_requests();
+        server.set_path_fault(&["a.bin"], WebSeedFault::Redirect(location.clone()));
+        let (result, sent) = counted(&http, &server.file_url(&["a.bin"]), &server).await;
+        let error = result.unwrap_err();
+        assert!(matches!(error, WebSeedHttpError::Blocked(_)), "{location}");
+        assert_eq!(
+            sent, 1,
+            "{location}: one request went out, the redirect did not"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_chain_that_is_refused_at_its_third_hop_is_two_requests() {
+    // a.bin -> /0 -> a blocked address.
+    let server = server_at(LOOPBACK, 1).await;
+    server.set_path_fault(&["a.bin"], WebSeedFault::Redirect("/0".to_owned()));
+    server.set_path_fault(
+        &["0"],
+        WebSeedFault::Redirect("http://169.254.169.254/latest/meta-data/".to_owned()),
+    );
+    let http = client(global_loopback());
+    let (result, sent) = counted(&http, &server.file_url(&["a.bin"]), &server).await;
+    assert!(matches!(
+        blocked(&result.unwrap_err()),
+        UrlBlocked::Address { .. }
+    ));
+    assert_eq!(sent, 2);
+}
+
+#[tokio::test]
+async fn loops_and_long_chains_count_the_requests_that_were_sent() {
+    let http = client(global_loopback());
+
+    // A file that redirects to itself: the second hop is the same place.
+    let server = server_at(LOOPBACK, 0).await;
+    server.set_path_fault(&["a.bin"], WebSeedFault::Redirect("/a.bin".to_owned()));
+    let (result, sent) = counted(&http, &server.file_url(&["a.bin"]), &server).await;
+    assert!(matches!(
+        blocked(&result.unwrap_err()),
+        UrlBlocked::RedirectLoop { .. }
+    ));
+    assert_eq!(sent, 1);
+
+    // Two that redirect to each other.
+    let server = server_at(LOOPBACK, 2).await;
+    server.set_path_fault(&["0"], WebSeedFault::Redirect("/1".to_owned()));
+    server.set_path_fault(&["1"], WebSeedFault::Redirect("/0".to_owned()));
+    let (result, sent) = counted(&http, &server.file_url(&["0"]), &server).await;
+    assert!(matches!(
+        blocked(&result.unwrap_err()),
+        UrlBlocked::RedirectLoop { .. }
+    ));
+    assert_eq!(sent, 2);
+
+    // Six redirects: the first six URLs were asked for, the seventh was not.
+    let server = server_at(LOOPBACK, MAX_REDIRECTS + 3).await;
+    for n in 0..=MAX_REDIRECTS {
+        server.set_path_fault(
+            &[&n.to_string()],
+            WebSeedFault::Redirect(format!("/{}", n + 1)),
+        );
+    }
+    let (result, sent) = counted(&http, &server.file_url(&["0"]), &server).await;
+    assert_eq!(blocked(&result.unwrap_err()), UrlBlocked::TooManyRedirects);
+    assert_eq!(sent, MAX_REDIRECTS + 1);
+}
+
+#[tokio::test]
+async fn a_url_that_is_refused_before_anything_is_sent_is_no_request() {
+    let server = server_at(LOOPBACK, 0).await;
+    // A query string on the local network, and a blocked address.
+    let http = client(local_loopback());
+    let (result, sent) = counted(
+        &http,
+        &format!("{}?token=1", server.file_url(&["a.bin"])),
+        &server,
+    )
+    .await;
+    assert!(matches!(
+        blocked(&result.unwrap_err()),
+        UrlBlocked::QueryOnLocalNetwork { .. }
+    ));
+    assert_eq!(sent, 0);
+    let http = client(AddressPolicy::enforcing());
+    let (result, sent) = counted(&http, &server.file_url(&["a.bin"]), &server).await;
+    assert!(matches!(
+        blocked(&result.unwrap_err()),
+        UrlBlocked::Address { .. }
+    ));
+    assert_eq!(sent, 0);
+}
+
+#[tokio::test]
+async fn a_hop_that_the_resolver_of_the_connection_refuses_is_no_request() {
+    // The name is judged public, and moves to the local network before the connection is made:
+    // the connection is refused by the resolver of the client, and nothing is sent to it.
+    let origin = server_at(LOOPBACK_2, 0).await;
+    let local = RawServer::start(LOOPBACK, &[]).await;
+    let resolver = FakeResolver::new();
+    resolver.answer("origin.test", &["127.0.0.2"]);
+    resolver.answer("rebind.test", &["127.0.0.2"]);
+    resolver.answer("rebind.test", &["127.0.0.1"]);
+    let policy = AddressPolicy::enforcing()
+        .with_class(ip(LOOPBACK), AddressClass::LocalNetwork)
+        .with_class(ip(LOOPBACK_2), AddressClass::Global);
+    let http = client_with(policy, resolver);
+    origin.set_path_fault(
+        &["a.bin"],
+        WebSeedFault::Redirect(local.url("rebind.test", "/x")),
+    );
+    let (result, sent) = counted(
+        &http,
+        &format!("http://origin.test:{}/a.bin", origin.socket_addr().port()),
+        &origin,
+    )
+    .await;
+    assert!(matches!(
+        blocked(&result.unwrap_err()),
+        UrlBlocked::LocalNetworkNotAllowed { .. }
+    ));
+    assert_eq!(sent, 1);
+    assert_eq!(local.connections.lock().len(), 0);
+}
+
+#[tokio::test]
+async fn a_request_that_waits_for_its_answer_is_counted_and_so_is_one_that_is_cut_off() {
+    let server = server_at(LOOPBACK, 0).await;
+    let hold = server.hold_responses();
+    let http = client(global_loopback());
+    let tally = Tally::default();
+    let url = Url::parse(&server.file_url(&["a.bin"])).unwrap();
+    tokio::select! {
+        _ = http.send_range(&url, RANGE_START..RANGE_END, &tally) => {
+            panic!("the answer is held")
+        }
+        waited = server.wait_for_requests(1) => waited.unwrap(),
+    }
+    // The request is at the server, and the future that made it is dropped: it was counted
+    // before it was sent, so that it is not lost.
+    assert_eq!(tally.sent(), 1);
+    drop(hold);
+}
+
+#[tokio::test]
+async fn the_errors_of_a_web_seed_request_do_not_have_the_query_string() {
+    // A connection that fails: reqwest names the URL in its error, with the query.
+    let closed = {
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let http = client(global_loopback());
+    let url = format!("http://127.0.0.1:{closed}/a.bin?token=SECRET#SECRET");
+    let error = send(&http, &url).await.unwrap_err();
+    assert!(matches!(error, WebSeedHttpError::Request(_)));
+    for text in [
+        error.to_string(),
+        format!("{error:?}"),
+        format!("{error:#}"),
+    ] {
+        assert!(!text.contains("SECRET"), "{text}");
+    }
+    // Where the request went is still said.
+    assert!(
+        error.to_string().contains("127.0.0.1") && error.to_string().contains("/a.bin"),
+        "{error}"
+    );
+
+    // The hop that fails is the one of a redirect, with a query string and userinfo of its own.
+    let server = server_at(LOOPBACK, 0).await;
+    server.set_path_fault(
+        &["a.bin"],
+        WebSeedFault::Redirect(format!(
+            "http://user:SECRET@127.0.0.1:{closed}/b.bin?token=SECRET"
+        )),
+    );
+    let error = send(&http, &server.file_url(&["a.bin"])).await.unwrap_err();
+    assert!(matches!(error, WebSeedHttpError::Request(_)));
+    for text in [
+        error.to_string(),
+        format!("{error:?}"),
+        format!("{error:#}"),
+    ] {
+        assert!(!text.contains("SECRET"), "{text}");
+    }
+    assert!(error.to_string().contains("/b.bin"), "{error}");
+}
+
+#[tokio::test]
+async fn the_refusals_do_not_name_a_url_with_a_token() {
+    let server = server_at(LOOPBACK, 1).await;
+    let http = client(global_loopback());
+    let port = server.socket_addr().port();
+    for location in [
+        format!("http://127.0.0.2:{port}/0?token=SECRET"),
+        "http://169.254.169.254/latest/meta-data/?token=SECRET".to_owned(),
+        format!("http://localhost:{port}/0?token=SECRET"),
+        "http://10.255.255.1:9/0?token=SECRET".to_owned(),
+        "ftp://127.0.0.1/0?token=SECRET".to_owned(),
+        "http://user:SECRET@169.254.169.254/".to_owned(),
+    ] {
+        server.set_path_fault(&["a.bin"], WebSeedFault::Redirect(location.clone()));
+        let error = send(&http, &server.file_url(&["a.bin"])).await.unwrap_err();
+        assert!(matches!(error, WebSeedHttpError::Blocked(_)), "{location}");
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(!text.contains("SECRET"), "{location}: {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_with_credentials_is_judged_like_any_other_and_never_shown() {
+    // A `Location` with userinfo to a good address is followed (the server chose it, and
+    // it is not ours to hide from the server); what matters is that it is not printed.
+    let first = server_at(LOOPBACK, 0).await;
+    let second = server_at(LOOPBACK_2, 1).await;
+    first.set_path_fault(
+        &["a.bin"],
+        WebSeedFault::Redirect(format!(
+            "http://user:SECRET@127.0.0.2:{}/0",
+            second.socket_addr().port()
+        )),
+    );
+    let policy = global_loopback().with_class(ip(LOOPBACK_2), AddressClass::Global);
+    let http = client(policy);
+    let tally = Tally::default();
+    let url = Url::parse(&first.file_url(&["a.bin"])).unwrap();
+    let response = http
+        .send_range(&url, RANGE_START..RANGE_END, &tally)
+        .await
+        .unwrap();
+    assert_eq!(tally.sent(), 2);
+    // The URL of the response is the one with the userinfo: callers must not print it, and
+    // the redaction of the URL leaves no trace of it.
+    let shown = crate::url_redact::redact_url(response.url());
+    assert!(
+        !shown.contains("SECRET") && !shown.contains("user"),
+        "{shown}"
+    );
 }

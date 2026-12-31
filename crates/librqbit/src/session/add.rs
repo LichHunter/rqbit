@@ -370,6 +370,49 @@ mod tests {
         );
     }
 
+    /// The `ws` of a magnet link with credentials is not a web seed (the credentials would be a
+    /// secret that stats, messages and logs would have to hide: it is not accepted at all), and
+    /// one with a token in its query is kept, as it is.
+    #[tokio::test]
+    async fn a_magnet_link_has_no_web_seed_with_credentials() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session = Session::new_with_opts(
+            dir.path().to_owned(),
+            crate::SessionOptions {
+                dht: None,
+                persistence: None,
+                listen: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let magnet = format!(
+            "magnet:?xt=urn:btih:00112233445566778899aabbccddeeff00112233&ws={}&ws={}&ws={}",
+            urlencoding::encode("http://user:SECRET@magnet.example/a.bin"),
+            urlencoding::encode("http://magnet.example/a.bin?token=KEPT"),
+            urlencoding::encode("http://:SECRET@magnet.example/b.bin"),
+        );
+        let mut opts = AddTorrentOptions {
+            web_seeds: Some(vec!["http://SECRET@option.example/c.bin".to_owned()]),
+            ..Default::default()
+        };
+        let added = session
+            .add_result_from_magnet(&magnet, &mut opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            added
+                .web_seeds
+                .iter()
+                .map(url::Url::to_string)
+                .collect::<Vec<_>>(),
+            ["http://magnet.example/a.bin?token=KEPT"]
+        );
+    }
+
     #[test]
     fn custom_trackers_that_are_all_listed_add_no_empty_tier() {
         let torrent = torrent_announcing("http://a.example/announce");

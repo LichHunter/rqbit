@@ -76,6 +76,7 @@ pub mod session_stats;
 pub mod spawn_utils;
 mod tracker_gate;
 mod url_policy;
+mod url_redact;
 
 pub mod storage;
 mod stream_connect;

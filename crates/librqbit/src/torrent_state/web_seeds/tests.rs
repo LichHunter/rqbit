@@ -389,6 +389,34 @@ async fn the_stats_of_a_paused_torrent_follow_the_list() -> Result<()> {
     return Ok(());
 }
 
+/// The `id` of a web seed in the stats is its identity: removing the first of two leaves the other
+/// with its id (not a position), and a web seed that is added again, even the one that was
+/// removed, gets an id that was never used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_web_seed_keeps_its_id_when_another_is_removed_and_ids_are_not_reused() -> Result<()> {
+    let setup = setup(false).await?;
+    let handle = &setup.handle;
+    let (first, second) = ("http://one.example/a/", "http://two.example/a/");
+    ensure!(handle.add_web_seed(first).await?);
+    ensure!(handle.add_web_seed(second).await?);
+    let ids = |stats: &[crate::WebSeedStats]| stats.iter().map(|s| s.id).collect::<Vec<_>>();
+    let stats = handle.web_seed_stats();
+    ensure!(ids(&stats) == [0, 1], "{stats:#?}");
+
+    ensure!(handle.remove_web_seed(first).await?);
+    let stats = handle.web_seed_stats();
+    ensure!(urls_of(&stats) == [second], "{stats:#?}");
+    ensure!(ids(&stats) == [1], "the id is not the position: {stats:#?}");
+    ensure!(serde_json::to_value(&stats)?[0]["id"] == 1);
+
+    ensure!(handle.add_web_seed(first).await?);
+    let stats = handle.web_seed_stats();
+    ensure!(urls_of(&stats) == [second, first], "{stats:#?}");
+    ensure!(ids(&stats) == [1, 2], "{stats:#?}");
+    setup.session.stop().await;
+    return Ok(());
+}
+
 /// What a web seed did is gone with it: removed and added again, it has done nothing yet. The
 /// numbers of the one that stays are not touched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

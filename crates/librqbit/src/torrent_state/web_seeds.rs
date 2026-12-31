@@ -145,7 +145,7 @@ impl WebSeeds {
             .enumerate()
             .map(|(index, url)| Entry {
                 id: WebSeedId(index),
-                status: WebSeedStatus::new(&url),
+                status: WebSeedStatus::new(index, &url),
                 url,
                 worker: None,
             })
@@ -228,7 +228,7 @@ impl WebSeeds {
         }
         let id = WebSeedId(list.next_id);
         list.next_id += 1;
-        let status = WebSeedStatus::new(&url);
+        let status = WebSeedStatus::new(id.get(), &url);
         let worker = live.map(|live| live.spawn_web_seed(id, &url, status.clone()));
         list.entries.push(Entry {
             id,

@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::*;
 
 fn status() -> Arc<WebSeedStatus> {
-    return WebSeedStatus::new(&"http://mirror.test/pub/".parse().unwrap());
+    return WebSeedStatus::new(0, &"http://mirror.test/pub/".parse().unwrap());
 }
 
 #[test]
@@ -18,6 +18,7 @@ fn a_new_status_has_done_nothing() {
     assert_eq!(
         stats,
         WebSeedStats {
+            id: 0,
             url: "http://mirror.test/pub/".to_owned(),
             state: WebSeedState::Idle,
             requests: 0,
@@ -28,6 +29,44 @@ fn a_new_status_has_done_nothing() {
             last_error: None,
         }
     );
+}
+
+/// What the HTTP client tells a status: a request that was refused before it was sent takes the
+/// count that it was told about back.
+#[test]
+fn the_status_counts_the_requests_that_the_client_tells_it_of() {
+    let status = status();
+    let log: &dyn RequestLog = status.as_ref();
+    log.started();
+    log.started();
+    log.started();
+    log.refused();
+    assert_eq!(status.snapshot().requests, 2);
+}
+
+/// The URL in the stats has no query string and no fragment, and the entries of web seeds that
+/// differ only there are told apart by their id.
+#[test]
+fn the_url_is_redacted_and_the_id_tells_seeds_with_the_same_redacted_url_apart() {
+    let urls: Vec<Url> = [
+        "https://mirror.test/pub/f.bin?token=SECRET-ONE#frag",
+        "https://mirror.test/pub/f.bin?token=SECRET-TWO",
+    ]
+    .iter()
+    .map(|url| url.parse().unwrap())
+    .collect();
+    // The ids are not the positions: the first of three was removed, say.
+    let stats: Vec<WebSeedStats> = urls
+        .iter()
+        .zip([4, 7])
+        .map(|(url, id)| WebSeedStatus::new(id, url).snapshot())
+        .collect();
+    assert_eq!(stats.iter().map(|s| s.id).collect::<Vec<_>>(), [4, 7]);
+    for stats in &stats {
+        assert_eq!(stats.url, "https://mirror.test/pub/f.bin?[redacted]");
+        let json = serde_json::to_string(stats).unwrap();
+        assert!(!json.contains("SECRET") && !json.contains("frag"), "{json}");
+    }
 }
 
 #[test]
@@ -199,6 +238,7 @@ async fn a_reader_is_woken_by_a_change_made_after_it_subscribed() {
 #[test]
 fn the_json_has_a_stable_shape() {
     let stats = WebSeedStats {
+        id: 2,
         url: "https://mirror.test/pub/".to_owned(),
         state: WebSeedState::Idle,
         requests: 5,
@@ -217,6 +257,7 @@ fn the_json_has_a_stable_shape() {
     assert_eq!(
         serde_json::to_value(&stats).unwrap(),
         serde_json::json!({
+            "id": 2,
             "url": "https://mirror.test/pub/",
             "state": {"type": "idle"},
             "requests": 5,

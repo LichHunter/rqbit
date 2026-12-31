@@ -12,7 +12,7 @@ use librqbit_core::{
     },
 };
 use serde::Serialize;
-use tracing::{trace, warn};
+use tracing::warn;
 
 use crate::{policy_http::PolicyHttp, torrent_state::TorrentMetadata};
 
@@ -181,10 +181,8 @@ fn parse_v1_torrent(
 }
 
 pub(crate) fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
-    trace!(
-        "all fields in torrent: {:#?}",
-        bencode::dyn_from_bytes::<ByteBuf>(&bytes)
-    );
+    // No dump of the file's fields here: its `url-list` and `announce` can hold tokens and
+    // passkeys, and nothing may log them (not even at trace level).
     // A BEP 52 file may have trailing whitespace after the final `e`, which tools add and
     // other clients accept. Plain v1 files are read exactly as before.
     let mut bytes = bytes;

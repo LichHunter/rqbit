@@ -86,7 +86,7 @@ async fn setup_with_policy(options: WebSeedOptions, allow_local_web_seeds: bool)
 /// Runs the task of a web seed at `url` (index 0, a status of its own) until it ends.
 async fn run(setup: &Setup, url: &str) -> Result<(WebSeedExit, WebSeedStats)> {
     let url: url::Url = url.parse()?;
-    let status = WebSeedStatus::new(&url);
+    let status = WebSeedStatus::new(0, &url);
     let exit = timeout(DEADLINE, setup.live.run_web_seed(url, 0, status.clone())).await??;
     return Ok((exit, status.snapshot()));
 }
@@ -147,7 +147,7 @@ async fn a_cancelled_web_seed_gives_back_the_piece_it_was_getting() -> Result<()
     let addr = web_seed_address(0);
 
     let live = setup.live.clone();
-    let status = WebSeedStatus::new(&url);
+    let status = WebSeedStatus::new(0, &url);
     let seen = status.clone();
     let task = tokio::spawn(async move { live.run_web_seed(url, 0, status).await });
     // The request is at the server, so the piece is reserved and the task waits for the answer.
@@ -270,6 +270,86 @@ async fn a_web_seed_that_the_address_policy_refuses_is_dropped_for_good_without_
     return Ok(());
 }
 
+/// What a subscriber of this thread wrote: every event of every level, with the fields of its
+/// spans. The task under test is awaited by the test itself, so that its lines are on this thread.
+struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Logged {
+    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        struct Writer(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                return Ok(bytes.len());
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                return Ok(());
+            }
+        }
+        let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || Writer(writer.clone()))
+            .finish();
+        return (Self(buffer), tracing::subscriber::set_default(subscriber));
+    }
+
+    fn text(&self) -> String {
+        return String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned();
+    }
+}
+
+/// A web seed whose URL has a token in its query string, and that ends for each of the reasons
+/// that the task says out loud (the server is useless, its pieces are wrong, the policy refuses
+/// it): the line that says so, and the ones before it, name the URL without the token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lines_a_web_seed_logs_when_it_ends_do_not_have_the_secret_of_its_url() -> Result<()> {
+    const SECRET: &str = "SECRET-0badf00d";
+    for (fault, allow_local, says) in [
+        (Some(WebSeedFault::IgnoreRange), true, "ignored the range"),
+        (Some(WebSeedFault::WrongBytes), true, "failed their check"),
+        (None, false, "loopback"),
+    ] {
+        let setup = setup_with_policy(
+            WebSeedOptions {
+                max_strikes: 2,
+                ..Default::default()
+            },
+            allow_local,
+        )
+        .await?;
+        if let Some(fault) = fault {
+            setup.server.set_fault(fault);
+        }
+        let url: url::Url = format!("{}?token={SECRET}", setup.server.base_url(&[])).parse()?;
+        let status = WebSeedStatus::new(0, &url);
+        let (logged, _guard) = Logged::start();
+        timeout(
+            DEADLINE,
+            setup.live.clone().task_web_seed(url, 0, status.clone()),
+        )
+        .await??;
+        let log = logged.text();
+        // The lines are there, and name the web seed without its query.
+        ensure!(
+            log.contains(says) && log.contains("?[redacted]"),
+            "{says}: {log}"
+        );
+        ensure!(
+            !log.contains(SECRET),
+            "{says}: a log line has the secret: {log}"
+        );
+        let stats = status.snapshot();
+        ensure!(
+            !serde_json::to_string(&stats)?.contains(SECRET),
+            "{says}: {stats:?}"
+        );
+    }
+    return Ok(());
+}
+
 /// A task that ends with an error that is not the server's (here: the torrent has no piece
 /// tracker) says so in its stats: disabled for an internal error, with the message, and no
 /// failure of the server is counted.
@@ -280,7 +360,7 @@ async fn a_web_seed_that_fails_for_a_reason_of_its_own_is_listed_as_an_internal_
     // Stop the torrent's own web seeds (it has none) from being the ones that look.
     setup.live.lock_write("test: no pieces").pieces = None;
     let url: url::Url = setup.server.base_url(&[]).parse()?;
-    let status = WebSeedStatus::new(&url);
+    let status = WebSeedStatus::new(0, &url);
     let result = timeout(DEADLINE, setup.live.run_web_seed(url, 0, status.clone())).await?;
     ensure!(result.is_err(), "{:?}", result.map(|exit| exit.to_string()));
     let stats = status.snapshot();

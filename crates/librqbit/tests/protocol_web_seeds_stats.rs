@@ -14,7 +14,7 @@ mod common;
 #[allow(dead_code)]
 mod web_seed_support;
 
-use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use std::{net::Ipv4Addr, num::NonZeroU32, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use common::{DEADLINE, completed};
@@ -26,7 +26,7 @@ use librqbit_core::info_hash::TorrentVersion;
 use librqbit_protocol_test_support::{
     content::deterministic_bytes,
     fixtures::{MultiFileTorrentFixture, TorrentFixture},
-    web_seed::{WebSeedFault, WebSeedServer},
+    web_seed::{WebSeedFault, WebSeedFile, WebSeedServer},
 };
 use tempfile::TempDir;
 use tokio::time::timeout;
@@ -825,6 +825,406 @@ async fn the_bytes_of_a_v2_folder_do_not_include_its_padding() -> Result<()> {
 }
 
 // -------------------------------------------------------------------------------------------
+// Requests across redirects
+// -------------------------------------------------------------------------------------------
+
+/// A server with the torrent's file and `hops` more files (`hop0`, `hop1`, ...) that have the
+/// same bytes, for redirects to go through.
+async fn server_with_hops(fixture: &TorrentFixture, hops: usize) -> Result<WebSeedServer> {
+    let mut files = vec![WebSeedFile::new(
+        &[fixture.name.as_str()],
+        fixture.content.clone(),
+    )];
+    for n in 0..hops {
+        files.push(WebSeedFile::new(
+            &[format!("hop{n}").as_str()],
+            fixture.content.clone(),
+        ));
+    }
+    return WebSeedServer::bind(Ipv4Addr::LOCALHOST.into(), files).await;
+}
+
+/// Runs one web seed on a server that redirects (`prepare` sets that up) until the address
+/// policy refuses a redirect, and returns what the web seed says and how many requests the
+/// server got. The two numbers are the same thing counted twice.
+async fn refused_after(
+    hops: usize,
+    prepare: impl FnOnce(&WebSeedServer, &TorrentFixture),
+) -> Result<(WebSeedStats, usize)> {
+    let fixture = TorrentFixture::single_file("hops.bin", 94, PIECES * PIECE_LENGTH, PIECE_LENGTH)?;
+    let server = server_with_hops(&fixture, hops).await?;
+    prepare(&server, &fixture);
+    let run = start(
+        AddTorrent::from_bytes(fixture.metainfo.clone()),
+        vec![server.file_url(&[fixture.name.as_str()])],
+        WebSeedOptions::default(),
+        true,
+        false,
+    )
+    .await?;
+    let stats = only(wait(&run.handle, disabled).await?)?;
+    ensure!(
+        stats.state
+            == WebSeedState::Disabled {
+                reason: WebSeedDisabledReason::AddressPolicy
+            },
+        "{stats:#?}"
+    );
+    ensure!(kinds(&stats) == [(WebSeedFailureKind::AddressPolicy, 1)]);
+    return Ok((stats, server.request_count()));
+}
+
+/// The requests of a web seed are the HTTP requests that were sent: a redirect that is refused
+/// after the request that got it was sent is one request, not none (the first one reached the
+/// server, and the hop that was refused did not).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_redirect_leaves_the_request_that_was_sent_in_the_count() -> Result<()> {
+    let (stats, at_server) = refused_after(0, |server, fixture| {
+        server.set_path_fault(
+            &[fixture.name.as_str()],
+            WebSeedFault::Redirect("ftp://files.example/hops.bin".to_owned()),
+        );
+    })
+    .await?;
+    ensure!(at_server == 1, "{at_server} requests at the server");
+    ensure!(stats.requests == 1, "{stats:#?}");
+    return Ok(());
+}
+
+/// A chain refused at its third hop: the two requests that went out are counted, the third URL
+/// was never sent to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chain_that_is_refused_at_the_third_hop_is_two_requests() -> Result<()> {
+    let (stats, at_server) = refused_after(1, |server, fixture| {
+        server.set_path_fault(
+            &[fixture.name.as_str()],
+            WebSeedFault::Redirect("/hop0".to_owned()),
+        );
+        server.set_path_fault(
+            &["hop0"],
+            WebSeedFault::Redirect("ftp://files.example/hops.bin".to_owned()),
+        );
+    })
+    .await?;
+    ensure!(at_server == 2, "{at_server} requests at the server");
+    ensure!(stats.requests == 2, "{stats:#?}");
+    return Ok(());
+}
+
+/// A loop is refused when it comes back: a file that redirects to itself is one request, two files
+/// that redirect to each other are two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirect_loop_counts_the_requests_that_were_sent() -> Result<()> {
+    let (stats, at_server) = refused_after(0, |server, fixture| {
+        server.set_path_fault(
+            &[fixture.name.as_str()],
+            WebSeedFault::Redirect(format!("/{}", fixture.name)),
+        );
+    })
+    .await?;
+    ensure!(at_server == 1 && stats.requests == 1, "{stats:#?}");
+
+    let (stats, at_server) = refused_after(1, |server, fixture| {
+        server.set_path_fault(
+            &[fixture.name.as_str()],
+            WebSeedFault::Redirect("/hop0".to_owned()),
+        );
+        server.set_path_fault(
+            &["hop0"],
+            WebSeedFault::Redirect(format!("/{}", fixture.name)),
+        );
+    })
+    .await?;
+    ensure!(at_server == 2 && stats.requests == 2, "{stats:#?}");
+    return Ok(());
+}
+
+/// More redirects than are followed: the requests that were sent are counted, and the one that
+/// would have been the next is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chain_of_too_many_redirects_counts_the_requests_that_were_sent() -> Result<()> {
+    let (stats, at_server) = refused_after(6, |server, fixture| {
+        server.set_path_fault(
+            &[fixture.name.as_str()],
+            WebSeedFault::Redirect("/hop0".to_owned()),
+        );
+        for n in 0..5 {
+            server.set_path_fault(
+                &[format!("hop{n}").as_str()],
+                WebSeedFault::Redirect(format!("/hop{}", n + 1)),
+            );
+        }
+    })
+    .await?;
+    // The file and hop0 to hop4: six requests; the redirect of hop4 is the sixth, which is too
+    // many.
+    ensure!(at_server == 6, "{at_server} requests at the server");
+    ensure!(stats.requests == 6, "{stats:#?}");
+    return Ok(());
+}
+
+/// A chain that succeeds: every hop of every piece's request is a request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_hop_of_a_chain_that_gives_the_bytes_is_a_request() -> Result<()> {
+    let fixture = TorrentFixture::single_file("hops.bin", 94, PIECES * PIECE_LENGTH, PIECE_LENGTH)?;
+    let server = server_with_hops(&fixture, 2).await?;
+    // hops.bin -> hop0 -> hop1, which has the bytes: three requests for each piece.
+    server.set_path_fault(
+        &[fixture.name.as_str()],
+        WebSeedFault::Redirect("/hop0".to_owned()),
+    );
+    server.set_path_fault(&["hop0"], WebSeedFault::Redirect("/hop1".to_owned()));
+    let run = start(
+        AddTorrent::from_bytes(fixture.metainfo.clone()),
+        vec![server.file_url(&[fixture.name.as_str()])],
+        WebSeedOptions::default(),
+        true,
+        false,
+    )
+    .await?;
+    completed(&run.handle).await?;
+    let stats = only(
+        wait(&run.handle, |stats| {
+            stats[0].pieces_ok == PIECES as u64 && stats[0].state == WebSeedState::Idle
+        })
+        .await?,
+    )?;
+    let requests = settled(&server).await?;
+    ensure!(requests.len() == 3 * PIECES, "{} requests", requests.len());
+    ensure!(stats.requests == (3 * PIECES) as u64, "{stats:#?}");
+    ensure!(stats.failures.total == 0, "{stats:#?}");
+    return Ok(());
+}
+
+// -------------------------------------------------------------------------------------------
+// Secrets in URLs
+// -------------------------------------------------------------------------------------------
+
+/// What the tests below put in query strings and userinfo: nothing that says it may appear in
+/// a stat, an error or a log line.
+const SECRET: &str = "SECRET-d41d8cd9";
+
+/// Everything that `tracing` of this crate says, in this test binary, as text.
+static LOG: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+struct LogWriter;
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        LOG.lock().unwrap().extend_from_slice(bytes);
+        return Ok(bytes.len());
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        return Ok(());
+    }
+}
+
+/// Starts to capture the log lines of the library (all levels, with the fields of their spans).
+/// A subscriber for the whole process: the tasks of the torrent run on other threads.
+fn capture_logs() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| LogWriter)
+            .with_env_filter(tracing_subscriber::EnvFilter::new("librqbit=trace"))
+            .try_init();
+    });
+}
+
+fn logged() -> String {
+    return String::from_utf8_lossy(&LOG.lock().unwrap()).into_owned();
+}
+
+/// A port that nothing listens on.
+async fn closed_port() -> Result<u16> {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    return Ok(listener.local_addr()?.port());
+}
+
+/// Web seeds with a secret in their URL (a token in the query string, credentials in the URL a
+/// redirect names) that fail in every way that has a message: a status, a refused connection, a
+/// failing hop of a redirect, a server that says nothing. Not one of the statistics (also as
+/// JSON), the messages and the log lines has the secret, and each says where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_secrets_in_the_urls_of_web_seeds_are_in_no_stat_message_or_log_line() -> Result<()> {
+    capture_logs();
+    let name = "secrets.bin";
+    let fixture = TorrentFixture::single_file(name, 97, 8 * PIECE_LENGTH, PIECE_LENGTH)?;
+    let with_token = |base: String| format!("{base}?token={SECRET}");
+
+    let internal = WebSeedServer::single_file(&fixture, &[]).await?;
+    internal.set_fault(WebSeedFault::ServerError);
+    let missing = WebSeedServer::single_file(&fixture, &[]).await?;
+    missing.set_fault(WebSeedFault::NotFound);
+    let silent = WebSeedServer::single_file(&fixture, &[]).await?;
+    let _hold = silent.hold_responses();
+    let redirecting = WebSeedServer::single_file(&fixture, &[]).await?;
+    let (dead_a, dead_b) = (closed_port().await?, closed_port().await?);
+    redirecting.set_fault(WebSeedFault::Redirect(format!(
+        "http://user:{SECRET}@127.0.0.1:{dead_b}/other.bin?sig={SECRET}#{SECRET}"
+    )));
+
+    let urls = vec![
+        with_token(internal.file_url(&[name])),
+        with_token(missing.file_url(&[name])),
+        format!("http://127.0.0.1:{dead_a}/{name}?token={SECRET}#{SECRET}"),
+        with_token(redirecting.file_url(&[name])),
+        with_token(silent.file_url(&[name])),
+    ];
+    let options = WebSeedOptions {
+        first_backoff: SHORT,
+        max_backoff: SHORT,
+        first_byte_timeout: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let run = start(
+        AddTorrent::from_bytes(fixture.metainfo.clone()),
+        urls.clone(),
+        options,
+        true,
+        false,
+    )
+    .await?;
+    // Two failures of a web seed that is tried again: the log line of the first is written by
+    // then. The missing file ends that web seed's use of it, with a line of its own.
+    let stats = wait(&run.handle, |stats| {
+        stats[0].failures.total >= 2
+            && matches!(stats[1].state, WebSeedState::Disabled { .. })
+            && stats[2].failures.total >= 2
+            && stats[3].failures.total >= 2
+            && stats[4].failures.total >= 2
+    })
+    .await?;
+
+    for (index, stats) in stats.iter().enumerate() {
+        ensure!(stats.id == index, "{stats:#?}");
+        let json = serde_json::to_string(stats)?;
+        ensure!(!json.contains(SECRET), "{json}");
+        ensure!(!json.contains("user:"), "{json}");
+        let error = stats
+            .last_error
+            .as_deref()
+            .with_context(|| format!("no error: {stats:#?}"))?;
+        ensure!(!error.contains(SECRET), "{error}");
+        let (without_query, _) = urls[index]
+            .split_once('?')
+            .context("the URL has no query")?;
+        ensure!(
+            stats.url == format!("{without_query}?[redacted]"),
+            "{}",
+            stats.url
+        );
+    }
+    // The messages that carry a URL say where the request went: the host and the path of the hop
+    // that failed, which for the redirect is not the web seed's own.
+    let refused = stats[2].last_error.as_deref().unwrap_or_default();
+    ensure!(
+        refused.contains(&format!("127.0.0.1:{dead_a}/{name}")),
+        "{refused}"
+    );
+    let moved = stats[3].last_error.as_deref().unwrap_or_default();
+    ensure!(
+        moved.contains(&format!("127.0.0.1:{dead_b}/other.bin")),
+        "{moved}"
+    );
+    ensure!(
+        kinds(&stats[1]) == [(WebSeedFailureKind::NotFound, 1)],
+        "{:#?}",
+        stats[1]
+    );
+
+    // Not a single line of the log: and the lines are there (they name the web seed without
+    // its query), so that this is not true for want of anything written.
+    let log = logged();
+    let leaks: Vec<&str> = log.lines().filter(|line| line.contains(SECRET)).collect();
+    ensure!(leaks.is_empty(), "log lines with the secret: {leaks:#?}");
+    ensure!(
+        log.contains("?[redacted]") && log.contains("web seed failed, will retry"),
+        "nothing was logged about the web seeds"
+    );
+    return Ok(());
+}
+
+/// A `.torrent` whose `announce`, `announce-list` and `url-list` carry tokens is added with the
+/// log at trace level: parsing the file does not write its fields to the log (it used to dump
+/// all of them). Another token for each key, so that a line says which one it leaked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_torrent_file_with_tokens_does_not_put_them_in_the_log_when_added() -> Result<()> {
+    capture_logs();
+    let (announce, tier, list) = (
+        "TOKEN-ANNOUNCE-5c1f",
+        "TOKEN-TIER-5c1f",
+        "TOKEN-URL-LIST-5c1f",
+    );
+    let fixture = TorrentFixture::single_file("leak.bin", 98, PIECE_LENGTH, PIECE_LENGTH)?
+        .with_announce(&format!("http://tracker.example/announce?token={announce}"))
+        .with_announce_tiers([[format!("http://tier.example/{tier}/announce")]])
+        .with_url_list(vec![format!("http://mirror.example/leak.bin?token={list}")]);
+    let run = start(
+        AddTorrent::from_bytes(fixture.metainfo.clone()),
+        Vec::new(),
+        WebSeedOptions::default(),
+        false,
+        true,
+    )
+    .await?;
+    // The torrent has its web seed, from the file.
+    let stats = run.handle.web_seed_stats();
+    ensure!(stats.len() == 1, "{stats:#?}");
+    let log = logged();
+    ensure!(
+        log.contains("librqbit"),
+        "nothing was logged, the test would pass for nothing"
+    );
+    let leaks: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("TOKEN-") && line.contains("-5c1f"))
+        .collect();
+    ensure!(leaks.is_empty(), "log lines with tokens: {leaks:#?}");
+    return Ok(());
+}
+
+/// Credentials in the URL of a web seed are not accepted, wherever the URL comes from (the option
+/// of the torrent, a `url-list`; the `ws` of a magnet link is a unit test of `session/add.rs`):
+/// the web seed is not listed, and the ones that are have no secret in their entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_web_seed_with_credentials_is_not_listed_whichever_way_it_was_given() -> Result<()> {
+    // Not `SECRET`: the library traces the whole `.torrent` it parses, url-list included (that
+    // is a line of the library's, and the test above looks at the log for its own secret).
+    let secret = "CREDENTIAL-77aa01";
+    let fixture = TorrentFixture::single_file("creds.bin", 99, PIECE_LENGTH, PIECE_LENGTH)?
+        .with_url_list(vec![
+            format!("http://user:{secret}@list.example/creds.bin"),
+            format!("http://list.example/creds.bin?token={secret}"),
+        ]);
+    let run = start(
+        AddTorrent::from_bytes(fixture.metainfo.clone()),
+        vec![
+            format!("http://user:{secret}@option.example/creds.bin"),
+            format!("http://:{secret}@option.example/creds.bin"),
+            format!("http://option.example/creds.bin?token={secret}#{secret}"),
+        ],
+        WebSeedOptions::default(),
+        false,
+        true,
+    )
+    .await?;
+    let stats = run.handle.web_seed_stats();
+    ensure!(
+        stats.iter().map(|s| s.url.as_str()).collect::<Vec<_>>()
+            == [
+                "http://list.example/creds.bin?[redacted]",
+                "http://option.example/creds.bin?[redacted]"
+            ],
+        "{stats:#?}"
+    );
+    ensure!(!serde_json::to_string(&stats)?.contains(secret));
+    return Ok(());
+}
+
+// -------------------------------------------------------------------------------------------
 // HTTP API
 // -------------------------------------------------------------------------------------------
 
@@ -928,6 +1328,7 @@ mod http_api {
             json["live"]["web_seeds"]
                 == json!([
                     {
+                        "id": 0,
                         "url": urls[0],
                         "state": {"type": "disabled", "reason": "denied"},
                         "requests": 1,
@@ -938,6 +1339,7 @@ mod http_api {
                         "last_error": "access denied: HTTP 403 Forbidden",
                     },
                     {
+                        "id": 1,
                         "url": urls[1],
                         "state": {"type": "idle"},
                         "requests": 3,

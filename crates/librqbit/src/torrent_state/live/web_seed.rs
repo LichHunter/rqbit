@@ -34,6 +34,7 @@ use crate::{
     piece_tracker::{AcquireRequest, AcquireResult},
     session::{WebSeedHttp, web_seed_http::WebSeedHttpError},
     torrent_state::web_seeds::{WebSeedId, WebSeedWorker},
+    url_redact::redact_url,
     web_seed::{Segment, WebSeedLayout, segments},
     web_seed_status::{WebSeedDisabledReason, WebSeedFailureKind, WebSeedStatus},
 };
@@ -184,6 +185,9 @@ pub(crate) fn web_seed_address_of(id: WebSeedId) -> SocketAddr {
 /// What a web seed task knows about its server.
 struct SeedState {
     url: Url,
+    /// The URL as it may be written in a log line or a message (no query string, no userinfo,
+    /// see [`redact_url`]). `url` is only for the requests.
+    shown: String,
     addr: SocketAddr,
     layout: WebSeedLayout,
     /// The only way this task reaches a server: it judges every URL by the address policy.
@@ -257,9 +261,11 @@ impl TorrentStateLive {
         let done = finished.clone().drop_guard();
         let state = self.clone();
         let task_url = url.clone();
+        // Not the URL itself: its query string can be a secret.
+        let shown = redact_url(url);
         spawn_with_cancel(
-            debug_span!(parent: self.shared.span.clone(), "web_seed", %url),
-            format!("[{}]web_seed {url}", self.shared.id),
+            debug_span!(parent: self.shared.span.clone(), "web_seed", url = %shown),
+            format!("[{}]web_seed {shown}", self.shared.id),
             cancel.clone(),
             async move {
                 // Declared before the task is made, so that it is dropped after it: after the
@@ -278,9 +284,10 @@ impl TorrentStateLive {
         index: usize,
         status: Arc<WebSeedStatus>,
     ) -> crate::Result<()> {
-        match self.run_web_seed(url.clone(), index, status).await? {
-            WebSeedExit::SessionGone => debug!(%url, "web seed: the session is gone"),
-            exit => warn!(%url, "{exit}"),
+        let shown = redact_url(&url);
+        match self.run_web_seed(url, index, status).await? {
+            WebSeedExit::SessionGone => debug!(url = %shown, "web seed: the session is gone"),
+            exit => warn!(url = %shown, "{exit}"),
         }
         Ok(())
     }
@@ -312,6 +319,7 @@ impl TorrentStateLive {
             strikes: Strikes::new(options.max_strikes),
             backoff: Backoff::new(options.first_backoff, options.max_backoff),
             options,
+            shown: redact_url(&url),
             url,
             status,
         };
@@ -347,11 +355,11 @@ impl TorrentStateLive {
                 continue;
             }
             let Some(piece) = self.acquire_piece_for_web_seed(seed)? else {
-                debug!(url = %seed.url, "web seed: no piece to get from it");
+                debug!(url = %seed.shown, "web seed: no piece to get from it");
                 seed.wait_for(notified).await;
                 continue;
             };
-            trace!(url = %seed.url, piece = piece.get(), "web seed: getting a piece");
+            trace!(url = %seed.shown, piece = piece.get(), "web seed: getting a piece");
             seed.status.fetching(piece.get());
 
             match self.get_piece_from_web_seed(seed, piece).await {
@@ -362,7 +370,7 @@ impl TorrentStateLive {
                 }
                 Err(PieceError::NoLongerOurs) => {
                     // Nothing is wrong with the server, and the piece is not ours to release.
-                    debug!(url = %seed.url, piece = piece.get(), "web seed: the piece was taken over, not getting it any more");
+                    debug!(url = %seed.shown, piece = piece.get(), "web seed: the piece was taken over, not getting it any more");
                     seed.status.idle();
                 }
                 Err(PieceError::Other(e)) => {
@@ -383,7 +391,7 @@ impl TorrentStateLive {
                         });
                     }
                     seed.status.idle();
-                    warn!(url = %seed.url, strikes = seed.strikes.count(), "web seed sent a piece that failed its check");
+                    warn!(url = %seed.shown, strikes = seed.strikes.count(), "web seed sent a piece that failed its check");
                 }
                 Err(PieceError::Limits(error)) => {
                     self.release_pieces_of(seed.addr)?;
@@ -392,7 +400,7 @@ impl TorrentStateLive {
                         .failed(WebSeedFailureKind::DownloadLimits, &error);
                     seed.status
                         .backing_off(wait, WebSeedFailureKind::DownloadLimits);
-                    debug!(url = %seed.url, ?wait, "web seed could not wait for the download limits, will retry: {error}");
+                    debug!(url = %seed.shown, ?wait, "web seed could not wait for the download limits, will retry: {error}");
                     tokio::time::sleep(wait).await;
                     seed.status.idle();
                 }
@@ -405,7 +413,7 @@ impl TorrentStateLive {
                             return Ok(WebSeedExit::Dropped(error));
                         }
                         Remedy::DropFile => {
-                            warn!(url = %seed.url, file, "web seed does not have a file: {error}");
+                            warn!(url = %seed.shown, file, "web seed does not have a file: {error}");
                             seed.blocked.block(file);
                             if seed.blocked.all_blocked(&self.metadata.file_infos) {
                                 seed.status.disabled(WebSeedDisabledReason::NoFiles);
@@ -416,7 +424,7 @@ impl TorrentStateLive {
                         Remedy::Retry => {
                             let wait = seed.backoff.failed();
                             seed.status.backing_off(wait, error.kind());
-                            debug!(url = %seed.url, ?wait, "web seed failed, will retry: {error}");
+                            debug!(url = %seed.shown, ?wait, "web seed failed, will retry: {error}");
                             tokio::time::sleep(wait).await;
                             seed.status.idle();
                         }
@@ -610,24 +618,19 @@ impl TorrentStateLive {
             allowed: allowed.unwrap_or_default(),
         };
 
-        // Counted before it is sent, so that a request that is waiting for its answer is counted.
-        seed.status.request_started();
         let mut response = wait_for_server(
             &mut budget,
             options.first_byte_timeout,
             // The time limit covers the lookups of names and every hop of the redirects, not
-            // only the last request.
-            seed.http.send_range(url, range.clone()),
+            // only the last request. The client counts each request it sends, as it sends it,
+            // so that a request that is waiting for its answer is counted, and so is one that
+            // a timeout cut off.
+            seed.http
+                .send_range(url, range.clone(), seed.status.as_ref()),
         )
         .await
         .map_err(|failure| failure.into_error(options.first_byte_timeout, too_slow(0)))?
-        .map_err(|error| {
-            if matches!(error, WebSeedHttpError::Blocked(_)) {
-                // The policy said no before anything was sent: not a request.
-                seed.status.request_refused();
-            }
-            FetchError::Request(error)
-        })?;
+        .map_err(FetchError::Request)?;
         check_answer(response.status(), response.headers(), &range, file_len)?;
 
         let mut got = 0u64;
@@ -635,7 +638,7 @@ impl TorrentStateLive {
             let part = wait_for_server(&mut budget, options.read_timeout, response.chunk())
                 .await
                 .map_err(|failure| failure.into_error(options.read_timeout, too_slow(got)))?
-                .map_err(|error| FetchError::Request(error.into()))?;
+                .map_err(|error| FetchError::Request(WebSeedHttpError::from(error).redacted()))?;
             let Some(part) = part else {
                 break;
             };

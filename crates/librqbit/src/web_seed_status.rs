@@ -24,7 +24,10 @@ use serde::Serialize;
 use tokio::sync::watch;
 use url::Url;
 
-use crate::{ManagedTorrent, ManagedTorrentShared, torrent_state::live::TorrentStateLive};
+use crate::{
+    ManagedTorrent, ManagedTorrentShared, policy_http::RequestLog,
+    torrent_state::live::TorrentStateLive, url_redact::redact_url,
+};
 
 /// How much of an error message is kept: enough to say what happened, not a page.
 const MAX_ERROR_CHARS: usize = 300;
@@ -125,12 +128,19 @@ pub struct WebSeedFailures {
 /// torrent was added to the session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WebSeedStats {
-    /// The URL of the web seed, as it was given (it never has credentials: such a URL is not
-    /// accepted).
+    /// The identity of the web seed in its torrent: stable for the life of the entry (it does not
+    /// change when other web seeds are removed), never used again for another web seed of the
+    /// torrent, even after this one is removed. It is not a position in the list. The `url` can
+    /// not tell two web seeds apart that differ only in their query string, so this does.
+    pub id: usize,
+    /// The URL of the web seed with its secrets taken out: a query string is written
+    /// `?[redacted]`, and there is no fragment (signed-URL tokens are in queries). A URL with
+    /// credentials is not accepted as a web seed, so there are none to take out.
     pub url: String,
     pub state: WebSeedState,
-    /// Range requests made to the server. A URL that the address policy refuses before anything
-    /// is sent is not a request.
+    /// HTTP requests sent to the server: each hop of a redirect is one, the ones that a failed
+    /// request had sent before it failed are, and a URL that the address policy refuses before
+    /// anything is sent is not.
     pub requests: u64,
     /// Bytes that the server sent and the torrent accepted for writing. Padding is zeros that
     /// the torrent makes up, not bytes of the server's, and is not counted.
@@ -166,6 +176,8 @@ struct Inner {
 
 /// The shared, live record of one web seed. Only the task of the web seed updates it.
 pub(crate) struct WebSeedStatus {
+    /// See [`WebSeedStats::id`].
+    id: usize,
     url: String,
     requests: AtomicU64,
     fetched_bytes: AtomicU64,
@@ -195,11 +207,13 @@ const FAILURE_KINDS: [WebSeedFailureKind; 14] = [
 ];
 
 impl WebSeedStatus {
-    /// The status of the web seed at `url`, in the state of one that has not been asked for
-    /// anything. Every web seed of a torrent has one, from the moment that it is registered.
-    pub(crate) fn new(url: &Url) -> Arc<Self> {
+    /// The status of the web seed with `id` (see [`WebSeedStats::id`]) at `url`, in the state of
+    /// one that has not been asked for anything. Every web seed of a torrent has one, from the
+    /// moment that it is registered.
+    pub(crate) fn new(id: usize, url: &Url) -> Arc<Self> {
         Arc::new(Self {
-            url: url.to_string(),
+            id,
+            url: redact_url(url),
             requests: AtomicU64::new(0),
             fetched_bytes: AtomicU64::new(0),
             pieces_ok: AtomicU64::new(0),
@@ -298,8 +312,7 @@ impl WebSeedStatus {
         self.touch();
     }
 
-    /// The request that was counted was refused by the address policy before anything was sent:
-    /// it is not one.
+    /// The request that was counted was refused before anything was sent: it is not one.
     pub(crate) fn request_refused(&self) {
         self.requests.fetch_sub(1, Ordering::Relaxed);
         self.touch();
@@ -359,6 +372,7 @@ impl WebSeedStatus {
             }
         }
         WebSeedStats {
+            id: self.id,
             url: self.url.clone(),
             state,
             requests: self.requests.load(Ordering::Relaxed),
@@ -368,6 +382,17 @@ impl WebSeedStatus {
             strikes: self.strikes.load(Ordering::Relaxed),
             last_error,
         }
+    }
+}
+
+/// The task of a web seed counts the requests of the client as they are made.
+impl RequestLog for WebSeedStatus {
+    fn started(&self) {
+        self.request_started();
+    }
+
+    fn refused(&self) {
+        self.request_refused();
     }
 }
 

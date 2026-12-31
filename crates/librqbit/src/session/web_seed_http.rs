@@ -14,7 +14,7 @@ use reqwest::{
 use url::Url;
 
 use crate::{
-    policy_http::{PolicyHttp, PolicyHttpError},
+    policy_http::{PolicyHttp, PolicyHttpError, RequestLog},
     url_policy::AddressPolicy,
 };
 
@@ -62,21 +62,33 @@ impl WebSeedHttp {
     ///
     /// `range` must not be empty.
     ///
+    /// `log` is told about each HTTP request that is made (every hop of a redirect is one; a
+    /// hop that the policy refuses first is none), as it is made: see [`RequestLog`].
+    ///
+    /// The error never has the query string or the userinfo of a URL in it
+    /// ([`PolicyHttpError::redacted`]): the URLs of web seeds can hold signed-URL tokens.
+    ///
     /// A redirect status without a usable `Location` is a response like any other.
     pub(crate) async fn send_range(
         &self,
         url: &Url,
         range: Range<u64>,
+        log: &dyn RequestLog,
     ) -> Result<Response, WebSeedHttpError> {
         debug_assert!(range.start < range.end, "an empty range");
         let range = format!("bytes={}-{}", range.start, range.end.saturating_sub(1));
         self.http
-            .send(url, |request| {
-                request
-                    .header(RANGE, &range)
-                    .header(ACCEPT_ENCODING, "identity")
-            })
+            .send_logged(
+                url,
+                |request| {
+                    request
+                        .header(RANGE, &range)
+                        .header(ACCEPT_ENCODING, "identity")
+                },
+                log,
+            )
             .await
+            .map_err(PolicyHttpError::redacted)
     }
 }
 
