@@ -198,6 +198,7 @@ impl JsonSessionPersistenceStore {
             only_files: torrent.only_files().clone(),
             is_paused: torrent.is_paused(),
             output_folder: torrent.shared().options.output_folder.clone(),
+            torrent_file_problem: None,
         };
 
         let torrent_bytes = torrent
@@ -322,11 +323,22 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
             Ok(f) => f,
             Err(e) => {
                 warn!(error=?e, filename=?torrent_bytes_filename, "error opening torrent bytes file");
+                // A missing file is a magnet that was never resolved. Any other error is a file
+                // that is there and cannot be used.
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    st.torrent_file_problem =
+                        Some(format!("could not open {torrent_bytes_filename:?}: {e}"));
+                }
                 return Ok(st);
             }
         };
         if let Err(e) = torrent_bytes_file.read_to_end(&mut buf).await {
             warn!(error=?e, filename=?torrent_bytes_filename, "error reading torrent bytes file");
+            st.torrent_file_problem =
+                Some(format!("could not read {torrent_bytes_filename:?}: {e}"));
+        } else if buf.is_empty() {
+            warn!(filename=?torrent_bytes_filename, "torrent bytes file is empty");
+            st.torrent_file_problem = Some(format!("{torrent_bytes_filename:?} is empty"));
         } else {
             st.torrent_bytes = buf.into();
         }

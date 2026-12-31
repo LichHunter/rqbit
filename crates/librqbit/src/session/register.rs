@@ -13,7 +13,7 @@ use futures::StreamExt;
 use librqbit_core::info_hash::InfoHashes;
 use parking_lot::RwLock;
 use tokio::sync::Notify;
-use tracing::{debug, debug_span, info, trace};
+use tracing::{debug, debug_span, info, trace, warn};
 
 use super::{
     AddTorrentOptions, AddTorrentResponse, ListOnlyResponse, Session, TorrentId,
@@ -24,6 +24,7 @@ use crate::{
     ManagedTorrent, ManagedTorrentShared,
     file_info::FileInfo,
     merge_streams::merge_streams,
+    session_persistence::SerializedTorrent,
     storage::{BoxStorageFactory, StorageFactoryExt, filesystem::FilesystemStorageFactory},
     torrent_state::{
         ManagedTorrentHandle, ManagedTorrentLocked, ManagedTorrentOptions, ManagedTorrentState,
@@ -594,6 +595,66 @@ impl Session {
 
         g.add_torrent(handle.clone(), id);
         Ok(ControlFlow::Continue((handle, metadata)))
+    }
+
+    /// Lists a persisted torrent that could not be restored, in the error state, with the
+    /// reason. It has no metadata. Nothing is persisted for it, so the stored entry stays as it
+    /// was and the next start tries again; the user can also remove it.
+    pub(super) fn insert_failed_restore(
+        self: &Arc<Self>,
+        id: TorrentId,
+        stored: &SerializedTorrent,
+        error: anyhow::Error,
+    ) {
+        let info_hashes = stored.info_hashes();
+        let info_hash = info_hashes.primary();
+        let opts = AddTorrentOptions {
+            paused: true,
+            ..Default::default()
+        };
+        let shared = Arc::new(ManagedTorrentShared {
+            id,
+            span: debug_span!(parent: self.rs(), "torrent", id),
+            info_hash,
+            info_hashes,
+            trackers: stored
+                .trackers()
+                .filter_map(|tracker| url::Url::parse(tracker).ok())
+                .collect(),
+            spawner: self.spawner.clone(),
+            peer_id: self.peer_id,
+            storage_factory: FilesystemStorageFactory::default().boxed(),
+            options: self.managed_torrent_options(&opts, stored.output_folder().to_owned()),
+            connector: self.connector.clone(),
+            session: Arc::downgrade(self),
+            magnet_name: None,
+            client_name_and_version: self.client_name_and_version.clone(),
+        });
+        let handle = Arc::new(ManagedTorrent {
+            locked: RwLock::new(ManagedTorrentLocked {
+                paused: true,
+                state: ManagedTorrentState::Error(error),
+                only_files: stored.only_files().map(<[usize]>::to_vec),
+            }),
+            state_change_notify: Notify::new(),
+            pending_start: Default::default(),
+            shared,
+            metadata: ArcSwapOption::empty(),
+        });
+        let mut db = self.db.write();
+        if db.torrents.contains_key(&id)
+            || db
+                .torrents
+                .values()
+                .any(|t| t.info_hashes().overlaps(&info_hashes))
+        {
+            warn!(
+                id,
+                "not listing a failed restore: the id or the torrent is taken"
+            );
+            return;
+        }
+        db.add_torrent(handle, id);
     }
 
     fn start_added_torrent(

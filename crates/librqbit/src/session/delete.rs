@@ -82,13 +82,16 @@ impl Session {
             debug!("error pausing torrent before deletion: {e:#}")
         }
 
-        let metadata = removed.metadata.load_full().expect("TODO");
+        // A torrent that could not be restored has no metadata, and no files that are known.
+        let metadata = removed.metadata.load_full();
 
-        let storage = take_storage(&removed, id).map(Ok).unwrap_or_else(|| {
-            removed
-                .shared
-                .storage_factory
-                .create(removed.shared(), &metadata)
+        let storage = take_storage(&removed, id).map(Ok).or_else(|| {
+            metadata.as_ref().map(|metadata| {
+                removed
+                    .shared
+                    .storage_factory
+                    .create(removed.shared(), metadata)
+            })
         });
 
         if let Some(p) = self.persistence.as_ref() {
@@ -102,9 +105,11 @@ impl Session {
             }
         }
 
-        match (storage, delete_files) {
-            (Err(e), true) => return Err(e).context("torrent deleted, but could not delete files"),
-            (Ok(storage), true) => {
+        match (storage, metadata, delete_files) {
+            (Some(Err(e)), _, true) => {
+                return Err(e).context("torrent deleted, but could not delete files");
+            }
+            (Some(Ok(storage)), Some(metadata), true) => {
                 debug!("will delete files");
                 remove_files_and_dirs(&metadata.file_infos, &storage);
                 if removed.shared().options.output_folder != self.output_folder
@@ -117,7 +122,10 @@ impl Session {
                     )
                 }
             }
-            (_, false) => {
+            (_, _, true) => {
+                warn!(?id, "no files to delete: the torrent has no metadata");
+            }
+            (_, _, false) => {
                 debug!("not deleting files")
             }
         };

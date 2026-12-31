@@ -16,7 +16,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{Instrument, debug_span, error, info, warn};
 use tracker_comms::{TrackerClient, TrackerDnsResolver, TrackerRoute, UdpTrackerClient};
 
-use super::{AddTorrentResponse, Session, SessionOptions, SessionPersistenceConfig, TorrentId};
+use super::{Session, SessionOptions, SessionPersistenceConfig, TorrentId};
 use crate::{
     bitv_factory::{BitVFactory, NonPersistentBitVFactory},
     ip_ranges::IpRanges,
@@ -499,14 +499,12 @@ impl Session {
 
         while !added_all || !futs.is_empty() {
             tokio::select! {
-                Some(res) = futs.next(), if !futs.is_empty() => {
-                    if let Err(e) = res {
-                        error!("error adding torrent to session: {e:#}");
-                    }
-                }
+                Some(()) = futs.next(), if !futs.is_empty() => {}
                 st = ps.next(), if !added_all => {
                     match st {
-                        Some(st) => futs.push(self.restore_torrent(st?)?),
+                        Some(Ok(st)) => futs.push(self.restore_torrent(st)),
+                        // One entry that cannot be read must not stop the others.
+                        Some(Err(e)) => error!("error reading a persisted torrent, skipping it: {e:#}"),
                         None => added_all = true,
                     }
                 }
@@ -515,15 +513,34 @@ impl Session {
         Ok(())
     }
 
+    /// Adds one persisted torrent back. If that fails, the torrent is listed in the error
+    /// state with the reason, instead of disappearing with a line in the log.
     fn restore_torrent(
         self: &Arc<Self>,
         (id, st): (TorrentId, SerializedTorrent),
-    ) -> anyhow::Result<
-        tracing::instrument::Instrumented<BoxFuture<'_, anyhow::Result<AddTorrentResponse>>>,
-    > {
+    ) -> tracing::instrument::Instrumented<BoxFuture<'_, ()>> {
         let span = debug_span!(parent: self.rs(), "add_torrent", info_hash = ?st.info_hash());
-        let (add_torrent, mut opts) = st.into_add_torrent()?;
-        opts.preferred_id = Some(id);
-        Ok(self.add_torrent(add_torrent, Some(opts)).instrument(span))
+        async move {
+            let added = match st.clone().into_add_torrent() {
+                Ok((add_torrent, mut opts)) => {
+                    opts.preferred_id = Some(id);
+                    self.add_torrent(add_torrent, Some(opts)).await.map(drop)
+                }
+                Err(e) => Err(e),
+            };
+            let Err(error) = added else {
+                return;
+            };
+            let error = match st.torrent_file_problem() {
+                Some(problem) => anyhow::anyhow!(
+                    "the saved torrent file cannot be used ({problem}), and restoring from the magnet link failed: {error:#}"
+                ),
+                None => error.context("could not restore the torrent"),
+            };
+            error!(id, info_hash = ?st.info_hash(), "{error:#}; listing it with the error");
+            self.insert_failed_restore(id, &st, error);
+        }
+        .boxed()
+        .instrument(span)
     }
 }

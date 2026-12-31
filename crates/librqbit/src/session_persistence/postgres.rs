@@ -47,6 +47,7 @@ impl TorrentsTableRecord {
                     .only_files
                     .map(|v| v.into_iter().map(|v| v as usize).collect()),
                 is_paused: self.is_paused,
+                torrent_file_problem: None,
             },
         ))
     }
@@ -155,6 +156,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             output_folder: torrent.shared().options.output_folder.clone(),
             only_files: torrent.only_files(),
             is_paused: torrent.is_paused(),
+            torrent_file_problem: None,
         };
         self.store_row(id, &row).await
     }
@@ -463,6 +465,7 @@ mod tests {
             output_folder: PathBuf::from("/downloads/x"),
             only_files: Some(vec![0, 2]),
             is_paused: true,
+            torrent_file_problem: None,
         }
     }
 

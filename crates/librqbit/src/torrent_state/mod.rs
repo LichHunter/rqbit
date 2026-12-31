@@ -921,7 +921,9 @@ fn restart_after_error<'a>(
     session: Arc<Session>,
     token: CancellationToken,
 ) -> anyhow::Result<()> {
-    let metadata = t.metadata.load_full().expect("TODO");
+    let metadata = t.metadata.load_full().context(
+        "the torrent has no metadata, it could not be restored: remove it and add it again",
+    )?;
     let initializing = Arc::new(TorrentStateInitializing::new(
         t.shared.clone(),
         metadata.clone(),

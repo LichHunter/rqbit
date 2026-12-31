@@ -41,11 +41,32 @@ pub struct SerializedTorrent {
     output_folder: PathBuf,
     only_files: Option<Vec<usize>>,
     is_paused: bool,
+    /// Why the saved `.torrent` file could not be used (empty, unreadable), if it exists but
+    /// could not. A file that is missing is not a problem: a magnet that was never resolved has
+    /// none. Not stored; set when the entry is loaded.
+    #[serde(skip)]
+    torrent_file_problem: Option<String>,
 }
 
 impl SerializedTorrent {
     pub fn info_hash(&self) -> &Id20 {
         &self.info_hash
+    }
+
+    pub(crate) fn torrent_file_problem(&self) -> Option<&str> {
+        return self.torrent_file_problem.as_deref();
+    }
+
+    pub(crate) fn trackers(&self) -> impl Iterator<Item = &str> {
+        return self.trackers.iter().map(String::as_str);
+    }
+
+    pub(crate) fn output_folder(&self) -> &std::path::Path {
+        return &self.output_folder;
+    }
+
+    pub(crate) fn only_files(&self) -> Option<&[usize]> {
+        return self.only_files.as_deref();
     }
 
     /// The full identity: `info_hash` is the primary 20-byte hash, `info_hash_v2` adds the v2
@@ -172,6 +193,7 @@ mod tests {
             output_folder: PathBuf::from("/downloads/x"),
             only_files: Some(vec![0, 2]),
             is_paused: false,
+            torrent_file_problem: None,
         };
     }
 
