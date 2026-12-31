@@ -155,12 +155,12 @@
     > `resolve_duplicate_connection` matched rivals by `remote_peer_id` and direction only, so a stranger could evict a peer: the dropped connection ends in `NotNeeded` with no requeue, and the real peer was lost until it dialled us or was announced again.
     > 
     > Fixed: rivals must also come from the same host (`same_host`, compared canonically so an IPv4-mapped IPv6 address counts as the IPv4 one). A dual-stack peer that connects over v4 and v6 at once now keeps both connections, as peers with different IDs do. Test: `a_stranger_claiming_a_peers_id_does_not_evict_it` in tests/protocol_duplicate_connections.rs (its "not closed" checks use the file's 2 s `closed_by_peer` window: an absence cannot be awaited). Unit tests for `same_host` in duplicate.rs.
-  - [ ] [P2] Restore waits for every torrent: an unresolved magnet fallback can block Session::new *(tags: persistence bug, priority: P2, id: i-tl45fyg3, created: 2026-12-31T11:10:23Z, updated: 2026-12-31T11:19:18Z)*
-    > Reproduced 2026-12-31 (b919a787, ignored test `startup_does_not_wait_for_a_magnet_that_cannot_resolve` in tests/restore_failures.rs). A torrent with a live tracker that has no peers and an empty saved .torrent file: after 10 s `Session::new_with_opts` is still starting, and the tracker had been asked for peers twice (once per swarm). Control: the same start with the file intact (run on a copy of the stored state) finishes at once.
+  - [x] [P2] Restore waits for every torrent: an unresolved magnet fallback can block Session::new *(tags: persistence bug, priority: P2, progress: 100, id: i-tl45fyg3, created: 2026-12-31T11:10:23Z, updated: 2026-12-31T11:37:01Z)*
+    > Fixed. Persisted torrents without a usable saved file (restored from a magnet) now restore in the background: tracked by the session, dropped when it stops, and `Session::wait_for_restore()` waits for them. Restores from a saved file stay inline. A fallback that finds its metadata is added under its stored id (the stores hand out ids above the stored ones: JSON max+1, Postgres a never-repeating sequence, so nothing added meanwhile can take it); one that fails is listed in the error state (6fd373ea).
     > 
-    > Cause (code): `restore_persisted_torrents` pushes one `add_torrent` future per stored torrent and loops until all have finished. A stored torrent without a usable .torrent file falls back to a magnet, and a magnet add resolves its metadata inside `add_torrent` before the torrent is registered, so with a peer source that never delivers the metadata it never finishes. Without any peer source it fails at once ("no known way to resolve peers") and is listed in the error state (6fd373ea), so that case is not affected.
+    > Tests (tests/restore_failures.rs): `startup_does_not_wait_for_a_magnet_that_cannot_resolve` (was: still starting after 10 s; fails again if the restore is put back inline) and `a_magnet_that_resolves_after_the_start_is_added_under_its_stored_id`.
     > 
-    > Fix to consider: add magnet fallbacks in the background and list them as failed only when resolution ends. Mind the id: `preferred_id` is used as is, so a torrent added meanwhile could take it. Remove the #[ignore] from the test when fixed.
+    > Known behaviour, not changed: while the metadata is being looked for, the torrent is not in the list (it is not registered until it has metadata, the same as a magnet added by hand); and stopping the session during that drops the fallback, leaving the stored entry for the next start. Adding the same magnet by hand meanwhile is serialized behind the fallback by the per-hash add lock (read from the code, not tested).
   - [x] [P1] Trackers given at add time are lost on restart when the torrent is restored from its saved file *(tags: persistence bug, progress: 100, id: i-9tpplbgj, created: 2026-12-31T11:19:18Z, updated: 2026-12-31T11:26:13Z)*
     > Fixed. `into_add_torrent` now passes the stored trackers as the add options' trackers on the saved-file path too, and `tracker_tiers_of` skips custom trackers the file already lists (and adds no empty tier), so a restart does not add a duplicate tier or announce twice. Tests: `trackers_added_with_a_torrent_survive_a_restart` (failed before with `[]`) and three unit tests in session/add.rs.
     > 
@@ -204,6 +204,8 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-31T11:37:01.772Z | i-tl45fyg3 | item_edited | body |
+| 2026-12-31T11:37:01.772Z | i-tl45fyg3 | status_changed | open → done |
 | 2026-12-31T11:26:13.596Z | i-9tpplbgj | item_edited | body |
 | 2026-12-31T11:26:13.596Z | i-9tpplbgj | status_changed | open → done |
 | 2026-12-31T11:19:18.168Z | i-9tpplbgj | item_created | Trackers given at add time are lost on restart when the torrent is restored from its saved file |
@@ -325,4 +327,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-31T11:26:13Z | checksum: sha256:03f6ba46c0bf3583b848484aa7a83fb1e95d00bbaa231a0f23bdd4e7e16ebea0 | entries: 72 | history: 118 -->
+<!-- saved: 2026-12-31T11:37:01Z | checksum: sha256:aa83f4fa46204796a46deac2b59f3d08c22bb971778872fc010cbe1a019f903a | entries: 72 | history: 120 -->
