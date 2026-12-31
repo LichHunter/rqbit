@@ -1,6 +1,7 @@
 use arc_swap::ArcSwapOption;
-use governor::DefaultDirectRateLimiter as RateLimiter;
 use governor::Quota;
+use governor::clock::MonotonicClock;
+use governor::state::{InMemoryState, direct::NotKeyed};
 use serde::Deserialize;
 use serde::Serialize;
 use std::num::NonZeroU32;
@@ -12,6 +13,11 @@ pub struct LimitsConfig {
     pub download_bps: Option<NonZeroU32>,
 }
 
+/// Paced by the monotonic clock, the one tokio's timers use. Not governor's default, which counts
+/// CPU cycles: a suspend resets that counter on some machines, and the limiter then stops
+/// refilling for as long as the counter takes to catch up, which can be days.
+type RateLimiter = governor::RateLimiter<NotKeyed, InMemoryState, MonotonicClock>;
+
 struct Limit {
     limiter: ArcSwapOption<RateLimiter>,
     current_bps: std::sync::atomic::AtomicU32,
@@ -20,7 +26,10 @@ struct Limit {
 impl Limit {
     fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<RateLimiter>> {
         let bps = bps?;
-        Some(Arc::new(RateLimiter::direct(Quota::per_second(bps))))
+        Some(Arc::new(RateLimiter::direct_with_clock(
+            Quota::per_second(bps),
+            MonotonicClock,
+        )))
     }
 
     fn new(bps: Option<NonZeroU32>) -> Self {
@@ -95,5 +104,53 @@ impl Limits {
             upload_bps: self.get_upload_bps(),
             download_bps: self.get_download_bps(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bps(value: u32) -> Option<NonZeroU32> {
+        return NonZeroU32::new(value);
+    }
+
+    #[tokio::test]
+    async fn a_request_within_the_burst_is_served_at_once() {
+        let limits = Limits::new(LimitsConfig {
+            upload_bps: bps(16384),
+            download_bps: None,
+        });
+        limits
+            .prepare_for_upload(bps(16384).unwrap())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_larger_than_the_burst_is_an_error_not_a_wait() {
+        let limits = Limits::new(LimitsConfig {
+            upload_bps: bps(1000),
+            download_bps: None,
+        });
+        assert!(limits.prepare_for_upload(bps(1001).unwrap()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn no_limit_never_waits_and_the_limit_can_be_changed() {
+        let limits = Limits::new(LimitsConfig::default());
+        limits
+            .prepare_for_download(bps(u32::MAX).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(limits.get_download_bps(), None);
+        limits.set_download_bps(bps(5));
+        assert_eq!(limits.get_download_bps(), bps(5));
+        assert!(limits.prepare_for_download(bps(6).unwrap()).await.is_err());
+        limits.set_download_bps(None);
+        limits
+            .prepare_for_download(bps(u32::MAX).unwrap())
+            .await
+            .unwrap();
     }
 }

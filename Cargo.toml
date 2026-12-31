@@ -118,7 +118,9 @@ directories = "6"
 encoding_rs = "0.8"
 futures = "0.3"
 gethostname = "1"
-governor = "0.10"
+# No `quanta` (the default clock): it counts CPU cycles, and the counter is reset by a suspend on
+# some machines, which freezes the limiter. `limits.rs` uses the monotonic clock instead.
+governor = { version = "0.10", default-features = false, features = ["std"] }
 hex = "0.4"
 home = "0.5"
 http = "1"
