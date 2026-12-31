@@ -64,6 +64,9 @@ pub enum WebSeedFault {
     /// The right headers (the full `Content-Length`), half of the body, then the connection
     /// is closed.
     Truncate,
+    /// Like [`Self::Truncate`], but the body is cut after this many bytes (all of it if it is
+    /// shorter), so that a test can say how much of a piece a client got before the failure.
+    TruncateAfter(usize),
     /// 302 with this `Location`: a path-absolute reference such as `/other/file.bin` (use
     /// [`WebSeedServer::file_url`] for an absolute URL).
     Redirect(String),
@@ -600,7 +603,10 @@ fn plan(state: &mut State, connection: u64, parsed: ParsedRequest) -> (WebSeedRe
         }
         _ => file_reply(&file, observation.range.as_deref(), &fault),
     };
-    if matches!(fault, Some(WebSeedFault::Truncate)) {
+    if matches!(
+        fault,
+        Some(WebSeedFault::Truncate | WebSeedFault::TruncateAfter(_))
+    ) {
         close = true;
     }
     reply.head_only = head_only;
@@ -658,10 +664,10 @@ fn file_reply(file: &WebSeedFile, range: Option<&str>, fault: &Option<WebSeedFau
             *byte ^= 0xff;
         }
     }
-    let send_len = if matches!(fault, Some(WebSeedFault::Truncate)) {
-        body.len() / 2
-    } else {
-        body.len()
+    let send_len = match fault {
+        Some(WebSeedFault::Truncate) => body.len() / 2,
+        Some(WebSeedFault::TruncateAfter(count)) => (*count).min(body.len()),
+        _ => body.len(),
     };
     return Reply {
         status,
@@ -1216,6 +1222,17 @@ mod tests {
         assert!(answer.truncated);
         assert_eq!(answer.body, fixture.content[..50]);
 
+        server.set_fault(WebSeedFault::TruncateAfter(30));
+        let answer = Raw::get(&server, "/seed.bin", Some("bytes=0-99")).await?;
+        assert_eq!(answer.header("content-length"), Some("100"));
+        assert!(answer.truncated);
+        assert_eq!(answer.body, fixture.content[..30]);
+        // More than the body has: all of it, and the answer is whole.
+        server.set_fault(WebSeedFault::TruncateAfter(500));
+        let answer = Raw::get(&server, "/seed.bin", Some("bytes=0-99")).await?;
+        assert!(!answer.truncated);
+        assert_eq!(answer.body, fixture.content[..100]);
+
         server.set_fault(WebSeedFault::Redirect("/other.bin".to_owned()));
         let answer = Raw::get(&server, "/seed.bin", None).await?;
         assert_eq!(answer.status, 302);
@@ -1238,6 +1255,8 @@ mod tests {
                 Some(WebSeedFault::ServerError),
                 Some(WebSeedFault::WrongBytes),
                 Some(WebSeedFault::Truncate),
+                Some(WebSeedFault::TruncateAfter(30)),
+                Some(WebSeedFault::TruncateAfter(500)),
                 Some(WebSeedFault::Redirect("/other.bin".to_owned())),
                 None,
             ]

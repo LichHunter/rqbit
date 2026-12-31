@@ -1991,6 +1991,7 @@ dependencies = [
  "http",
  "intervaltree",
  "itertools 0.14.0",
+ "libc",
  "librqbit-bencode",
  "librqbit-buffers",
  "librqbit-clone-to-owned",

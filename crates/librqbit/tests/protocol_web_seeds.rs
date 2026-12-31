@@ -404,3 +404,52 @@ async fn web_seeds_survive_a_restart_and_are_used_after_it() -> Result<()> {
     second.stop().await;
     return Ok(());
 }
+
+/// A web seed whose answer breaks off in the middle of a piece: the chunks that it got in are
+/// not kept as if they were the piece. Another web seed gets the piece whole, and what lands on
+/// disk is the torrent, byte for byte.
+///
+/// The torrent has pieces of four chunks and the first server cuts every answer off after two
+/// and a half. Two chunks of each piece it starts are written (and counted), the half chunk is
+/// not (it never made a chunk), and the piece is released with the chunks of the other half
+/// unmarked, for the second server to get in full. The second server is held until the first one
+/// has answered, so that the first one is certain to have started a piece.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_piece_that_breaks_off_half_way_is_got_whole_from_another_web_seed() -> Result<()> {
+    const PIECE: usize = 4 * 16384;
+    const CHUNKS_GOT: usize = 2 * 16384;
+    let fixture = TorrentFixture::single_file("broken.bin", 38, 8 * PIECE, PIECE)?;
+    let breaking = WebSeedServer::single_file(&fixture, &["breaking"]).await?;
+    let whole = WebSeedServer::single_file(&fixture, &["whole"]).await?;
+    breaking.set_fault(WebSeedFault::TruncateAfter(CHUNKS_GOT + 8192));
+    let hold = whole.hold_responses();
+    let fixture = fixture.with_url_list(vec![
+        breaking.base_url(&["breaking"]),
+        whole.base_url(&["whole"]),
+    ]);
+
+    let download = add(fixture.metainfo.clone(), None).await?;
+    breaking.wait_for_answered(1).await?;
+    hold.release();
+    completed(&download.handle).await?;
+
+    fixture.verify(&std::fs::read(download.root.path().join(&fixture.name))?)?;
+    // Every byte of the torrent was counted once when it was kept, and what the first server
+    // sent before it broke off came on top, in whole chunks.
+    let fetched = download
+        .handle
+        .stats()
+        .live
+        .context("the torrent is not live")?
+        .snapshot
+        .fetched_bytes;
+    let extra = fetched - fixture.content.len() as u64;
+    ensure!(
+        extra > 0 && extra.is_multiple_of(CHUNKS_GOT as u64),
+        "{extra} bytes were counted beyond the torrent's {}",
+        fixture.content.len()
+    );
+    ensure!(breaking.request_count() >= 1);
+    download.session.shutdown().await?;
+    return Ok(());
+}

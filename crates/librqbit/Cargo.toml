@@ -123,6 +123,8 @@ tracing-subscriber = { workspace = true, features = ["fmt", "std", "env-filter"]
 tokio-test.workspace = true
 tempfile.workspace = true
 pollster.workspace = true
+# setrlimit, for the test that shows a web seed does not allocate a whole piece.
+libc.workspace = true
 librqbit-protocol-test-support = { path = "../protocol_test_support" }
 
 [[test]]

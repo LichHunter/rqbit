@@ -19,7 +19,10 @@ use std::{
 };
 
 use anyhow::Context;
-use librqbit_core::lengths::ValidPieceIndex;
+use librqbit_core::{
+    constants::CHUNK_SIZE,
+    lengths::{ChunkInfo, ValidPieceIndex},
+};
 use peer_binary_protocol::Piece;
 use reqwest::StatusCode;
 use tracing::{debug, trace, warn};
@@ -30,11 +33,14 @@ use crate::{
     web_seed::{Segment, WebSeedLayout, segments},
 };
 
+use self::chunker::ChunkAssembler;
 use super::{
     TorrentStateLive, TorrentStateLocked,
     peer::stats::atomic::PeerCountersAtomic,
     piece_receive::{CorruptPiece, write_to_disk},
 };
+
+mod chunker;
 
 /// How long the server may take to answer, or to send the next part of the answer.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -48,10 +54,6 @@ const IDLE_RECHECK: Duration = Duration::from_secs(5);
 
 /// A web seed that sent this many pieces that failed their check is not used again.
 const MAX_STRIKES: u32 = 3;
-
-/// The size of what is taken from the download limits at a time: one chunk, the most that the
-/// limits are asked for.
-const LIMIT_STEP: usize = 16384;
 
 /// Why a request for part of a file did not give the bytes.
 #[derive(Debug, thiserror::Error)]
@@ -74,8 +76,6 @@ enum FetchError {
     Request(#[source] reqwest::Error),
     #[error("nothing from the server for {0:?}")]
     Timeout(Duration),
-    #[error("waiting for the download limits: {0}")]
-    Limits(#[source] crate::Error),
 }
 
 /// What to do about a failed request.
@@ -100,8 +100,7 @@ impl FetchError {
             FetchError::Status(_)
             | FetchError::WrongLength { .. }
             | FetchError::Request(_)
-            | FetchError::Timeout(_)
-            | FetchError::Limits(_) => Remedy::Retry,
+            | FetchError::Timeout(_) => Remedy::Retry,
         }
     }
 }
@@ -110,6 +109,8 @@ impl FetchError {
 enum PieceError {
     /// A request failed. `file` is the entry of the file list it was for.
     Fetch { file: usize, error: FetchError },
+    /// Waiting for the download limits failed; trying again may work.
+    Limits(crate::Error),
     /// The piece came, and did not match its hash.
     Corrupt,
     /// Something that no server can fix (a write failed, the torrent is shutting down).
@@ -216,6 +217,15 @@ impl TorrentStateLive {
                     }
                     warn!(url = %seed.url, strikes = seed.strikes, "web seed sent a piece that failed its check");
                 }
+                Err(PieceError::Limits(error)) => {
+                    self.release_web_seed_pieces(&seed)?;
+                    let wait = FIRST_BACKOFF
+                        .saturating_mul(1 << seed.failures.min(6))
+                        .min(MAX_BACKOFF);
+                    seed.failures = seed.failures.saturating_add(1);
+                    debug!(url = %seed.url, ?wait, "web seed could not wait for the download limits, will retry: {error}");
+                    tokio::time::sleep(wait).await;
+                }
                 Err(PieceError::Fetch { file, error }) => {
                     self.release_web_seed_pieces(&seed)?;
                     match error.remedy() {
@@ -298,6 +308,10 @@ impl TorrentStateLive {
     }
 
     /// Gets all of a piece from the web seed, and has it written and checked.
+    ///
+    /// The bytes are not collected: they are cut into chunks as they come in and each chunk is
+    /// written at once, so what is held is a chunk and a part of an HTTP body, however long the
+    /// piece is.
     async fn get_piece_from_web_seed(
         &self,
         seed: &SeedState,
@@ -309,13 +323,14 @@ impl TorrentStateLive {
             .context("bug: the piece is not in the file list")
             .map_err(PieceError::Other)?;
 
-        let mut data = Vec::with_capacity(self.lengths.piece_length(piece) as usize);
+        let mut writer = PieceWriter {
+            state: self,
+            seed,
+            assembler: ChunkAssembler::new(self.lengths.iter_chunk_infos(piece)),
+        };
         for part in parts {
             match part {
-                Segment::Zeros { len } => {
-                    // Padding is never longer than the piece that holds it.
-                    data.resize(data.len() + part_len(len), 0)
-                }
+                Segment::Zeros { len } => writer.push_zeros(len).await?,
                 Segment::File {
                     file_index,
                     range_in_file,
@@ -326,84 +341,52 @@ impl TorrentStateLive {
                         .context("bug: asked for a file that has no URL")
                         .map_err(PieceError::Other)?;
                     let file_len = self.metadata.file_infos[file_index].len;
-                    self.fetch_range(seed, &url, file_len, range_in_file, &mut data)
+                    self.fetch_range(seed, &url, file_len, range_in_file, &mut writer)
                         .await
-                        .map_err(|error| PieceError::Fetch {
-                            file: file_index,
-                            error,
+                        .map_err(|error| match error {
+                            RangeError::Fetch(error) => PieceError::Fetch {
+                                file: file_index,
+                                error,
+                            },
+                            RangeError::Piece(error) => error,
                         })?;
                 }
             }
         }
-        if data.len() as u64 != len {
+        if !writer.assembler.is_complete() {
             return Err(PieceError::Other(anyhow::anyhow!(
-                "bug: the parts of piece {} add up to {} bytes, not {len}",
+                "bug: the parts of piece {} do not add up to its {len} bytes",
                 piece.get(),
-                data.len()
             )));
-        }
-
-        self.stats.fetched_bytes.fetch_add(len, Ordering::Relaxed);
-        self.session_stats
-            .counters
-            .fetched_bytes
-            .fetch_add(len, Ordering::Relaxed);
-
-        for chunk in self.lengths.iter_chunk_infos(piece) {
-            let block = &data[chunk.offset as usize..(chunk.offset + chunk.size) as usize];
-            let message = Piece::from_data(piece.get(), chunk.offset, block);
-            let written = self
-                .torrent()
-                .spawner
-                .block_in_place_with_semaphore(|| {
-                    write_to_disk(self, seed.addr, &seed.counters, &message, &chunk)
-                })
-                .await;
-            if let Err(e) = written {
-                return Err(match e.downcast_ref::<CorruptPiece>() {
-                    Some(_) => PieceError::Corrupt,
-                    None => PieceError::Other(
-                        e.context(format!("error processing a chunk of a web seed: {chunk:?}")),
-                    ),
-                });
-            }
         }
         Ok(())
     }
 
-    /// Appends `range` of the file at `url` to `data`.
-    async fn fetch_range(
+    /// Reads `range` of the file at `url` and gives it to `writer`.
+    async fn fetch_range<I: Iterator<Item = ChunkInfo>>(
         &self,
         seed: &SeedState,
         url: &Url,
         file_len: u64,
         range: Range<u64>,
-        data: &mut Vec<u8>,
-    ) -> Result<(), FetchError> {
+        writer: &mut PieceWriter<'_, I>,
+    ) -> Result<(), RangeError> {
         let expected = range.end - range.start;
-        let request = seed
-            .client
-            .get(url.clone())
-            .header(
-                reqwest::header::RANGE,
-                format!("bytes={}-{}", range.start, range.end - 1),
-            )
-            .send();
-        let mut response = tokio::time::timeout(READ_TIMEOUT, request)
-            .await
-            .map_err(|_| FetchError::Timeout(READ_TIMEOUT))?
-            .map_err(FetchError::Request)?;
+        let mut response =
+            tokio::time::timeout(READ_TIMEOUT, send_range_request(&seed.client, url, &range))
+                .await
+                .map_err(|_| FetchError::Timeout(READ_TIMEOUT))??;
 
         match response.status() {
             StatusCode::PARTIAL_CONTENT => {}
-            StatusCode::OK => return Err(FetchError::RangeIgnored),
+            StatusCode::OK => return Err(FetchError::RangeIgnored.into()),
             status @ (StatusCode::NOT_FOUND
             | StatusCode::GONE
-            | StatusCode::RANGE_NOT_SATISFIABLE) => return Err(FetchError::Missing(status)),
+            | StatusCode::RANGE_NOT_SATISFIABLE) => return Err(FetchError::Missing(status).into()),
             status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
-                return Err(FetchError::Denied(status));
+                return Err(FetchError::Denied(status).into());
             }
-            status => return Err(FetchError::Status(status)),
+            status => return Err(FetchError::Status(status).into()),
         }
 
         let content_range = response
@@ -419,7 +402,8 @@ impl TorrentStateLive {
                 range.end - 1,
                 content_range.first,
                 content_range.last
-            )));
+            ))
+            .into());
         }
         if let Some(total) = content_range.total
             && total != file_len
@@ -427,10 +411,11 @@ impl TorrentStateLive {
             return Err(FetchError::WrongSize {
                 got: total,
                 expected: file_len,
-            });
+            }
+            .into());
         }
 
-        let before = data.len();
+        let mut got = 0u64;
         loop {
             let part = tokio::time::timeout(READ_TIMEOUT, response.chunk())
                 .await
@@ -439,29 +424,138 @@ impl TorrentStateLive {
             let Some(part) = part else {
                 break;
             };
-            let got = (data.len() - before + part.len()) as u64;
+            got += part.len() as u64;
             if got > expected {
-                return Err(FetchError::WrongLength { got, expected });
+                return Err(FetchError::WrongLength { got, expected }.into());
             }
-            for step in part.chunks(LIMIT_STEP) {
-                self.wait_for_download_ratelimits(u32::try_from(step.len()).unwrap_or(u32::MAX))
-                    .await
-                    .map_err(FetchError::Limits)?;
-            }
-            data.extend_from_slice(&part);
+            writer.push(&part).await?;
         }
-        let got = (data.len() - before) as u64;
         if got != expected {
-            data.truncate(before);
-            return Err(FetchError::WrongLength { got, expected });
+            return Err(FetchError::WrongLength { got, expected }.into());
         }
         Ok(())
     }
 }
 
-/// The length of a part that lies within a piece, which is far below `usize::MAX`.
-fn part_len(len: u64) -> usize {
-    usize::try_from(len).unwrap_or(usize::MAX)
+/// Sends the request for `range` of a file, and gives the answer once its head is in.
+///
+/// This is the only place where the web seed task sends a request.
+async fn send_range_request(
+    client: &reqwest::Client,
+    url: &Url,
+    range: &Range<u64>,
+) -> Result<reqwest::Response, FetchError> {
+    client
+        .get(url.clone())
+        .header(
+            reqwest::header::RANGE,
+            format!("bytes={}-{}", range.start, range.end - 1),
+        )
+        .send()
+        .await
+        .map_err(FetchError::Request)
+}
+
+/// Why reading a range for a piece stopped.
+enum RangeError {
+    Fetch(FetchError),
+    Piece(PieceError),
+}
+
+impl From<FetchError> for RangeError {
+    fn from(error: FetchError) -> Self {
+        RangeError::Fetch(error)
+    }
+}
+
+impl From<PieceError> for RangeError {
+    fn from(error: PieceError) -> Self {
+        RangeError::Piece(error)
+    }
+}
+
+/// Takes the bytes of a piece as they come and writes them chunk by chunk.
+struct PieceWriter<'a, I> {
+    state: &'a TorrentStateLive,
+    seed: &'a SeedState,
+    assembler: ChunkAssembler<I>,
+}
+
+/// Zeros for the padding of a torrent, which is never asked of a server.
+static ZEROS: [u8; CHUNK_SIZE as usize] = [0; CHUNK_SIZE as usize];
+
+impl<I: Iterator<Item = ChunkInfo>> PieceWriter<'_, I> {
+    /// `len` zero bytes, as padding gives them.
+    async fn push_zeros(&mut self, mut len: u64) -> Result<(), PieceError> {
+        while len > 0 {
+            let step = ZEROS.len().min(usize::try_from(len).unwrap_or(usize::MAX));
+            self.push(&ZEROS[..step]).await?;
+            len -= u64::try_from(step).unwrap_or(len);
+        }
+        Ok(())
+    }
+
+    /// Takes the next bytes of the piece, and writes the chunks that they complete.
+    async fn push(&mut self, mut bytes: &[u8]) -> Result<(), PieceError> {
+        loop {
+            let next = self
+                .assembler
+                .next_chunk(&mut bytes)
+                .map_err(|e| PieceError::Other(anyhow::anyhow!("bug: {e}")))?;
+            let Some((chunk, block)) = next else {
+                return Ok(());
+            };
+            Self::write_chunk(self.state, self.seed, chunk, block).await?;
+        }
+    }
+
+    async fn write_chunk(
+        state: &TorrentStateLive,
+        seed: &SeedState,
+        chunk: ChunkInfo,
+        block: &[u8],
+    ) -> Result<(), PieceError> {
+        // Like for a peer: a chunk of nothing but padding is not part of the download.
+        if state.padding.is_padding_chunk(&state.lengths, &chunk) {
+            return Ok(());
+        }
+        state
+            .wait_for_download_ratelimits(chunk.size)
+            .await
+            .map_err(PieceError::Limits)?;
+        let message = Piece::from_data(chunk.piece_index.get(), chunk.offset, block);
+        let written = state
+            .torrent()
+            .spawner
+            .block_in_place_with_semaphore(|| {
+                write_to_disk(state, seed.addr, &seed.counters, &message, &chunk)
+            })
+            .await;
+        let corrupt = match written {
+            Ok(()) => false,
+            Err(e) if e.downcast_ref::<CorruptPiece>().is_some() => true,
+            Err(e) => {
+                return Err(PieceError::Other(e.context(format!(
+                    "error processing a chunk of a web seed: {chunk:?}"
+                ))));
+            }
+        };
+        let size = u64::from(chunk.size);
+        seed.counters
+            .fetched_bytes
+            .fetch_add(size, Ordering::Relaxed);
+        seed.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
+        state.stats.fetched_bytes.fetch_add(size, Ordering::Relaxed);
+        state
+            .session_stats
+            .counters
+            .fetched_bytes
+            .fetch_add(size, Ordering::Relaxed);
+        if corrupt {
+            return Err(PieceError::Corrupt);
+        }
+        Ok(())
+    }
 }
 
 /// The part of a `Content-Range: bytes first-last/total` header that is used.
