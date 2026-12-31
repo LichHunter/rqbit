@@ -747,6 +747,7 @@ fn session_options(
         allow_local_web_seeds: opts.allow_local_web_seeds,
         client_name_and_version: None,
         choke: Default::default(),
+        web_seed: Default::default(),
     }
 }
 

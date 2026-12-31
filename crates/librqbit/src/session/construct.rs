@@ -221,6 +221,18 @@ impl HttpClientFactory {
         })
     }
 
+    /// The resolver for hostnames in magnet `x.pe`. A configured resolver always wins; a bind
+    /// device also forces ours so lookups stay on the VPN device rather than going through the
+    /// OS resolver.
+    fn peer_dns_resolver(
+        &self,
+        opts: &SessionOptions,
+        bind_device: Option<&BindDevice>,
+    ) -> Option<TrackerDnsResolver> {
+        (opts.tracker_dns_resolver.is_some() || bind_device.is_some())
+            .then(|| self.resolver.clone())
+    }
+
     fn build(&self, source: Option<IpAddr>) -> anyhow::Result<reqwest::Client> {
         self.builder(source)?
             .build()
@@ -443,11 +455,7 @@ impl Session {
             network.bind_device.as_ref(),
             &client_name_and_version,
         )?;
-        // A configured resolver always wins; a bind device also forces ours so lookups
-        // stay on the VPN device rather than going through the OS resolver.
-        let peer_dns_resolver = (opts.tracker_dns_resolver.is_some()
-            || network.bind_device.is_some())
-        .then(|| http.resolver.clone());
+        let peer_dns_resolver = http.peer_dns_resolver(&opts, network.bind_device.as_ref());
         let reqwest_client = http.build(None)?;
 
         let stream_connector = create_stream_connector(&opts, &network, proxy_config).await?;
@@ -483,6 +491,7 @@ impl Session {
             default_storage_factory: opts.default_storage_factory,
             reqwest_client,
             web_seed_http: http.build_web_seed_http()?,
+            web_seed_options: opts.web_seed,
             connector: stream_connector,
             peer_dns_resolver,
             root_span: opts.root_span,

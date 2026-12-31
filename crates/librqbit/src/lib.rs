@@ -87,6 +87,7 @@ mod vectored_traits;
 #[cfg(feature = "watch")]
 pub mod watch;
 mod web_seed;
+mod web_seed_options;
 
 pub use error::{Error, Result};
 
@@ -112,6 +113,7 @@ pub use torrent_state::{
     TorrentStatsState, live::holepunch::HolepunchStats,
 };
 pub use type_aliases::{FileInfos, SwarmPeer};
+pub use web_seed_options::WebSeedOptions;
 
 pub use buffers::*;
 pub use clone_to_owned::CloneToOwned;

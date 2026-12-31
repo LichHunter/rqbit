@@ -26,6 +26,7 @@ use crate::{
     storage::BoxStorageFactory,
     stream_connect::ConnectionOptions,
     torrent_state::{ManagedTorrentHandle, TorrentMetadata, live::choker::ChokeConfig},
+    web_seed_options::WebSeedOptions,
 };
 
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
@@ -307,6 +308,9 @@ pub struct SessionOptions {
     /// Override the client name and version used in User-Agent headers and
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
+
+    /// Timeouts, backoff and limits for BEP 19 web seeds.
+    pub web_seed: WebSeedOptions,
 }
 
 impl Default for SessionOptions {
@@ -340,6 +344,7 @@ impl Default for SessionOptions {
             tracker_dns_resolver: None,
             allow_local_web_seeds: false,
             client_name_and_version: None,
+            web_seed: WebSeedOptions::default(),
         }
     }
 }

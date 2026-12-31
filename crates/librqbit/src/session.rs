@@ -99,6 +99,7 @@ pub struct Session {
     peer_dns_resolver: Option<TrackerDnsResolver>,
     reqwest_client: reqwest::Client,
     web_seed_http: WebSeedHttp,
+    web_seed_options: crate::WebSeedOptions,
     tracker_client: TrackerClient,
     tracker_external_addresses: RwLock<Vec<TrackerExternalAddress>>,
     local_addresses: LocalAddressTracker,
@@ -228,6 +229,11 @@ impl Session {
     /// `WebSeedHttp::client`, `redirect_decision` and the `legacy` client.
     pub(crate) fn web_seed_client(&self) -> &reqwest::Client {
         self.web_seed_http.client()
+    }
+
+    /// The timeouts, backoff and limits for web seeds.
+    pub(crate) fn web_seed_options(&self) -> &crate::WebSeedOptions {
+        &self.web_seed_options
     }
 
     pub(crate) fn rs(&self) -> Option<tracing::Id> {

@@ -29,11 +29,15 @@ use tracing::{debug, trace, warn};
 use url::Url;
 
 use crate::{
+    WebSeedOptions,
     piece_tracker::{AcquireRequest, AcquireResult},
     web_seed::{Segment, WebSeedLayout, segments},
 };
 
-use self::chunker::ChunkAssembler;
+use self::{
+    chunker::ChunkAssembler,
+    timing::{Backoff, Strikes},
+};
 use super::{
     TorrentStateLive, TorrentStateLocked,
     peer::stats::atomic::PeerCountersAtomic,
@@ -43,19 +47,7 @@ use super::{
 mod chunker;
 #[cfg(test)]
 mod steal_tests;
-
-/// How long the server may take to answer, or to send the next part of the answer.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The wait after the first failure that may go away, doubled for each one that follows.
-const FIRST_BACKOFF: Duration = Duration::from_secs(1);
-const MAX_BACKOFF: Duration = Duration::from_secs(60);
-
-/// How long a web seed with nothing to do waits before it looks again.
-const IDLE_RECHECK: Duration = Duration::from_secs(5);
-
-/// A web seed that sent this many pieces that failed their check is not used again.
-const MAX_STRIKES: u32 = 3;
+mod timing;
 
 /// Why a request for part of a file did not give the bytes.
 #[derive(Debug, thiserror::Error)]
@@ -132,24 +124,28 @@ fn web_seed_address(index: usize) -> SocketAddr {
     )
 }
 
-/// Waits for a wake-up, or the timer if there is none: like the requester of a peer, a web seed
-/// does not get told of every change that makes a piece wanted.
-async fn wait_for(notified: tokio::sync::futures::Notified<'_>) {
-    let _ = tokio::time::timeout(IDLE_RECHECK, notified).await;
-}
-
 /// What a web seed task knows about its server.
 struct SeedState {
     url: Url,
     addr: SocketAddr,
     layout: WebSeedLayout,
     client: reqwest::Client,
+    options: WebSeedOptions,
     counters: PeerCountersAtomic,
     /// Entries of the file list that the server does not have.
     dropped_files: HashSet<usize>,
-    strikes: u32,
-    /// Failures in a row that may go away.
-    failures: u32,
+    /// Pieces that failed their check.
+    strikes: Strikes,
+    /// The wait after failures in a row that may go away.
+    backoff: Backoff,
+}
+
+impl SeedState {
+    /// Waits for a wake-up, or the timer if there is none: like the requester of a peer, a web
+    /// seed does not get told of every change that makes a piece wanted.
+    async fn wait_for(&self, notified: tokio::sync::futures::Notified<'_>) {
+        let _ = tokio::time::timeout(self.options.idle_recheck, notified).await;
+    }
 }
 
 impl SeedState {
@@ -179,14 +175,16 @@ impl TorrentStateLive {
         let Some(session) = self.torrent().session.upgrade() else {
             return Ok(());
         };
+        let options = session.web_seed_options().clone();
         let mut seed = SeedState {
             addr: web_seed_address(index),
             layout: WebSeedLayout::new(&self.metadata),
             client: session.web_seed_client().clone(),
             counters: PeerCountersAtomic::default(),
             dropped_files: HashSet::new(),
-            strikes: 0,
-            failures: 0,
+            strikes: Strikes::new(options.max_strikes),
+            backoff: Backoff::new(options.first_backoff, options.max_backoff),
+            options,
             url,
         };
         drop(session);
@@ -195,20 +193,20 @@ impl TorrentStateLive {
             // Created before looking, so that a piece that turns up meanwhile is not missed.
             let notified = self.new_pieces_notify.notified();
             if self.is_finished_and_no_active_streams() {
-                // Nothing to get now. Selecting more files or streaming wakes this up, and
-                // the timer covers what does not.
-                wait_for(notified).await;
+                // Nothing to get now. Selecting more files wakes this up, and the timer covers
+                // what does not.
+                seed.wait_for(notified).await;
                 continue;
             }
             let Some(piece) = self.acquire_piece_for_web_seed(&seed)? else {
                 debug!(url = %seed.url, "web seed: no piece to get from it");
-                wait_for(notified).await;
+                seed.wait_for(notified).await;
                 continue;
             };
             trace!(url = %seed.url, piece = piece.get(), "web seed: getting a piece");
 
             match self.get_piece_from_web_seed(&seed, piece).await {
-                Ok(()) => seed.failures = 0,
+                Ok(()) => seed.backoff.reset(),
                 Err(PieceError::NoLongerOurs) => {
                     // Nothing is wrong with the server, and the piece is not ours to release.
                     debug!(url = %seed.url, piece = piece.get(), "web seed: the piece was taken over, not getting it any more");
@@ -218,20 +216,17 @@ impl TorrentStateLive {
                     return Err(crate::Error::Anyhow(e));
                 }
                 Err(PieceError::Corrupt) => {
-                    seed.strikes += 1;
+                    let banned = seed.strikes.add();
                     self.release_web_seed_pieces(&seed)?;
-                    if seed.strikes >= MAX_STRIKES {
-                        warn!(url = %seed.url, "web seed sent {} pieces that failed their check, not using it again", seed.strikes);
+                    if banned {
+                        warn!(url = %seed.url, "web seed sent {} pieces that failed their check, not using it again", seed.strikes.count());
                         return Ok(());
                     }
-                    warn!(url = %seed.url, strikes = seed.strikes, "web seed sent a piece that failed its check");
+                    warn!(url = %seed.url, strikes = seed.strikes.count(), "web seed sent a piece that failed its check");
                 }
                 Err(PieceError::Limits(error)) => {
                     self.release_web_seed_pieces(&seed)?;
-                    let wait = FIRST_BACKOFF
-                        .saturating_mul(1 << seed.failures.min(6))
-                        .min(MAX_BACKOFF);
-                    seed.failures = seed.failures.saturating_add(1);
+                    let wait = seed.backoff.failed();
                     debug!(url = %seed.url, ?wait, "web seed could not wait for the download limits, will retry: {error}");
                     tokio::time::sleep(wait).await;
                 }
@@ -247,10 +242,7 @@ impl TorrentStateLive {
                             seed.dropped_files.insert(file);
                         }
                         Remedy::Retry => {
-                            let wait = FIRST_BACKOFF
-                                .saturating_mul(1 << seed.failures.min(6))
-                                .min(MAX_BACKOFF);
-                            seed.failures = seed.failures.saturating_add(1);
+                            let wait = seed.backoff.failed();
                             debug!(url = %seed.url, ?wait, "web seed failed, will retry: {error}");
                             tokio::time::sleep(wait).await;
                         }
@@ -403,10 +395,13 @@ impl TorrentStateLive {
         writer: &mut PieceWriter<'_, I>,
     ) -> Result<(), RangeError> {
         let expected = range.end - range.start;
-        let mut response =
-            tokio::time::timeout(READ_TIMEOUT, send_range_request(&seed.client, url, &range))
-                .await
-                .map_err(|_| FetchError::Timeout(READ_TIMEOUT))??;
+        let first_byte_timeout = seed.options.first_byte_timeout;
+        let mut response = tokio::time::timeout(
+            first_byte_timeout,
+            send_range_request(&seed.client, url, &range),
+        )
+        .await
+        .map_err(|_| FetchError::Timeout(first_byte_timeout))??;
 
         match response.status() {
             StatusCode::PARTIAL_CONTENT => {}
@@ -448,9 +443,10 @@ impl TorrentStateLive {
 
         let mut got = 0u64;
         loop {
-            let part = tokio::time::timeout(READ_TIMEOUT, response.chunk())
+            let read_timeout = seed.options.read_timeout;
+            let part = tokio::time::timeout(read_timeout, response.chunk())
                 .await
-                .map_err(|_| FetchError::Timeout(READ_TIMEOUT))?
+                .map_err(|_| FetchError::Timeout(read_timeout))?
                 .map_err(FetchError::Request)?;
             let Some(part) = part else {
                 break;
@@ -681,7 +677,10 @@ mod tests {
             }),
             "retry"
         );
-        assert_eq!(remedy(FetchError::Timeout(READ_TIMEOUT)), "retry");
+        assert_eq!(
+            remedy(FetchError::Timeout(Duration::from_secs(30))),
+            "retry"
+        );
     }
 
     #[test]
