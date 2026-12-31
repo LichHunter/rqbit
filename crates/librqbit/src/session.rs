@@ -14,6 +14,10 @@ pub(crate) mod web_seed_http;
 
 #[cfg(test)]
 mod listener_tests;
+#[cfg(test)]
+mod policy_tests;
+#[cfg(test)]
+mod torrent_download_tests;
 
 use std::{
     borrow::Cow,
@@ -97,7 +101,8 @@ pub struct Session {
     pub(crate) connector: Arc<StreamConnector>,
     // Resolver for hostnames in magnet `x.pe`; None means the OS resolver (no bind device).
     peer_dns_resolver: Option<TrackerDnsResolver>,
-    reqwest_client: reqwest::Client,
+    /// Fetches `.torrent` files that a URL names, under the address policy of `for_fetch`.
+    torrent_http: crate::policy_http::PolicyHttp,
     web_seed_http: WebSeedHttp,
     web_seed_options: crate::WebSeedOptions,
     tracker_client: TrackerClient,

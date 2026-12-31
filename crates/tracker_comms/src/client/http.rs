@@ -44,20 +44,26 @@ async fn response_bytes(mut response: reqwest::Response) -> anyhow::Result<Vec<u
     return Ok(bytes);
 }
 
-async fn fetch(
-    route: &TrackerRoute,
-    target: impl reqwest::IntoUrl,
-) -> anyhow::Result<(reqwest::StatusCode, Vec<u8>)> {
-    let response = route
-        .http
-        .get(target)
-        .timeout(HTTP_TIMEOUT)
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
-    let status = response.status();
-    let bytes = response_bytes(response).await?;
-    return Ok((status, bytes));
+impl TrackerClient {
+    async fn fetch(
+        &self,
+        route: &TrackerRoute,
+        target: Url,
+    ) -> anyhow::Result<(reqwest::StatusCode, Vec<u8>)> {
+        let response = match &self.http_gate {
+            Some(gate) => gate.get(route.source, target, HTTP_TIMEOUT).await?,
+            None => route
+                .http
+                .get(target)
+                .timeout(HTTP_TIMEOUT)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?,
+        };
+        let status = response.status();
+        let bytes = response_bytes(response).await?;
+        return Ok((status, bytes));
+    }
 }
 
 fn announce_target(url: &Url, request: &TrackerAnnounce) -> Url {
@@ -96,7 +102,7 @@ impl TrackerClient {
     ) -> anyhow::Result<ScrapeResponse> {
         let request =
             tracker_comms_http::scrape_query(&tracker_comms_http::scrape_url(url)?, hashes)?;
-        let (status, bytes) = fetch(route, request).await?;
+        let (status, bytes) = self.fetch(route, request).await?;
         if let Some(failure) = tracker_comms_http::parse_failure(&bytes) {
             return Err(failure.into());
         }
@@ -110,7 +116,7 @@ impl TrackerClient {
         url: &Url,
         request: &TrackerAnnounce,
     ) -> anyhow::Result<TrackerAnnounceResponse> {
-        let (status, bytes) = fetch(route, announce_target(url, request)).await?;
+        let (status, bytes) = self.fetch(route, announce_target(url, request)).await?;
         if let Some(failure) = tracker_comms_http::parse_failure(&bytes) {
             return Err(failure.into());
         }

@@ -68,11 +68,13 @@ mod peer_info_reader;
 pub mod piece_layers;
 mod piece_tracker;
 pub mod piece_verifier;
+mod policy_http;
 mod read_buf;
 mod session;
 mod session_persistence;
 pub mod session_stats;
 pub mod spawn_utils;
+mod tracker_gate;
 mod url_policy;
 
 pub mod storage;

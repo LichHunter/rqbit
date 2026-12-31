@@ -14,7 +14,7 @@ use librqbit_core::{
 use serde::Serialize;
 use tracing::{trace, warn};
 
-use crate::torrent_state::TorrentMetadata;
+use crate::{policy_http::PolicyHttp, torrent_state::TorrentMetadata};
 
 pub(crate) struct ParsedTorrentFile {
     /// The top-level fields that don't depend on the info dict.
@@ -200,23 +200,71 @@ pub(crate) fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFi
     parse_v1_torrent(bytes, v2_half.map(|half| half.v2))
 }
 
+/// Download the `.torrent` file at `url`, with the redirects and the address rules of
+/// [`PolicyHttp`]. A refusal of the policy is in the error chain as
+/// [`crate::url_policy::UrlBlocked`].
+///
+/// The file is at most [`MAX_TORRENT_FILE_BYTES`]: see [`TorrentFileTooLarge`].
 pub(super) async fn torrent_from_url(
-    reqwest_client: &reqwest::Client,
+    http: &PolicyHttp,
     url: &str,
 ) -> anyhow::Result<ParsedTorrentFile> {
-    let response = reqwest_client
-        .get(url)
-        .send()
+    torrent_from_url_with_limit(http, url, MAX_TORRENT_FILE_BYTES).await
+}
+
+/// The most that a `.torrent` file downloaded from a URL may have, in bytes.
+///
+/// The metadata that peers send (BEP 9) is capped at 32 MiB (`peer_info_reader`), and that is
+/// the info dict alone. A file adds the trackers and web seeds, and for a v2 torrent the piece
+/// layers (32 bytes per piece: a terabyte in 1 MiB pieces is 32 MiB), so the cap here is twice
+/// that: no honest file is anywhere near it, and a server that sends more is refused before it
+/// can use the memory of the process.
+pub(super) const MAX_TORRENT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A `.torrent` file that is larger than the limit: refused by its `Content-Length`, or when the
+/// body goes past the limit. The rest of the body is never read, and the connection is dropped.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
+#[error("the torrent file is larger than the limit of {limit} bytes")]
+pub(crate) struct TorrentFileTooLarge {
+    pub limit: u64,
+}
+
+/// [`torrent_from_url`] with another limit, for the tests.
+pub(super) async fn torrent_from_url_with_limit(
+    http: &PolicyHttp,
+    url: &str,
+    limit: u64,
+) -> anyhow::Result<ParsedTorrentFile> {
+    let parsed = url::Url::parse(url).with_context(|| format!("invalid torrent URL {url:?}"))?;
+    let mut response = http
+        .send(&parsed, |request| request)
         .await
         .context("error downloading torrent metadata")?;
     if !response.status().is_success() {
         bail!("GET {} returned {}", url, response.status())
     }
-    let b = response
-        .bytes()
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit)
+    {
+        return Err(TorrentFileTooLarge { limit }.into());
+    }
+    // The capacity is what the server says, up to the limit (a lie costs no more than that).
+    let capacity = response
+        .content_length()
+        .map_or(0, |length| length.min(limit));
+    let mut body = Vec::with_capacity(usize::try_from(capacity).unwrap_or(0));
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .with_context(|| format!("error reading response body from {url}"))?;
-    torrent_from_bytes(b).context("error decoding torrent")
+        .with_context(|| format!("error reading response body from {url}"))?
+    {
+        if (body.len() as u64).saturating_add(chunk.len() as u64) > limit {
+            return Err(TorrentFileTooLarge { limit }.into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    torrent_from_bytes(Bytes::from(body)).context("error decoding torrent")
 }
 
 fn torrent_file_from_info_bytes(info_bytes: &[u8], trackers: &[url::Url]) -> anyhow::Result<Bytes> {

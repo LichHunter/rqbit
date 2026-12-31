@@ -24,12 +24,14 @@ use crate::{
     limits::Limits,
     listen::ListenResult,
     local_address::LocalAddressTracker,
+    policy_http::PolicyHttp,
     session_persistence::{
         SerializedTorrent, SessionPersistenceStore, json::JsonSessionPersistenceStore,
     },
     session_stats::SessionStats,
     spawn_utils::BlockingSpawner,
     stream_connect::{SocksProxyConfig, StreamConnector, StreamConnectorArgs},
+    tracker_gate::{TrackerGate, udp_address_filter},
     url_policy::AddressPolicy,
 };
 
@@ -252,6 +254,22 @@ impl HttpClientFactory {
         .context("error building the web seed HTTP(S) client")
     }
 
+    /// A client under `policy` (trackers, `.torrent` URLs), bound to `source` if given: the
+    /// same proxy, device and resolver as the others.
+    fn build_policy_http(
+        &self,
+        source: Option<IpAddr>,
+        policy: AddressPolicy,
+    ) -> anyhow::Result<PolicyHttp> {
+        PolicyHttp::build(
+            &mut || self.builder_without_resolver(source),
+            Arc::new(self.resolver.clone()),
+            proxy_hosts(self.proxy_url.as_deref(), |name| std::env::var(name).ok()),
+            policy,
+        )
+        .context("error building the HTTP(S) client")
+    }
+
     fn builder(&self, source: Option<IpAddr>) -> anyhow::Result<reqwest::ClientBuilder> {
         Ok(self
             .builder_without_resolver(source)?
@@ -365,6 +383,11 @@ async fn build_tracker_client(
         .context("error creating UDP tracker client")?;
 
     let mut tracker_routes = Vec::new();
+    // The requests of the routes are made by these, under the address policy of trackers.
+    let mut gated = HashMap::from([(
+        None,
+        http.build_policy_http(None, AddressPolicy::tracker())?,
+    )]);
     for source in tracker_source_addresses(opts, network.listen.as_ref()) {
         validate_tracker_source(source, opts.ipv4_only)?;
         if tracker_routes
@@ -373,6 +396,10 @@ async fn build_tracker_client(
         {
             continue;
         }
+        gated.insert(
+            Some(source),
+            http.build_policy_http(Some(source), AddressPolicy::tracker())?,
+        );
         tracker_routes.push(TrackerRoute {
             source: Some(source),
             http: http.build(Some(source))?,
@@ -381,6 +408,8 @@ async fn build_tracker_client(
     }
     Ok(TrackerClient::new(reqwest_client, udp_tracker_client)
         .with_routes(tracker_routes)
+        .with_http_gate(Arc::new(TrackerGate::new(gated)))
+        .with_address_filter(udp_address_filter(AddressPolicy::tracker()))
         .with_resolver(http.resolver.clone())
         .with_ipv4_only(opts.ipv4_only))
 }
@@ -489,7 +518,7 @@ impl Session {
             announce_port: network.listen.as_ref().and_then(|l| l.announce_port),
             listen_addr: network.listen.as_ref().map(|l| l.addr),
             default_storage_factory: opts.default_storage_factory,
-            reqwest_client,
+            torrent_http: http.build_policy_http(None, AddressPolicy::for_fetch())?,
             web_seed_http: http.build_web_seed_http()?,
             web_seed_options: opts.web_seed,
             connector: stream_connector,

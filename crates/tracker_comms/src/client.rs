@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+use futures::future::BoxFuture;
 use librqbit_core::hash_id::Id20;
 use parking_lot::Mutex;
 use tokio::time::Instant;
@@ -42,9 +43,31 @@ pub struct TrackerRoute {
     pub udp: UdpTrackerClient,
 }
 
+/// Makes the HTTP(S) requests of a [`TrackerClient`] in place of the `http` client of its
+/// routes, so that the owner can decide which URLs a tracker request may go to (the address
+/// policy of the session, with the redirects that it follows).
+pub trait TrackerHttpGate: Send + Sync {
+    /// GET `url` through the route bound to `source` (`None`: the route without a source
+    /// address), following redirects as the gate sees fit, giving up after `timeout` per
+    /// request. An error must not contain the URL: it holds the tracker's secrets.
+    fn get(
+        &self,
+        source: Option<IpAddr>,
+        url: Url,
+        timeout: Duration,
+    ) -> BoxFuture<'_, anyhow::Result<reqwest::Response>>;
+}
+
+/// Judges the addresses that the host of a UDP tracker resolved to (given the host, for the
+/// error): the ones to use, or an error if none may be used.
+pub type TrackerAddressFilter =
+    Arc<dyn Fn(&str, Vec<SocketAddr>) -> anyhow::Result<Vec<SocketAddr>> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct TrackerClient {
     routes: Arc<Vec<TrackerRoute>>,
+    http_gate: Option<Arc<dyn TrackerHttpGate>>,
+    address_filter: Option<TrackerAddressFilter>,
     resolver: Option<TrackerDnsResolver>,
     ipv4_only: bool,
     peer_host_limits: PeerHostLimits,
@@ -120,6 +143,8 @@ impl TrackerClient {
                 http,
                 udp,
             }]),
+            http_gate: None,
+            address_filter: None,
             resolver: None,
             ipv4_only: false,
             peer_host_limits: PeerHostLimits::default(),
@@ -131,6 +156,19 @@ impl TrackerClient {
         if !routes.is_empty() {
             self.routes = Arc::new(routes);
         }
+        return self;
+    }
+
+    /// Send the HTTP(S) requests through `gate` instead of the `http` client of the routes
+    /// (which are then not used for requests).
+    pub fn with_http_gate(mut self, gate: Arc<dyn TrackerHttpGate>) -> Self {
+        self.http_gate = Some(gate);
+        return self;
+    }
+
+    /// Judge the addresses of every UDP tracker host (and of every IP literal, as a host).
+    pub fn with_address_filter(mut self, filter: TrackerAddressFilter) -> Self {
+        self.address_filter = Some(filter);
         return self;
     }
 

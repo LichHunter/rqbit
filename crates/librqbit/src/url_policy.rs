@@ -31,6 +31,20 @@
 //! a URL on a local-network address may not have a query string (also after a redirect), and a
 //! request to a global address may not be redirected to a local-network address.
 //!
+//! # Trackers and `.torrent` URLs
+//!
+//! [`AddressPolicy::tracker`] and [`AddressPolicy::for_fetch`] are for the requests that the
+//! user or a torrent file points at a tracker, or at a `.torrent` file: people run both on their
+//! own machine and network, so loopback is allowed, and counts as the local network. What stays
+//! is what is dangerous whoever chose the URL: the classes that are always blocked (the
+//! metadata address and the other link-local addresses, multicast, ...), and the redirect
+//! rule (a request to a public address may not be redirected to loopback or the local
+//! network). A query string is fine there. On a loopback address a tracker URL needs a path with
+//! an `announce` (or `scrape`) segment (libtorrent's rule, which asks for a path that starts with
+//! `/announce`, relaxed for the trackers that keep a key in the path; it applies after a redirect
+//! too), so that a tracker URL can not be used to reach the other services of the machine; a
+//! `.torrent` URL has no such path.
+//!
 //! Redirects have rules of their own that do not depend on addresses: at most
 //! [`MAX_REDIRECTS`], no loops, never from https to http.
 //!
@@ -73,6 +87,8 @@ use url::{Host, Url};
 
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod tracker_tests;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -271,6 +287,11 @@ pub(crate) enum UrlBlocked {
     QueryOnLocalNetwork { ip: IpAddr },
     #[error("a redirect from a public address (or a name) to the local network address {ip}")]
     RedirectToLocalNetwork { ip: IpAddr },
+    /// Only for trackers: the path is not given, a tracker URL can carry a secret in it.
+    #[error(
+        "a tracker on the loopback address {ip} must have a path with an \"announce\" (or \"scrape\") segment"
+    )]
+    LoopbackPath { ip: IpAddr },
     #[error("more than {MAX_REDIRECTS} redirects")]
     TooManyRedirects,
     #[error("a redirect back to {host:?}, a place the request has been to already")]
@@ -322,10 +343,43 @@ impl UrlBlocked {
     }
 }
 
+/// What a request is for, which decides how the rules treat the loopback interface and
+/// the query string.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Purpose {
+    /// A web seed (BEP 19): the rules of the module doc. Loopback is blocked, and a URL on the
+    /// local network has no query string.
+    WebSeed,
+    /// An HTTP(S) tracker: loopback is allowed (people run a tracker next to the client) but
+    /// counts as the local network, so a request to a public address may not be redirected to
+    /// it, and a URL there needs a path that names an announce or scrape endpoint
+    /// ([`tracker_path_allowed`]; libtorrent's rule: it keeps a hostile redirect from reaching
+    /// the other services of the machine).
+    /// A tracker URL has a query string by nature, so none of the web seed rule applies.
+    Tracker,
+    /// A `.torrent` file that a URL names: as a tracker, without the path rule.
+    TorrentFile,
+}
+
+/// Whether `path` (of a URL, so already normalised: no `.` or `..` segments) may be requested
+/// from a tracker on a loopback address: a segment of it starts with `announce`, or with
+/// `scrape`, which is what the scrape of an announce URL has instead.
+///
+/// libtorrent only accepts a path that starts with `/announce`. That would refuse the trackers
+/// that keep a key in the path (`/<passkey>/announce`), which is what most private trackers
+/// have. The point is the same: the path names a tracker's endpoint, not whatever service
+/// listens on that port. Anything that is not named so (`/`, `/containers/json`, `/metrics`) is
+/// refused.
+fn tracker_path_allowed(path: &str) -> bool {
+    path.split('/')
+        .any(|segment| segment.starts_with("announce") || segment.starts_with("scrape"))
+}
+
 /// The address policy.
 #[derive(Clone, Debug)]
 pub(crate) struct AddressPolicy {
     enforce: bool,
+    purpose: Purpose,
     /// Classes to use instead of [`classify`], so that a test can run the real client against a
     /// server on loopback (127.0.0.1 as global, or as a local network) and still exercise
     /// every rule. There is no way to set it outside tests.
@@ -356,21 +410,45 @@ pub(crate) enum Target {
 impl AddressPolicy {
     /// The policy of the rules above.
     pub(crate) fn enforcing() -> Self {
-        Self {
-            enforce: true,
-            #[cfg(test)]
-            overrides: Vec::new(),
-        }
+        Self::with_purpose(true, Purpose::WebSeed)
+    }
+
+    /// The rules for the HTTP(S) requests to a tracker: what [`Purpose::Tracker`] says, and the
+    /// classes that are blocked for a web seed (link-local, the metadata address, multicast,
+    /// ...) are blocked here too. Not optional: `allow_local_web_seeds` is about web seeds.
+    pub(crate) fn tracker() -> Self {
+        Self::with_purpose(true, Purpose::Tracker)
+    }
+
+    /// The rules for fetching a `.torrent` file by URL: [`Self::tracker`] without the rule of
+    /// the path (a file can be anywhere on the server).
+    pub(crate) fn for_fetch() -> Self {
+        Self::with_purpose(true, Purpose::TorrentFile)
     }
 
     /// No address rules at all (`allow_local_web_seeds`). What is not about addresses stays:
     /// the scheme, and the limits of redirects.
     pub(crate) fn disabled() -> Self {
+        Self::with_purpose(false, Purpose::WebSeed)
+    }
+
+    fn with_purpose(enforce: bool, purpose: Purpose) -> Self {
         Self {
-            enforce: false,
+            enforce,
+            purpose,
             #[cfg(test)]
             overrides: Vec::new(),
         }
+    }
+
+    /// Whether the loopback interface is allowed (as a local network).
+    fn allows_loopback(&self) -> bool {
+        self.purpose != Purpose::WebSeed
+    }
+
+    /// Whether `ip` is on the loopback interface, whatever a test says its class is.
+    fn is_loopback(ip: IpAddr) -> bool {
+        classify(ip) == AddressClass::Blocked(BlockReason::Loopback)
     }
 
     pub(crate) fn new(allow_local: bool) -> Self {
@@ -397,7 +475,12 @@ impl AddressPolicy {
         if let Some((_, class)) = self.overrides.iter().find(|(over, _)| *over == ip) {
             return *class;
         }
-        classify(ip)
+        match classify(ip) {
+            AddressClass::Blocked(BlockReason::Loopback) if self.allows_loopback() => {
+                AddressClass::LocalNetwork
+            }
+            class => class,
+        }
     }
 
     /// What a request to `url` needs before it may be made, without a lookup: the scheme, the
@@ -410,7 +493,7 @@ impl AddressPolicy {
         let host = url.host().ok_or(UrlBlocked::NoHost)?;
         let ip = match host {
             Host::Domain(name) => {
-                if self.enforce && is_local_hostname(name) {
+                if self.blocks_local_hostname(name) {
                     return Err(UrlBlocked::LocalHostname(name.to_owned()));
                 }
                 return Ok(Target::Name);
@@ -423,7 +506,7 @@ impl AddressPolicy {
         }
         match self.classify(ip) {
             AddressClass::Blocked(reason) => Err(UrlBlocked::Address { ip, reason }),
-            AddressClass::LocalNetwork if url.query().is_some() => {
+            AddressClass::LocalNetwork if self.limits_query() && url.query().is_some() => {
                 Err(UrlBlocked::QueryOnLocalNetwork { ip })
             }
             AddressClass::LocalNetwork => Ok(Target::Ip(Reach::LocalNetwork { ip })),
@@ -451,14 +534,31 @@ impl AddressPolicy {
             return Ok(());
         }
         if let Reach::LocalNetwork { ip } = reach {
-            if url.query().is_some() {
+            if self.limits_query() && url.query().is_some() {
                 return Err(UrlBlocked::QueryOnLocalNetwork { ip });
             }
             if from == Some(Reach::Global) {
                 return Err(UrlBlocked::RedirectToLocalNetwork { ip });
             }
+            if self.purpose == Purpose::Tracker
+                && Self::is_loopback(ip)
+                && !tracker_path_allowed(url.path())
+            {
+                return Err(UrlBlocked::LoopbackPath { ip });
+            }
         }
         Ok(())
+    }
+
+    /// Whether a URL on the local network may not have a query string (web seeds only).
+    fn limits_query(&self) -> bool {
+        self.purpose == Purpose::WebSeed
+    }
+
+    /// Whether `name` is refused because it means this machine. Where loopback is allowed,
+    /// `localhost` is a fine name for a tracker.
+    fn blocks_local_hostname(&self, name: &str) -> bool {
+        self.enforce && !self.allows_loopback() && is_local_hostname(name)
     }
 
     fn partition(&self, addresses: Vec<SocketAddr>) -> Partition {
@@ -489,7 +589,14 @@ impl AddressPolicy {
         if !parts.global.is_empty() {
             return Ok(Reach::Global);
         }
-        match parts.local.first() {
+        // The strictest: when a name has a loopback address among its local ones, the
+        // connection can end up there, so the rules of loopback apply.
+        let strictest = parts
+            .local
+            .iter()
+            .find(|address| Self::is_loopback(address.ip()))
+            .or(parts.local.first());
+        match strictest {
             Some(address) => Ok(Reach::LocalNetwork { ip: address.ip() }),
             None => Err(UrlBlocked::NoPermittedAddress {
                 host: host.to_owned(),
@@ -641,7 +748,7 @@ impl Resolve for FilteringResolver {
         if !self.policy.is_enforcing() || self.trusted.contains(&host.to_ascii_lowercase()) {
             return self.inner.resolve(name);
         }
-        if is_local_hostname(&host) {
+        if self.policy.blocks_local_hostname(&host) {
             let error: BoxError = UrlBlocked::LocalHostname(host).into();
             return Box::pin(async move { Err(error) });
         }

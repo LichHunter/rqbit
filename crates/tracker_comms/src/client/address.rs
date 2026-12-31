@@ -201,6 +201,13 @@ impl TrackerClient {
                 filtered.push(address);
             }
         }
+        // UDP is sent to these addresses as they are. (An HTTP(S) request resolves its host
+        // again, and is judged by the gate that makes it.)
+        if url.scheme() == "udp"
+            && let Some(filter) = &self.address_filter
+        {
+            filtered = filter(host, filtered)?;
+        }
         anyhow::ensure!(!filtered.is_empty(), "tracker has no usable address");
         return Ok(filtered);
     }

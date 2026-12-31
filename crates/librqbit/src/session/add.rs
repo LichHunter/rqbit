@@ -192,7 +192,7 @@ impl Session {
     ) -> anyhow::Result<InternalAddResult> {
         let torrent = match add {
             AddTorrent::Url(url) if url.starts_with("http://") || url.starts_with("https://") => {
-                torrent_from_url(&self.reqwest_client, &url).await?
+                torrent_from_url(&self.torrent_http, &url).await?
             }
             AddTorrent::Url(url) => {
                 bail!(

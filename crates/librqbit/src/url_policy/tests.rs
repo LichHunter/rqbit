@@ -765,7 +765,7 @@ fn in_chain_finds_the_policy_error_among_the_sources() {
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Debug, Eq, PartialEq)]
-enum Decision {
+pub(super) enum Decision {
     Follow,
     Refuse(UrlBlocked),
 }
@@ -775,7 +775,7 @@ enum Decision {
 /// [`check_redirect`], then [`AddressPolicy::inspect`] and [`AddressPolicy::admit`] with the
 /// reach of the request that was redirected. The tests of the client itself, against servers,
 /// are in `session/web_seed_http/tests.rs`.
-fn redirect_decision(previous: &[Url], next: &Url, policy: &AddressPolicy) -> Decision {
+pub(super) fn redirect_decision(previous: &[Url], next: &Url, policy: &AddressPolicy) -> Decision {
     if let Err(error) = check_redirect(previous, next) {
         return Decision::Refuse(error);
     }
