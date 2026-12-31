@@ -67,6 +67,13 @@ pub enum WebSeedFault {
     /// Like [`Self::Truncate`], but the body is cut after this many bytes (all of it if it is
     /// shorter), so that a test can say how much of a piece a client got before the failure.
     TruncateAfter(usize),
+    /// An honest short answer, as a server with a limit on what it sends in one answer gives:
+    /// a 206 for the start of the range, at most this many bytes of it, with a `Content-Range`
+    /// and a `Content-Length` that say so.
+    ShortRange(usize),
+    /// The right answer, except that the bytes that lie at these positions of the FILE (not of
+    /// the body) are flipped: a server whose file differs from the torrent's in one place.
+    CorruptBytes(std::ops::Range<usize>),
     /// The right answer, but the body comes `step` bytes at a time, each step only when the test
     /// lets it through ([`WebSeedServer::release_trickle`]): a server that is not silent, and not
     /// fast either. The head is sent at once. No timers are involved on the server's side.
@@ -137,7 +144,8 @@ struct FaultRule {
 }
 
 struct State {
-    files: Vec<WebSeedFile>,
+    /// Shared, so that a request holds the file it answers from without copying it.
+    files: Vec<Arc<WebSeedFile>>,
     requests: Vec<WebSeedRequest>,
     rules: Vec<FaultRule>,
     hold: Option<watch::Receiver<bool>>,
@@ -180,7 +188,7 @@ impl WebSeedServer {
         let (trickled, trickled_rx) = watch::channel(0);
         let (gone, gone_rx) = watch::channel(0);
         let state = Arc::new(Mutex::new(State {
-            files,
+            files: files.into_iter().map(Arc::new).collect(),
             requests: Vec::new(),
             rules: Vec::new(),
             hold: None,
@@ -420,6 +428,10 @@ async fn accept_loop(listener: TcpListener, state: Arc<Mutex<State>>) -> Result<
     loop {
         let (stream, source) = listener.accept().await?;
         ensure!(source.ip().is_loopback(), "non-loopback HTTP source");
+        // The head and the body are two writes. A real web server sets TCP_NODELAY (or writes
+        // them together): without it, Nagle's algorithm waits for the ACK of the head, which a
+        // client that delays its ACKs sends 40 ms late, for every answer.
+        stream.set_nodelay(true)?;
         let connection = {
             let mut state = state.lock().unwrap();
             state.next_connection += 1;
@@ -740,10 +752,27 @@ fn file_reply(file: &WebSeedFile, range: Option<&str>, fault: &Option<WebSeedFau
             };
         }
     };
+    let mut end = end;
+    if let Some(WebSeedFault::ShortRange(limit)) = fault
+        && status == 206
+        && (end - start) as usize > *limit
+    {
+        end = start + (*limit).max(1) as u64;
+        for (name, value) in &mut headers {
+            if *name == "Content-Range" {
+                *value = format!("bytes {start}-{}/{length}", end - 1);
+            }
+        }
+    }
     let mut body = file.content[start as usize..end as usize].to_vec();
     if matches!(fault, Some(WebSeedFault::WrongBytes)) {
         for byte in &mut body {
             *byte ^= 0xff;
+        }
+    }
+    if let Some(WebSeedFault::CorruptBytes(wrong)) = fault {
+        for position in wrong.start.max(start as usize)..wrong.end.min(end as usize) {
+            body[position - start as usize] ^= 0xff;
         }
     }
     let send_len = match fault {
