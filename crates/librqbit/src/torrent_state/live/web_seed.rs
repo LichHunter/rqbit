@@ -36,7 +36,7 @@ use crate::{
 
 use self::{
     chunker::ChunkAssembler,
-    timing::{Backoff, Strikes},
+    timing::{Backoff, Strikes, TransferBudget},
 };
 use super::{
     TorrentStateLive, TorrentStateLocked,
@@ -70,6 +70,16 @@ enum FetchError {
     Request(#[source] reqwest::Error),
     #[error("nothing from the server for {0:?}")]
     Timeout(Duration),
+    #[error(
+        "the server sent {got} of the {expected} bytes asked and used up the {allowed:?} that the request may take"
+    )]
+    TooSlow {
+        got: u64,
+        expected: u64,
+        allowed: Duration,
+    },
+    #[error("the answer is encoded ({0:?}), which no range of the file is")]
+    Encoded(String),
 }
 
 /// What to do about a failed request.
@@ -87,14 +97,16 @@ impl FetchError {
         match self {
             // The whole point of a range request is lost, and a client that takes whole files
             // from a server it asked for a piece would download the torrent over and over.
-            FetchError::RangeIgnored | FetchError::WrongRange(_) | FetchError::Denied(_) => {
-                Remedy::DropSeed
-            }
+            FetchError::RangeIgnored
+            | FetchError::WrongRange(_)
+            | FetchError::Denied(_)
+            | FetchError::Encoded(_) => Remedy::DropSeed,
             FetchError::Missing(_) | FetchError::WrongSize { .. } => Remedy::DropFile,
             FetchError::Status(_)
             | FetchError::WrongLength { .. }
             | FetchError::Request(_)
-            | FetchError::Timeout(_) => Remedy::Retry,
+            | FetchError::Timeout(_)
+            | FetchError::TooSlow { .. } => Remedy::Retry,
         }
     }
 }
@@ -395,58 +407,30 @@ impl TorrentStateLive {
         writer: &mut PieceWriter<'_, I>,
     ) -> Result<(), RangeError> {
         let expected = range.end - range.start;
-        let first_byte_timeout = seed.options.first_byte_timeout;
-        let mut response = tokio::time::timeout(
-            first_byte_timeout,
+        let options = &seed.options;
+        let mut budget =
+            TransferBudget::new(options.first_byte_timeout, expected, options.min_rate);
+        let allowed = budget.remaining();
+        let too_slow = |got: u64| FetchError::TooSlow {
+            got,
+            expected,
+            allowed: allowed.unwrap_or_default(),
+        };
+
+        let mut response = wait_for_server(
+            &mut budget,
+            options.first_byte_timeout,
             send_range_request(&seed.client, url, &range),
         )
         .await
-        .map_err(|_| FetchError::Timeout(first_byte_timeout))??;
-
-        match response.status() {
-            StatusCode::PARTIAL_CONTENT => {}
-            StatusCode::OK => return Err(FetchError::RangeIgnored.into()),
-            status @ (StatusCode::NOT_FOUND
-            | StatusCode::GONE
-            | StatusCode::RANGE_NOT_SATISFIABLE) => return Err(FetchError::Missing(status).into()),
-            status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
-                return Err(FetchError::Denied(status).into());
-            }
-            status => return Err(FetchError::Status(status).into()),
-        }
-
-        let content_range = response
-            .headers()
-            .get(reqwest::header::CONTENT_RANGE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(parse_content_range)
-            .ok_or_else(|| FetchError::WrongRange("no usable Content-Range".to_owned()))?;
-        if content_range.first != range.start || content_range.last != range.end - 1 {
-            return Err(FetchError::WrongRange(format!(
-                "asked for bytes {}-{}, got {}-{}",
-                range.start,
-                range.end - 1,
-                content_range.first,
-                content_range.last
-            ))
-            .into());
-        }
-        if let Some(total) = content_range.total
-            && total != file_len
-        {
-            return Err(FetchError::WrongSize {
-                got: total,
-                expected: file_len,
-            }
-            .into());
-        }
+        .map_err(|failure| failure.into_error(options.first_byte_timeout, too_slow(0)))??;
+        check_answer(response.status(), response.headers(), &range, file_len)?;
 
         let mut got = 0u64;
         loop {
-            let read_timeout = seed.options.read_timeout;
-            let part = tokio::time::timeout(read_timeout, response.chunk())
+            let part = wait_for_server(&mut budget, options.read_timeout, response.chunk())
                 .await
-                .map_err(|_| FetchError::Timeout(read_timeout))?
+                .map_err(|failure| failure.into_error(options.read_timeout, too_slow(got)))?
                 .map_err(FetchError::Request)?;
             let Some(part) = part else {
                 break;
@@ -464,6 +448,113 @@ impl TorrentStateLive {
     }
 }
 
+/// How waiting for the server ended without an answer.
+enum WaitFailure {
+    /// The server said nothing for the limit of the wait.
+    Silent,
+    /// The time that the whole request may take ran out.
+    OutOfTime,
+}
+
+impl WaitFailure {
+    fn into_error(self, limit: Duration, too_slow: FetchError) -> FetchError {
+        match self {
+            WaitFailure::Silent => FetchError::Timeout(limit),
+            WaitFailure::OutOfTime => too_slow,
+        }
+    }
+}
+
+/// Waits for the server for as long as `limit` and what is left of the budget allow, and takes
+/// the time that it waited out of the budget.
+async fn wait_for_server<F: std::future::Future>(
+    budget: &mut TransferBudget,
+    limit: Duration,
+    future: F,
+) -> Result<F::Output, WaitFailure> {
+    let wait = budget.next_wait(limit);
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(wait.timeout, future).await;
+    budget.spend(started.elapsed());
+    result.map_err(|_| {
+        if wait.budget_bound {
+            WaitFailure::OutOfTime
+        } else {
+            WaitFailure::Silent
+        }
+    })
+}
+
+/// Whether the answer to the request for `range` is what was asked for, by its status and
+/// headers.
+fn check_answer(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    range: &Range<u64>,
+    file_len: u64,
+) -> Result<(), FetchError> {
+    match status {
+        StatusCode::PARTIAL_CONTENT => {}
+        StatusCode::OK => return Err(FetchError::RangeIgnored),
+        status @ (StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::RANGE_NOT_SATISFIABLE) => {
+            return Err(FetchError::Missing(status));
+        }
+        status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+            return Err(FetchError::Denied(status));
+        }
+        status => return Err(FetchError::Status(status)),
+    }
+
+    // Bytes that are compressed are not the bytes of the range that was asked for. We ask for
+    // none of it, so a server that does it anyway is not one to trust with ranges.
+    if let Some(encoding) = encoding_other_than_identity(headers) {
+        return Err(FetchError::Encoded(encoding));
+    }
+
+    let content_range = headers
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_content_range)
+        .ok_or_else(|| FetchError::WrongRange("no usable Content-Range".to_owned()))?;
+    if content_range.first != range.start || content_range.last != range.end - 1 {
+        return Err(FetchError::WrongRange(format!(
+            "asked for bytes {}-{}, got {}-{}",
+            range.start,
+            range.end - 1,
+            content_range.first,
+            content_range.last
+        )));
+    }
+    if let Some(total) = content_range.total
+        && total != file_len
+    {
+        return Err(FetchError::WrongSize {
+            got: total,
+            expected: file_len,
+        });
+    }
+    Ok(())
+}
+
+/// The `Content-Encoding` of an answer, if it is anything but `identity` (which says that
+/// nothing was done to the bytes). Several headers or several values in one header are all looked
+/// at; what is not text counts as an encoding.
+fn encoding_other_than_identity(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    for value in headers.get_all(reqwest::header::CONTENT_ENCODING) {
+        let Ok(text) = value.to_str() else {
+            return Some(String::from_utf8_lossy(value.as_bytes()).into_owned());
+        };
+        let encoded = text
+            .split(',')
+            .map(str::trim)
+            .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"));
+        if encoded {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
 /// Sends the request for `range` of a file, and gives the answer once its head is in.
 ///
 /// This is the only place where the web seed task sends a request.
@@ -478,6 +569,9 @@ async fn send_range_request(
             reqwest::header::RANGE,
             format!("bytes={}-{}", range.start, range.end - 1),
         )
+        // The bytes as they are in the file. Without this a server may compress its answer, and
+        // the length of the range is no longer that of the body.
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await
         .map_err(FetchError::Request)
@@ -680,6 +774,123 @@ mod tests {
         assert_eq!(
             remedy(FetchError::Timeout(Duration::from_secs(30))),
             "retry"
+        );
+        // Slow is not wrong: another try may be quicker.
+        assert_eq!(
+            remedy(FetchError::TooSlow {
+                got: 1,
+                expected: 2,
+                allowed: Duration::from_secs(1)
+            }),
+            "retry"
+        );
+        // An answer that is encoded is never the bytes of the range.
+        assert_eq!(remedy(FetchError::Encoded("gzip".to_owned())), "seed");
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> reqwest::header::HeaderMap {
+        let mut map = reqwest::header::HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                reqwest::header::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn only_identity_is_no_encoding() {
+        let encoding = |pairs: &[(&str, &str)]| encoding_other_than_identity(&headers(pairs));
+        assert_eq!(encoding(&[]), None);
+        assert_eq!(encoding(&[("content-encoding", "identity")]), None);
+        assert_eq!(encoding(&[("content-encoding", "Identity")]), None);
+        assert_eq!(
+            encoding(&[("content-encoding", " identity , identity ")]),
+            None
+        );
+        assert_eq!(encoding(&[("content-encoding", "")]), None);
+        assert_eq!(
+            encoding(&[("content-encoding", "gzip")]),
+            Some("gzip".to_owned())
+        );
+        assert_eq!(
+            encoding(&[("content-encoding", "identity, br")]),
+            Some("identity, br".to_owned())
+        );
+        // Any of several headers.
+        assert_eq!(
+            encoding(&[
+                ("content-encoding", "identity"),
+                ("content-encoding", "deflate")
+            ]),
+            Some("deflate".to_owned())
+        );
+        // Bytes that are not text can't be identity.
+        let mut map = reqwest::header::HeaderMap::new();
+        map.insert(
+            reqwest::header::CONTENT_ENCODING,
+            reqwest::header::HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+        );
+        assert!(encoding_other_than_identity(&map).is_some());
+    }
+
+    #[test]
+    fn an_answer_is_checked_against_the_range_and_the_file() {
+        let range = 100..200;
+        let check = |status: u16, pairs: &[(&str, &str)]| {
+            check_answer(
+                StatusCode::from_u16(status).unwrap(),
+                &headers(pairs),
+                &range,
+                1000,
+            )
+        };
+        let good = [("content-range", "bytes 100-199/1000")];
+        assert!(check(206, &good).is_ok());
+        // `*` for the length is allowed.
+        assert!(check(206, &[("content-range", "bytes 100-199/*")]).is_ok());
+        assert!(matches!(check(200, &good), Err(FetchError::RangeIgnored)));
+        assert!(matches!(check(404, &[]), Err(FetchError::Missing(_))));
+        assert!(matches!(check(416, &[]), Err(FetchError::Missing(_))));
+        assert!(matches!(check(403, &[]), Err(FetchError::Denied(_))));
+        assert!(matches!(check(503, &[]), Err(FetchError::Status(_))));
+        assert!(matches!(check(206, &[]), Err(FetchError::WrongRange(_))));
+        assert!(matches!(
+            check(206, &[("content-range", "bytes 100-198/1000")]),
+            Err(FetchError::WrongRange(_))
+        ));
+        assert!(matches!(
+            check(206, &[("content-range", "bytes 101-199/1000")]),
+            Err(FetchError::WrongRange(_))
+        ));
+        assert!(matches!(
+            check(206, &[("content-range", "bytes 100-199/999")]),
+            Err(FetchError::WrongSize {
+                got: 999,
+                expected: 1000
+            })
+        ));
+        // The encoding is looked at before the range: an encoded answer is the worse fault.
+        assert!(matches!(
+            check(
+                206,
+                &[
+                    ("content-range", "bytes 100-199/1000"),
+                    ("content-encoding", "gzip")
+                ]
+            ),
+            Err(FetchError::Encoded(_))
+        ));
+        assert!(
+            check(
+                206,
+                &[
+                    ("content-range", "bytes 100-199/1000"),
+                    ("content-encoding", "identity")
+                ]
+            )
+            .is_ok()
         );
     }
 

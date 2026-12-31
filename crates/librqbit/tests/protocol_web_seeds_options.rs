@@ -82,6 +82,7 @@ fn the_defaults_are_the_documented_ones() {
     let options = WebSeedOptions::default();
     assert_eq!(options.first_byte_timeout, Duration::from_secs(30));
     assert_eq!(options.read_timeout, Duration::from_secs(30));
+    assert_eq!(options.min_rate, 16 * 1024);
     assert_eq!(options.first_backoff, Duration::from_secs(1));
     assert_eq!(options.max_backoff, Duration::from_secs(60));
     assert_eq!(options.max_strikes, 3);
@@ -134,6 +135,69 @@ async fn a_server_that_does_not_answer_is_asked_again_and_the_other_one_complete
     );
     download.session.stop().await;
     return Ok(());
+}
+
+/// What `trickling` tests have in common: a server that sends one step of its answer to the
+/// first request and then nothing more (the test lets no other step through), and a good one.
+/// With `options`, the trickling server must be given up on and asked again, which the test
+/// sees as the second request, while the good one, held until then, completes the torrent.
+async fn a_trickling_server_is_given_up_on(options: WebSeedOptions) -> Result<()> {
+    let fixture = TorrentFixture::single_file("trickle.bin", 54, 6 * PIECE_LENGTH, PIECE_LENGTH)?;
+    let trickling = WebSeedServer::single_file(&fixture, &["trickling"]).await?;
+    let good = WebSeedServer::single_file(&fixture, &["good"]).await?;
+    trickling.set_fault(WebSeedFault::Trickle { step: 1024 });
+    // One step, for the first request. The head of every answer comes at once.
+    trickling.release_trickle(1);
+    let hold = good.hold_responses();
+    let fixture = fixture.with_url_list(vec![
+        trickling.base_url(&["trickling"]),
+        good.base_url(&["good"]),
+    ]);
+
+    let download = add(fixture.metainfo.clone(), options).await?;
+    timeout(DEADLINE, trickling.wait_for_trickle_steps(1)).await??;
+    // The second request is the retry: it is only made once the first was given up on.
+    timeout(DEADLINE, trickling.wait_for_requests(2)).await??;
+    hold.release();
+    download.completed().await?;
+
+    fixture.verify(&std::fs::read(download.root.path().join(&fixture.name))?)?;
+    download.session.stop().await;
+    return Ok(());
+}
+
+/// The server is not silent (it sent a step and its head) but slow. The request may take the
+/// first byte timeout plus the time that the piece takes at the minimum rate, and that is
+/// about 50 ms here, while the read timeout is an hour: only the deadline for the whole request
+/// can end this.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_trickles_is_given_up_on_when_the_request_takes_too_long() -> Result<()> {
+    return a_trickling_server_is_given_up_on(WebSeedOptions {
+        first_byte_timeout: SHORT,
+        read_timeout: Duration::from_secs(3600),
+        // A piece of 16 KiB takes 16 microseconds at this rate.
+        min_rate: 1 << 30,
+        first_backoff: SHORT,
+        max_backoff: SHORT,
+        ..Default::default()
+    })
+    .await;
+}
+
+/// The same server, with no minimum rate and the first byte timeout of an hour: now it is the
+/// time between two parts of the body that gives it away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_stops_in_the_middle_of_a_body_is_given_up_on_after_the_read_timeout()
+-> Result<()> {
+    return a_trickling_server_is_given_up_on(WebSeedOptions {
+        first_byte_timeout: Duration::from_secs(3600),
+        read_timeout: SHORT,
+        min_rate: 0,
+        first_backoff: SHORT,
+        max_backoff: SHORT,
+        ..Default::default()
+    })
+    .await;
 }
 
 /// A server error is retried after the backoff, and the second error after twice that.

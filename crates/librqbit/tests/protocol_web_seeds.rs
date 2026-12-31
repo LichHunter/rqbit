@@ -286,6 +286,78 @@ async fn a_web_seed_that_ignores_range_is_dropped_after_one_request() -> Result<
     return Ok(());
 }
 
+fn header_of<'a>(request: &'a WebSeedRequest, name: &str) -> Option<&'a str> {
+    return request
+        .headers
+        .iter()
+        .find(|(candidate, _)| candidate == name)
+        .map(|(_, value)| value.as_str());
+}
+
+/// The client asks for the bytes as they are: a compressed answer to a range request would not
+/// be the range that was asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_request_asks_for_the_bytes_without_encoding() -> Result<()> {
+    let fixture = TorrentFixture::single_file("plain.bin", 39, 3 * PIECE_LENGTH, PIECE_LENGTH)?;
+    let server = WebSeedServer::single_file(&fixture, &[]).await?;
+    let fixture = fixture.with_url_list(vec![server.base_url(&[])]);
+
+    let download = add(fixture.metainfo.clone(), None).await?;
+    completed(&download.handle).await?;
+
+    let requests = server.requests();
+    ensure!(!requests.is_empty());
+    for request in &requests {
+        ensure!(
+            header_of(request, "accept-encoding") == Some("identity"),
+            "{request:?}"
+        );
+    }
+    download.session.shutdown().await?;
+    return Ok(());
+}
+
+/// An answer that says it is encoded is not the bytes of the range: the web seed is dropped
+/// after that one answer, whose bytes are not used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_web_seed_that_encodes_its_answers_is_dropped_after_one_request() -> Result<()> {
+    let fixture = TorrentFixture::single_file("zipped.bin", 40, 20 * PIECE_LENGTH, PIECE_LENGTH)?;
+    let zipping = WebSeedServer::single_file(&fixture, &["zipping"]).await?;
+    let good = WebSeedServer::single_file(&fixture, &["good"]).await?;
+    zipping.set_fault(WebSeedFault::ContentEncoding("gzip".to_owned()));
+    let hold = good.hold_responses();
+    let fixture = fixture.with_url_list(vec![
+        zipping.base_url(&["zipping"]),
+        good.base_url(&["good"]),
+    ]);
+
+    let download = add(fixture.metainfo.clone(), None).await?;
+    zipping.wait_for_answered(1).await?;
+    hold.release();
+    completed(&download.handle).await?;
+
+    fixture.verify(&std::fs::read(download.root.path().join(&fixture.name))?)?;
+    ensure!(zipping.request_count() == 1, "{:?}", zipping.requests());
+    download.session.shutdown().await?;
+    return Ok(());
+}
+
+/// `identity` says that nothing is encoded, whatever its case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_says_identity_is_accepted() -> Result<()> {
+    let fixture = TorrentFixture::single_file("same.bin", 41, 3 * PIECE_LENGTH, PIECE_LENGTH)?;
+    let server = WebSeedServer::single_file(&fixture, &[]).await?;
+    server.set_fault(WebSeedFault::ContentEncoding("Identity".to_owned()));
+    let fixture = fixture.with_url_list(vec![server.base_url(&[])]);
+
+    let download = add(fixture.metainfo.clone(), None).await?;
+    completed(&download.handle).await?;
+
+    fixture.verify(&std::fs::read(download.root.path().join(&fixture.name))?)?;
+    download.session.shutdown().await?;
+    return Ok(());
+}
+
 fn web_seeds_of(handle: &ManagedTorrent) -> Vec<String> {
     return handle
         .shared()

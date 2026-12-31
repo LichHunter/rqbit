@@ -8,12 +8,21 @@ use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebSeedOptions {
     /// How long the server may take to answer a request: to connect and to send the head of the
-    /// response. Default: 30 seconds.
+    /// response. It is also the fixed part of the time that one request may take in all, see
+    /// [`Self::min_rate`]. Default: 30 seconds.
     pub first_byte_timeout: Duration,
 
     /// How long the server may send nothing while it is sending the body of a response.
     /// Default: 30 seconds.
     pub read_timeout: Duration,
+
+    /// The slowest transfer that is accepted, in bytes per second. A request may take
+    /// [`Self::first_byte_timeout`] plus (bytes asked for / `min_rate`) in all; a server that
+    /// sends a few bytes now and then, each within the read timeout, does not hold a piece for
+    /// longer than that. Only time spent waiting for the server counts: waiting for the
+    /// download limits and writing to disk do not. `0` turns this limit off, and then only
+    /// the timeouts apply. Default: 16 KiB per second.
+    pub min_rate: u64,
 
     /// How long to wait after the first failure that may go away (a timeout, a server error, a
     /// connection that breaks). The wait doubles with each failure in a row, up to
@@ -38,6 +47,7 @@ impl Default for WebSeedOptions {
         Self {
             first_byte_timeout: Duration::from_secs(30),
             read_timeout: Duration::from_secs(30),
+            min_rate: 16 * 1024,
             first_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
             max_strikes: 3,

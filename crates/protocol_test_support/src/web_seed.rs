@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::fixtures::{Bep47Entry, Bep47TorrentFixture, MultiFileTorrentFixture, TorrentFixture};
@@ -67,6 +67,15 @@ pub enum WebSeedFault {
     /// Like [`Self::Truncate`], but the body is cut after this many bytes (all of it if it is
     /// shorter), so that a test can say how much of a piece a client got before the failure.
     TruncateAfter(usize),
+    /// The right answer, but the body comes `step` bytes at a time, each step only when the test
+    /// lets it through ([`WebSeedServer::release_trickle`]): a server that is not silent, and not
+    /// fast either. The head is sent at once. No timers are involved on the server's side.
+    Trickle {
+        step: usize,
+    },
+    /// The right answer with a `Content-Encoding` header of this value (the body is not
+    /// encoded).
+    ContentEncoding(String),
     /// 302 with this `Location`: a path-absolute reference such as `/other/file.bin` (use
     /// [`WebSeedServer::file_url`] for an absolute URL).
     Redirect(String),
@@ -135,6 +144,10 @@ struct State {
     next_connection: u64,
     arrived: watch::Sender<usize>,
     answered: watch::Sender<usize>,
+    /// Permits for the steps of answers with [`WebSeedFault::Trickle`].
+    trickle_gate: Arc<Semaphore>,
+    /// How many steps of such answers were written.
+    trickled: watch::Sender<usize>,
 }
 
 pub struct WebSeedServer {
@@ -142,6 +155,7 @@ pub struct WebSeedServer {
     state: Arc<Mutex<State>>,
     arrived: watch::Receiver<usize>,
     answered: watch::Receiver<usize>,
+    trickled: watch::Receiver<usize>,
     task: JoinHandle<()>,
 }
 
@@ -160,6 +174,7 @@ impl WebSeedServer {
         );
         let (arrived, arrived_rx) = watch::channel(0);
         let (answered, answered_rx) = watch::channel(0);
+        let (trickled, trickled_rx) = watch::channel(0);
         let state = Arc::new(Mutex::new(State {
             files,
             requests: Vec::new(),
@@ -168,6 +183,8 @@ impl WebSeedServer {
             next_connection: 0,
             arrived,
             answered,
+            trickle_gate: Arc::new(Semaphore::new(0)),
+            trickled,
         }));
         let listener = TcpListener::bind(SocketAddr::new(address, 0)).await?;
         let address = listener.local_addr()?;
@@ -182,6 +199,7 @@ impl WebSeedServer {
             state,
             arrived: arrived_rx,
             answered: answered_rx,
+            trickled: trickled_rx,
             task,
         });
     }
@@ -302,6 +320,23 @@ impl WebSeedServer {
         return Ok(());
     }
 
+    /// Lets `steps` more steps of answers with [`WebSeedFault::Trickle`] through: each step is
+    /// written when a permit is there for it, to whichever answer is waiting first. Without
+    /// permits such an answer sends its head and then nothing.
+    pub fn release_trickle(&self, steps: usize) {
+        self.state.lock().unwrap().trickle_gate.add_permits(steps);
+    }
+
+    /// Waits until at least `count` steps of trickled answers have been written, in all.
+    pub async fn wait_for_trickle_steps(&self, count: usize) -> Result<()> {
+        self.trickled
+            .clone()
+            .wait_for(|steps| *steps >= count)
+            .await
+            .context("the server stopped")?;
+        return Ok(());
+    }
+
     /// Applies `fault` to every request for a file, replacing an earlier server-wide fault.
     pub fn set_fault(&self, fault: WebSeedFault) {
         let mut state = self.state.lock().unwrap();
@@ -384,6 +419,8 @@ struct Reply {
     body: Vec<u8>,
     /// Bytes of `body` to write; the rest is claimed by `Content-Length` and never sent.
     send_len: usize,
+    /// Write the body in steps of this many bytes, each one when the gate lets it through.
+    trickle: Option<usize>,
     head_only: bool,
     close: bool,
 }
@@ -413,7 +450,7 @@ async fn serve_connection(mut stream: TcpStream, connection: u64, state: Arc<Mut
             // A dropped hold releases too.
             let _ = flag.wait_for(|held| !*held).await;
         }
-        let sent = write_reply(&mut stream, &reply).await;
+        let sent = write_reply(&mut stream, &reply, &state).await;
         let write_failed = sent.is_err();
         {
             let mut state = state.lock().unwrap();
@@ -545,6 +582,7 @@ fn plan(state: &mut State, connection: u64, parsed: ParsedRequest) -> (WebSeedRe
         headers: vec![("Content-Type", "text/plain".to_owned())],
         body: body.to_vec(),
         send_len: body.len(),
+        trickle: None,
         head_only: false,
         close: false,
     };
@@ -653,6 +691,7 @@ fn file_reply(file: &WebSeedFile, range: Option<&str>, fault: &Option<WebSeedFau
                 headers,
                 body: Vec::new(),
                 send_len: 0,
+                trickle: None,
                 head_only: false,
                 close: false,
             };
@@ -669,11 +708,19 @@ fn file_reply(file: &WebSeedFile, range: Option<&str>, fault: &Option<WebSeedFau
         Some(WebSeedFault::TruncateAfter(count)) => (*count).min(body.len()),
         _ => body.len(),
     };
+    if let Some(WebSeedFault::ContentEncoding(encoding)) = fault {
+        headers.push(("Content-Encoding", encoding.clone()));
+    }
+    let trickle = match fault {
+        Some(WebSeedFault::Trickle { step }) => Some((*step).max(1)),
+        _ => None,
+    };
     return Reply {
         status,
         headers,
         body,
         send_len,
+        trickle,
         head_only: false,
         close: false,
     };
@@ -708,7 +755,11 @@ fn parse_range(value: &str) -> Option<ByteRange> {
     };
 }
 
-async fn write_reply(stream: &mut TcpStream, reply: &Reply) -> std::io::Result<u64> {
+async fn write_reply(
+    stream: &mut TcpStream,
+    reply: &Reply,
+    state: &Mutex<State>,
+) -> std::io::Result<u64> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Length: {}\r\n",
         reply.status,
@@ -726,9 +777,30 @@ async fn write_reply(stream: &mut TcpStream, reply: &Reply) -> std::io::Result<u
     stream.write_all(head.as_bytes()).await?;
     let mut sent = 0u64;
     if !reply.head_only {
-        for chunk in reply.body[..reply.send_len].chunks(WRITE_CHUNK) {
+        let step = reply.trickle.unwrap_or(WRITE_CHUNK);
+        let gate = reply
+            .trickle
+            .map(|_| state.lock().unwrap().trickle_gate.clone());
+        // The head is on its way before the first step waits for its permit.
+        stream.flush().await?;
+        for chunk in reply.body[..reply.send_len].chunks(step) {
+            if let Some(gate) = &gate {
+                // A closed gate is never the case: it lives as long as the server.
+                gate.acquire()
+                    .await
+                    .map_err(std::io::Error::other)?
+                    .forget();
+            }
             stream.write_all(chunk).await?;
+            stream.flush().await?;
             sent += chunk.len() as u64;
+            if gate.is_some() {
+                state
+                    .lock()
+                    .unwrap()
+                    .trickled
+                    .send_modify(|steps| *steps += 1);
+            }
         }
     }
     stream.flush().await?;
@@ -1296,6 +1368,54 @@ mod tests {
         server.fail_next(1, WebSeedFault::ServerError);
         assert_eq!(Raw::get(&server, "/missing", None).await?.status, 404);
         assert_eq!(Raw::get(&server, "/a.bin", None).await?.status, 500);
+        return Ok(());
+    }
+
+    #[tokio::test]
+    async fn a_trickled_body_is_written_step_by_step_as_the_gate_lets_it() -> Result<()> {
+        let fixture = fixture();
+        let server = WebSeedServer::single_file(&fixture, &[]).await?;
+        server.set_fault(WebSeedFault::Trickle { step: 40 });
+
+        let mut client = Raw::connect(&server).await?;
+        client
+            .send("GET /seed.bin HTTP/1.1\r\nHost: x\r\nRange: bytes=0-99\r\nConnection: close\r\n\r\n")
+            .await?;
+        let answer = tokio::spawn(async move { client.answer(false).await });
+
+        // Two steps (80 of 100 bytes) go through; the third has no permit, so the answer is not
+        // complete, and cannot be.
+        server.release_trickle(2);
+        server.wait_for_trickle_steps(2).await?;
+        assert!(!answer.is_finished());
+        assert_eq!(server.requests()[0].status, None);
+
+        server.release_trickle(1);
+        let answer = answer.await??;
+        assert_eq!(answer.status, 206);
+        assert_eq!(answer.body, fixture.content[..100]);
+        assert!(!answer.truncated);
+        server.wait_for_trickle_steps(3).await?;
+        server.wait_for_answered(1).await?;
+        assert_eq!(server.requests()[0].bytes_sent, 100);
+        return Ok(());
+    }
+
+    #[tokio::test]
+    async fn a_content_encoding_fault_announces_an_encoding_the_body_does_not_have() -> Result<()> {
+        let fixture = fixture();
+        let server = WebSeedServer::single_file(&fixture, &[]).await?;
+        assert_eq!(
+            Raw::get(&server, "/seed.bin", Some("bytes=0-9"))
+                .await?
+                .header("content-encoding"),
+            None
+        );
+        server.set_fault(WebSeedFault::ContentEncoding("gzip".to_owned()));
+        let answer = Raw::get(&server, "/seed.bin", Some("bytes=0-9")).await?;
+        assert_eq!(answer.status, 206);
+        assert_eq!(answer.header("content-encoding"), Some("gzip"));
+        assert_eq!(answer.body, fixture.content[..10]);
         return Ok(());
     }
 

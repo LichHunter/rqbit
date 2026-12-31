@@ -66,6 +66,71 @@ impl Strikes {
     }
 }
 
+/// How long one wait for the server may take, and what it means if it takes that long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Wait {
+    pub timeout: Duration,
+    /// The timeout is what is left of the time that the whole request may take, not the limit
+    /// for this one wait: running out means the server is too slow, not silent.
+    pub budget_bound: bool,
+}
+
+/// The time that one request may take in all, so that a server that sends a trickle of bytes,
+/// each within the read timeout, cannot hold a piece for ever.
+///
+/// The budget is `first_byte` plus the time that `expected_len` bytes take at `min_rate`.
+/// What is spent is the time spent waiting for the server (the caller measures it): our own
+/// waiting for the download limits and for the disk is not the server's fault.
+#[derive(Debug, Clone)]
+pub(super) struct TransferBudget {
+    /// `None`: no limit.
+    remaining: Option<Duration>,
+}
+
+impl TransferBudget {
+    /// `min_rate` is in bytes per second; `0` is no limit.
+    pub(super) fn new(first_byte: Duration, expected_len: u64, min_rate: u64) -> Self {
+        if min_rate == 0 {
+            return Self { remaining: None };
+        }
+        let seconds = expected_len / min_rate;
+        let rest = u128::from(expected_len % min_rate);
+        // `rest < min_rate`, so this is below a second.
+        let nanos = rest * 1_000_000_000 / u128::from(min_rate);
+        let transfer = Duration::new(seconds, u32::try_from(nanos).unwrap_or(999_999_999));
+        Self {
+            remaining: Some(first_byte.saturating_add(transfer)),
+        }
+    }
+
+    /// The limit for the next wait, which is `limit` (the first byte timeout or the read
+    /// timeout) or what is left of the budget, whichever is less.
+    pub(super) fn next_wait(&self, limit: Duration) -> Wait {
+        match self.remaining {
+            Some(remaining) if remaining < limit => Wait {
+                timeout: remaining,
+                budget_bound: true,
+            },
+            _ => Wait {
+                timeout: limit,
+                budget_bound: false,
+            },
+        }
+    }
+
+    /// `elapsed` of the budget was used up by waiting for the server.
+    pub(super) fn spend(&mut self, elapsed: Duration) {
+        if let Some(remaining) = &mut self.remaining {
+            *remaining = remaining.saturating_sub(elapsed);
+        }
+    }
+
+    /// The time left, `None` without a limit.
+    pub(super) fn remaining(&self) -> Option<Duration> {
+        self.remaining
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +192,87 @@ mod tests {
     fn one_strike_is_enough_when_the_maximum_is_one_or_zero() {
         assert!(Strikes::new(1).add());
         assert!(Strikes::new(0).add());
+    }
+
+    #[test]
+    fn the_budget_is_the_first_byte_timeout_plus_the_time_at_the_minimum_rate() {
+        // 10 000 bytes at 1000 bytes per second is 10 seconds, on top of 30.
+        let budget = TransferBudget::new(secs(30), 10_000, 1000);
+        assert_eq!(budget.remaining(), Some(secs(40)));
+        // Fractions of a second count: 1500 bytes at 1000 bytes per second.
+        let budget = TransferBudget::new(secs(1), 1500, 1000);
+        assert_eq!(budget.remaining(), Some(Duration::from_millis(2500)));
+        // Nothing to transfer: the first byte timeout.
+        let budget = TransferBudget::new(secs(5), 0, 1000);
+        assert_eq!(budget.remaining(), Some(secs(5)));
+    }
+
+    #[test]
+    fn a_wait_is_limited_by_the_read_timeout_until_the_budget_is_what_is_left() {
+        let mut budget = TransferBudget::new(secs(30), 10_000, 1000);
+        // Plenty left: the limit of the wait is the limit that was asked for.
+        assert_eq!(
+            budget.next_wait(secs(30)),
+            Wait {
+                timeout: secs(30),
+                budget_bound: false
+            }
+        );
+        budget.spend(secs(25));
+        assert_eq!(budget.remaining(), Some(secs(15)));
+        // Less than a read timeout left: that is the limit, and running out means "too slow".
+        assert_eq!(
+            budget.next_wait(secs(30)),
+            Wait {
+                timeout: secs(15),
+                budget_bound: true
+            }
+        );
+        // A shorter limit than what is left stays the limit.
+        assert_eq!(
+            budget.next_wait(secs(10)),
+            Wait {
+                timeout: secs(10),
+                budget_bound: false
+            }
+        );
+    }
+
+    #[test]
+    fn spending_more_than_is_left_leaves_nothing_and_a_zero_wait() {
+        let mut budget = TransferBudget::new(secs(1), 0, 1000);
+        budget.spend(secs(5));
+        assert_eq!(budget.remaining(), Some(Duration::ZERO));
+        assert_eq!(
+            budget.next_wait(secs(30)),
+            Wait {
+                timeout: Duration::ZERO,
+                budget_bound: true
+            }
+        );
+    }
+
+    #[test]
+    fn without_a_minimum_rate_only_the_timeouts_apply() {
+        let mut budget = TransferBudget::new(secs(1), u64::MAX, 0);
+        assert_eq!(budget.remaining(), None);
+        budget.spend(secs(1_000_000));
+        assert_eq!(
+            budget.next_wait(secs(30)),
+            Wait {
+                timeout: secs(30),
+                budget_bound: false
+            }
+        );
+    }
+
+    #[test]
+    fn huge_requests_and_tiny_rates_do_not_overflow() {
+        let budget = TransferBudget::new(Duration::MAX, u64::MAX, 1);
+        assert_eq!(budget.remaining(), Some(Duration::MAX));
+        let budget = TransferBudget::new(secs(1), u64::MAX, u64::MAX);
+        assert_eq!(budget.remaining(), Some(secs(2)));
+        let budget = TransferBudget::new(secs(1), u64::MAX - 1, u64::MAX);
+        assert!(budget.remaining().unwrap() < secs(2));
     }
 }
