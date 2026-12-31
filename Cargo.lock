@@ -2954,6 +2954,7 @@ dependencies = [
  "size_format",
  "socket2",
  "sqlx",
+ "subtle",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

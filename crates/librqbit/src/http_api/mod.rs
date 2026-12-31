@@ -68,11 +68,25 @@ async fn simple_basic_auth(
                 .into_response());
         }
     };
-    // TODO: constant time compare
-    match user_pass.split_once(':') {
-        Some((u, p)) if u == expected_user && p == expected_pass => Ok(next.run(request).await),
-        _ => Err(ApiError::unauthorized()),
+    if credentials_match(&user_pass, expected_user, expected_pass) {
+        Ok(next.run(request).await)
+    } else {
+        Err(ApiError::unauthorized())
     }
+}
+
+/// Checks decoded `user:pass` credentials without stopping at the first differing byte, so
+/// the response time does not tell how much of the username or password was right. Only the
+/// lengths can still show through. Both halves are always compared.
+fn credentials_match(user_pass: &str, expected_user: &str, expected_pass: &str) -> bool {
+    use subtle::ConstantTimeEq;
+
+    let (user, pass) = user_pass.split_once(':').unwrap_or(("", ""));
+    let user_ok = user.as_bytes().ct_eq(expected_user.as_bytes());
+    let pass_ok = pass.as_bytes().ct_eq(expected_pass.as_bytes());
+    // A header without ':' must not match an expected empty user and password.
+    let has_separator = subtle::Choice::from(user_pass.contains(':') as u8);
+    (user_ok & pass_ok & has_separator).into()
 }
 
 impl HttpApi {
@@ -206,5 +220,46 @@ impl HttpApi {
                 .context("error running HTTP API")
         }
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod credentials_tests {
+    use super::credentials_match;
+
+    #[test]
+    fn accepts_exact_credentials() {
+        assert!(credentials_match("alice:secret", "alice", "secret"));
+    }
+
+    #[test]
+    fn password_may_contain_colons() {
+        assert!(credentials_match("alice:se:cret", "alice", "se:cret"));
+        assert!(!credentials_match("alice:se:cret", "alice", "se"));
+    }
+
+    #[test]
+    fn rejects_wrong_user_wrong_password_and_both() {
+        assert!(!credentials_match("bob:secret", "alice", "secret"));
+        assert!(!credentials_match("alice:wrong", "alice", "secret"));
+        assert!(!credentials_match("bob:wrong", "alice", "secret"));
+    }
+
+    #[test]
+    fn rejects_prefixes_and_extensions() {
+        assert!(!credentials_match("alice:secre", "alice", "secret"));
+        assert!(!credentials_match("alice:secrets", "alice", "secret"));
+        assert!(!credentials_match("alic:secret", "alice", "secret"));
+        assert!(!credentials_match("alice:", "alice", "secret"));
+        assert!(!credentials_match(":secret", "alice", "secret"));
+    }
+
+    #[test]
+    fn header_without_separator_never_matches() {
+        assert!(!credentials_match("alicesecret", "alice", "secret"));
+        assert!(!credentials_match("", "alice", "secret"));
+        // Expected empty credentials must not be satisfied by a header lacking ':'.
+        assert!(!credentials_match("", "", ""));
+        assert!(credentials_match(":", "", ""));
     }
 }
