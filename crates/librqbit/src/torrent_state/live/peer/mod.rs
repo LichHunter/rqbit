@@ -317,12 +317,14 @@ pub(crate) struct LivePeerState {
     pub upload_only: bool,
 
     /// The peer set the BEP 52 v2 bit in its handshake: it speaks v2, and understands the
-    /// hash messages.
-    pub supports_v2: bool,
+    /// hash messages. `None` until the handshake has been processed: the peer is live a moment
+    /// before that, and a `false` would be a claim that it did not set the bit.
+    pub supports_v2: Option<bool>,
 
     /// The connection is a BEP 52 v2 one: its handshake settled on the torrent's truncated v2
-    /// hash, directly or by an upgrade. Hash messages flow only on these.
-    pub protocol_v2: bool,
+    /// hash, directly or by an upgrade. Hash messages flow only on these. `None` until the
+    /// handshake has been processed, as `supports_v2`.
+    pub protocol_v2: Option<bool>,
 
     /// Our choking state towards this peer.
     pub choke: Box<UploadChoke>,
@@ -376,8 +378,8 @@ impl LivePeerState {
             connection_kind,
             supports_holepunch: false,
             upload_only: false,
-            supports_v2: false,
-            protocol_v2: false,
+            supports_v2: None,
+            protocol_v2: None,
             choke: Box::new(UploadChoke {
                 slot: None,
                 last_unchoked_seq: 0,
@@ -800,5 +802,65 @@ mod phase1_tests {
         pending.cancel(request(chunk));
         assert!(!sent.is_cancelled());
         assert!(replacement.is_cancelled());
+    }
+}
+
+#[cfg(test)]
+mod v2_flags_tests {
+    use super::*;
+    use crate::torrent_state::live::peer::stats::snapshot::PeerStats;
+
+    fn peers() -> PeerStates {
+        return PeerStates {
+            session_stats: Default::default(),
+            live_outgoing_peers: Default::default(),
+            stats: Default::default(),
+            states: Default::default(),
+        };
+    }
+
+    /// A peer is live before its handshake is processed. Until then its snapshot must not claim
+    /// that the connection is not v2: a connection that settles on v2 would show v2, then not
+    /// v2, then v2 again.
+    #[test]
+    fn no_v2_claim_until_the_handshake_is_processed() {
+        let peers = peers();
+        let (sender, _receiver) = unbounded_channel();
+        let addr: SocketAddr = "127.0.0.1:6881".parse().unwrap();
+        let mut peer = Peer::new_live_for_incoming_connection(
+            addr,
+            Id20::new([1; 20]),
+            sender,
+            &peers,
+            ConnectionKind::Tcp,
+        );
+        let stats = PeerStats::from(&peer);
+        assert_eq!((stats.supports_v2, stats.protocol_v2), (None, None));
+
+        let live = peer.get_live_mut().unwrap();
+        live.supports_v2 = Some(false);
+        live.protocol_v2 = Some(true);
+        let stats = PeerStats::from(&peer);
+        assert_eq!(
+            (stats.supports_v2, stats.protocol_v2),
+            (Some(false), Some(true))
+        );
+        peer.destroy(&peers);
+    }
+
+    #[test]
+    fn an_outgoing_peer_has_no_v2_claim_when_it_goes_live_either() {
+        let peers = peers();
+        let (sender, _receiver) = unbounded_channel();
+        let addr: SocketAddr = "127.0.0.1:6882".parse().unwrap();
+        assert_eq!(peers.add_if_not_seen(addr), Some(addr));
+        peers
+            .with_peer_mut(addr, "connecting", |peer| {
+                peer.set_state(PeerState::Connecting(sender), &peers);
+                peer.connecting_to_live(Id20::new([2; 20]), &peers, ConnectionKind::Tcp);
+                let stats = PeerStats::from(&*peer);
+                assert_eq!((stats.supports_v2, stats.protocol_v2), (None, None));
+            })
+            .unwrap();
     }
 }

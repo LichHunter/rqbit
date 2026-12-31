@@ -138,8 +138,8 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             .peers
             .with_live_mut(self.addr, "fast state", |live| {
                 live.fast = fast;
-                live.supports_v2 = peer_v2_bit;
-                live.protocol_v2 = protocol_v2;
+                live.supports_v2 = Some(peer_v2_bit);
+                live.protocol_v2 = Some(protocol_v2);
                 live.choke.allowed_fast_sent = allowed_fast;
                 live.choke.pending_uploads = Some(pending_uploads);
                 if unchoked_from_start {

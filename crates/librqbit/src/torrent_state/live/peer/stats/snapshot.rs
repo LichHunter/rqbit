@@ -35,11 +35,13 @@ pub struct PeerStats {
     pub choked_by_us: Option<bool>,
     /// The peer holds an optimistic unchoke slot.
     pub optimistic_unchoke: bool,
-    /// The peer set the BEP 52 v2 bit in its handshake. `None` unless the peer is live.
+    /// The peer set the BEP 52 v2 bit in its handshake. `None` unless the peer is live and its
+    /// handshake has been processed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_v2: Option<bool>,
     /// The connection is a BEP 52 v2 one: its handshake settled on the torrent's truncated v2
-    /// hash, directly or by an upgrade. `None` unless the peer is live.
+    /// hash, directly or by an upgrade. `None` unless the peer is live and its handshake has
+    /// been processed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_v2: Option<bool>,
 }
@@ -81,8 +83,8 @@ impl From<&Peer> for PeerStats {
             optimistic_unchoke: peer
                 .get_live()
                 .is_some_and(|l| l.choke.slot == Some(UnchokeSlot::Optimistic)),
-            supports_v2: peer.get_live().map(|l| l.supports_v2),
-            protocol_v2: peer.get_live().map(|l| l.protocol_v2),
+            supports_v2: peer.get_live().and_then(|l| l.supports_v2),
+            protocol_v2: peer.get_live().and_then(|l| l.protocol_v2),
         }
     }
 }
