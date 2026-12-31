@@ -3,11 +3,14 @@
 
 #![allow(clippy::needless_return)]
 
+mod common;
+
 use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+use common::LocalSession;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, ListenerMode, ManagedTorrent, Session, SessionOptions,
     SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash,
 };
 use librqbit_protocol_test_support::{fixtures::TorrentFixture, tracker_phase3::Phase3HttpTracker};
@@ -47,6 +50,7 @@ struct Saved {
     /// The saved `.torrent` file, and what it held.
     file: std::path::PathBuf,
     original: Vec<u8>,
+    fixture: TorrentFixture,
 }
 
 /// A session that adds one torrent (paused) and stops, so that it is persisted with its file.
@@ -83,6 +87,7 @@ async fn saved_torrent(trackers: Vec<String>) -> Result<Saved> {
         id,
         file,
         original,
+        fixture,
     });
 }
 
@@ -92,8 +97,11 @@ fn listed(session: &Session) -> Vec<(usize, Arc<ManagedTorrent>)> {
     });
 }
 
+/// Restarts, and waits for the torrents restored from a magnet link to be added or listed.
 async fn restart(saved: &Saved) -> Result<Arc<Session>> {
-    return session(&saved.downloads, &saved.persistence, true).await;
+    let session = session(&saved.downloads, &saved.persistence, true).await?;
+    session.wait_for_restore().await;
+    return Ok(session);
 }
 
 fn the_error_of(handle: &Arc<ManagedTorrent>) -> Result<String> {
@@ -205,7 +213,6 @@ async fn a_listed_failure_cannot_be_started_and_can_be_deleted() -> Result<()> {
 /// Reproduces i-tl45fyg3: the start is still pending when the tracker has been asked for
 /// peers, and it stays so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "i-tl45fyg3: Session::new waits for a magnet fallback that cannot resolve"]
 async fn startup_does_not_wait_for_a_magnet_that_cannot_resolve() -> Result<()> {
     let tracker = Phase3HttpTracker::bind(std::net::Ipv4Addr::LOCALHOST.into(), Vec::new()).await?;
     let saved = saved_torrent(vec![tracker.url()]).await?;
@@ -269,5 +276,48 @@ async fn trackers_added_with_a_torrent_survive_a_restart() -> Result<()> {
         trackers.contains(&tracker_url),
         "after the restart its trackers are {trackers:?}"
     );
+    return Ok(());
+}
+
+/// The other half of not waiting: when the metadata does arrive, the torrent is added under the
+/// id it has in the store, from the magnet, with the trackers it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_magnet_that_resolves_after_the_start_is_added_under_its_stored_id() -> Result<()> {
+    let tracker = Phase3HttpTracker::bind(std::net::Ipv4Addr::LOCALHOST.into(), Vec::new()).await?;
+    let saved = saved_torrent(vec![tracker.url()]).await?;
+    std::fs::write(&saved.file, b"")?;
+
+    let seed_root = TempDir::new()?;
+    saved.fixture.write_seed(seed_root.path())?;
+    let seed_session = LocalSession::new(seed_root.path(), ListenerMode::TcpOnly, false).await?;
+    seed_session.seed(&saved.fixture).await?;
+    tracker.set_peers(vec![
+        seed_session
+            .listen_addr()
+            .context("the seed is not listening")?,
+    ])?;
+
+    let session = session(&saved.downloads, &saved.persistence, false).await?;
+    timeout(Duration::from_secs(30), session.wait_for_restore())
+        .await
+        .context("the magnet was not resolved from the seed")?;
+
+    let torrents = listed(&session);
+    ensure!(torrents.len() == 1, "{} torrents listed", torrents.len());
+    let (id, handle) = &torrents[0];
+    ensure!(*id == saved.id, "added as {id}, stored as {}", saved.id);
+    ensure!(
+        handle
+            .with_metadata(|metadata| metadata.name.is_some())
+            .is_ok(),
+        "no metadata"
+    );
+    ensure!(
+        !matches!(handle.stats().state, TorrentStatsState::Error),
+        "in the error state: {:?}",
+        handle.stats().error
+    );
+    session.stop().await;
+    seed_session.shutdown().await?;
     return Ok(());
 }

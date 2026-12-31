@@ -53,6 +53,12 @@ impl SerializedTorrent {
         &self.info_hash
     }
 
+    /// Whether the saved `.torrent` file was read. If not, the torrent is restored from a magnet
+    /// link, which has to find its metadata from peers first.
+    pub(crate) fn has_torrent_bytes(&self) -> bool {
+        return !self.torrent_bytes.is_empty();
+    }
+
     pub(crate) fn torrent_file_problem(&self) -> Option<&str> {
         return self.torrent_file_problem.as_deref();
     }

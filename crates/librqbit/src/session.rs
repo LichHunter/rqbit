@@ -108,6 +108,10 @@ pub struct Session {
     /// persistent state: unlike the tasks `spawn` starts, the cancellation token does not drop
     /// it, and `stop` waits for it.
     must_finish: TaskTracker,
+    /// The persisted torrents that are being restored from a magnet link, which waits for peers
+    /// to send the metadata: that takes as long as it takes, and does not hold up the start.
+    /// Dropped when the session stops.
+    restoring: TaskTracker,
 
     // Runtime settings
     output_folder: PathBuf,
@@ -236,6 +240,15 @@ impl Session {
         self.cancellation_token.cancel();
         self.must_finish.close();
         self.must_finish.wait().await;
+    }
+
+    /// Waits until every persisted torrent that was restored from a magnet link has been added
+    /// or, if that failed, listed in the error state.
+    ///
+    /// The session starts without waiting for them: a magnet is added once its metadata is
+    /// found, which may take long, or never. Returns at once if there are none.
+    pub async fn wait_for_restore(&self) {
+        self.restoring.wait().await;
     }
 
     /// Run a callback given the currently managed torrents.

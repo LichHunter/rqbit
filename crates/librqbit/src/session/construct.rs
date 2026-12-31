@@ -449,6 +449,7 @@ impl Session {
             _cancellation_token_drop_guard: token.clone().drop_guard(),
             cancellation_token: token,
             must_finish,
+            restoring: TaskTracker::new(),
             announce_port: network.listen.as_ref().and_then(|l| l.announce_port),
             listen_addr: network.listen.as_ref().map(|l| l.addr),
             default_storage_factory: opts.default_storage_factory,
@@ -502,7 +503,15 @@ impl Session {
                 Some(()) = futs.next(), if !futs.is_empty() => {}
                 st = ps.next(), if !added_all => {
                     match st {
-                        Some(Ok(st)) => futs.push(self.restore_torrent(st)),
+                        Some(Ok(st)) if st.1.has_torrent_bytes() => futs.push(self.restore_torrent(st)),
+                        // A magnet waits for peers to send the metadata: not for the start to.
+                        Some(Ok(st)) => {
+                            let restoring = self.restore_torrent(st);
+                            let cancelled = self.cancellation_token.clone();
+                            self.restoring.spawn(async move {
+                                cancelled.run_until_cancelled(restoring).await;
+                            });
+                        }
                         // One entry that cannot be read must not stop the others.
                         Some(Err(e)) => error!("error reading a persisted torrent, skipping it: {e:#}"),
                         None => added_all = true,
@@ -510,6 +519,8 @@ impl Session {
                 }
             };
         }
+        // No more are coming: lets `wait_for_restore` finish.
+        self.restoring.close();
         Ok(())
     }
 
@@ -518,13 +529,15 @@ impl Session {
     fn restore_torrent(
         self: &Arc<Self>,
         (id, st): (TorrentId, SerializedTorrent),
-    ) -> tracing::instrument::Instrumented<BoxFuture<'_, ()>> {
+    ) -> tracing::instrument::Instrumented<BoxFuture<'static, ()>> {
         let span = debug_span!(parent: self.rs(), "add_torrent", info_hash = ?st.info_hash());
+        let this = self.clone();
         async move {
+            let this = &this;
             let added = match st.clone().into_add_torrent() {
                 Ok((add_torrent, mut opts)) => {
                     opts.preferred_id = Some(id);
-                    self.add_torrent(add_torrent, Some(opts)).await.map(drop)
+                    this.add_torrent(add_torrent, Some(opts)).await.map(drop)
                 }
                 Err(e) => Err(e),
             };
@@ -538,7 +551,7 @@ impl Session {
                 None => error.context("could not restore the torrent"),
             };
             error!(id, info_hash = ?st.info_hash(), "{error:#}; listing it with the error");
-            self.insert_failed_restore(id, &st, error);
+            this.insert_failed_restore(id, &st, error);
         }
         .boxed()
         .instrument(span)
