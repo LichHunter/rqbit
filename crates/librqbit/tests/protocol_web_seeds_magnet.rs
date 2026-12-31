@@ -135,6 +135,8 @@ impl Persistent {
                     }),
                     listen: None,
                     disable_local_service_discovery: true,
+                    // The web seed is a server on loopback.
+                    allow_local_web_seeds: true,
                     ..Default::default()
                 },
             ),
