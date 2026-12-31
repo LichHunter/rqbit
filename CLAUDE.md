@@ -20,6 +20,10 @@ cargo test --workspace        # all workspace members
 cargo test <test_name>
 cargo test -p librqbit <test_name>   # test in specific crate
 
+# Postgres persistence tests (`postgres` feature): need a server, so they fail without one.
+# `devenv test` starts one (devenv.nix), sets RQBIT_TEST_POSTGRES_URL, runs them and stops it.
+devenv test
+
 # Lint
 cargo fmt --all -- --check
 cargo clippy --all-targets

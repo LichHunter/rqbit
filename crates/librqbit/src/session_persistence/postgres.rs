@@ -418,7 +418,11 @@ mod tests {
     use super::*;
 
     /// A server for these tests, e.g. `postgres://user@127.0.0.1:5432/postgres?sslmode=disable`.
-    /// Every test creates and drops its own database on it. When unset the tests do nothing.
+    /// Every test creates and drops its own database on it, so the role needs `CREATEDB`.
+    ///
+    /// The tests fail when it is not set: they are only built with the `postgres` feature, and a
+    /// test that passes without testing anything is worse than one that says what is missing.
+    /// `devenv test` starts a server and sets this (see `devenv.nix`).
     const URL_ENV: &str = "RQBIT_TEST_POSTGRES_URL";
 
     static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
@@ -430,11 +434,13 @@ mod tests {
     }
 
     impl TestDb {
-        async fn create() -> Option<Self> {
-            let Ok(server_url) = std::env::var(URL_ENV) else {
-                eprintln!("{URL_ENV} is not set: skipping the Postgres test");
-                return None;
-            };
+        async fn create() -> Self {
+            let server_url = std::env::var(URL_ENV).unwrap_or_else(|_| {
+                panic!(
+                    "{URL_ENV} is not set. Run these tests with `devenv test`, or point it at a \
+                     Postgres server that the role may create databases on"
+                )
+            });
             let name = format!(
                 "rqbit_test_{}_{}",
                 std::process::id(),
@@ -448,11 +454,11 @@ mod tests {
             let mut url = url::Url::parse(&server_url).unwrap();
             url.set_path(&format!("/{name}"));
             let storage = PostgresSessionStorage::new(url.as_str()).await.unwrap();
-            Some(Self {
+            Self {
                 server_url,
                 name,
                 storage,
-            })
+            }
         }
 
         async fn drop_database(self) {
@@ -528,9 +534,7 @@ mod tests {
 
     #[tokio::test]
     async fn stored_torrents_are_returned_by_get_and_stream_all() {
-        let Some(db) = TestDb::create().await else {
-            return;
-        };
+        let db = TestDb::create().await;
         let (v1, hybrid) = (v1_torrent(1), hybrid_torrent(2));
         db.storage.store_row(1, &v1).await.unwrap();
         db.storage.store_row(2, &hybrid).await.unwrap();
@@ -556,18 +560,14 @@ mod tests {
 
     #[tokio::test]
     async fn get_of_an_unknown_id_is_an_error() {
-        let Some(db) = TestDb::create().await else {
-            return;
-        };
+        let db = TestDb::create().await;
         assert!(db.storage.get(404).await.is_err());
         db.drop_database().await;
     }
 
     #[tokio::test]
     async fn storing_again_replaces_only_the_torrent_bytes() {
-        let Some(db) = TestDb::create().await else {
-            return;
-        };
+        let db = TestDb::create().await;
         let original = v1_torrent(1);
         db.storage.store_row(1, &original).await.unwrap();
 
@@ -591,9 +591,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_removes_only_that_torrent() {
-        let Some(db) = TestDb::create().await else {
-            return;
-        };
+        let db = TestDb::create().await;
         db.storage.store_row(1, &v1_torrent(1)).await.unwrap();
         db.storage.store_row(2, &v1_torrent(2)).await.unwrap();
         db.storage.delete(1).await.unwrap();
@@ -605,9 +603,7 @@ mod tests {
 
     #[tokio::test]
     async fn next_id_never_repeats() {
-        let Some(db) = TestDb::create().await else {
-            return;
-        };
+        let db = TestDb::create().await;
         let first = db.storage.next_id().await.unwrap();
         let second = db.storage.next_id().await.unwrap();
         assert!(second > first);
@@ -616,9 +612,7 @@ mod tests {
 
     #[tokio::test]
     async fn bitfield_is_stored_loaded_by_each_identity_and_cleared() {
-        let Some(db) = TestDb::create().await else {
-            return;
-        };
+        let db = TestDb::create().await;
         let hybrid = hybrid_torrent(7);
         db.storage.store_row(1, &hybrid).await.unwrap();
         let by_id = TorrentIdOrHash::Id(1);

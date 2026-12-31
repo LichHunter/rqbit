@@ -60,6 +60,22 @@
     };
   };
 
+  # A Postgres for the session persistence tests (`postgres` feature of librqbit). Every test
+  # creates and drops its own database, so the role is a superuser. Loopback only, no password.
+  # `devenv up` starts it; `devenv test` starts it, runs `enterTest` below and stops it.
+  services.postgres = {
+    enable = true;
+    listen_addresses = "127.0.0.1";
+    port = 54329;
+    initialScript = "CREATE ROLE rqbit SUPERUSER LOGIN;";
+  };
+  env.RQBIT_TEST_POSTGRES_URL = "postgres://rqbit@127.0.0.1:54329/postgres?sslmode=disable";
+
+  # `devenv test`: the tests that need a database. The rest of the suite needs no service.
+  enterTest = ''
+    cargo test -p librqbit --lib --features postgres session_persistence
+  '';
+
   # cargo-llvm-cov needs the llvm-cov/llvm-profdata of the LLVM rustc was built
   # with; the nixpkgs toolchain has no rustup `llvm-tools` component.
   env.LLVM_COV = "${pkgs.rustc.llvmPackages.llvm}/bin/llvm-cov";
