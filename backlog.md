@@ -165,6 +165,12 @@
     > Fixed. `into_add_torrent` now passes the stored trackers as the add options' trackers on the saved-file path too, and `tracker_tiers_of` skips custom trackers the file already lists (and adds no empty tier), so a restart does not add a duplicate tier or announce twice. Tests: `trackers_added_with_a_torrent_survive_a_restart` (failed before with `[]`) and three unit tests in session/add.rs.
     > 
     > Not tested directly: a magnet added with `tr=` that has since resolved. By code its trackers are the live torrent's, so they are stored and restored by the same path, but no test resolves a magnet. The Postgres store was not run; it builds the same entry from the live torrent, so it should behave the same.
+  - [ ] [P1] BEP 19: decide SSRF mitigation for web seed URLs *(tags: bep19 security, id: i-o59sfqyg, created: 2026-12-31T12:30:25Z, updated: 2026-12-31T12:30:25Z)*
+    > A .torrent can list web seeds on loopback, private or link-local addresses (for example cloud metadata endpoints or services on the user's LAN), and rqbit will send GET requests with Range headers to them. Only http/https, no credentials, at most 32 URLs, redirects limited to 5 and never from https to http. libtorrent has `ssrf_mitigation` for this. Decide the default (block private/loopback unless an option allows it) and the opt-out; the tests use loopback servers so they need the opt-out. The user decided private torrents may use web seeds; this is a separate question.
+  - [ ] [P2] BEP 19: end-to-end tests for v2-only and hybrid torrents, and for redirects and timeouts *(tags: bep19 tests, priority: P2, id: i-za8zrwyo, created: 2026-12-31T12:30:25Z, updated: 2026-12-31T12:30:25Z)*
+    > Engine download tests cover single-file and BEP 47 (padding) torrents. Not covered end to end: v2-only and hybrid torrents (URL building from raw_name/raw_path is unit-tested only), redirects (policy: max 5, no https to http downgrade; server has a Redirect fault), the 30 s read timeout, Truncate and ServerError retry/backoff (backoff is real time, 1 s doubling to 60 s, so a test needs an injectable clock or a configurable backoff). Also the mixed web seed plus peer test only checks the result, not that both contributed.
+  - [ ] [P3] BEP 19: magnet ws= parameter, web seeds in the API, one request for several pieces *(tags: bep19 feature, priority: P3, id: i-k2haj6za, created: 2026-12-31T12:30:25Z, updated: 2026-12-31T12:30:25Z)*
+    > Not done: (1) the magnet `ws=` parameter (the add option works for magnets); (2) web seeds are not shown in the HTTP API or per-torrent stats (only their bytes count in the fetched totals), and there is no way to add or remove one on a running torrent; (3) each piece is its own Range request per file part, so a large sequential download makes many small requests; asking for a run of pieces in one request would be faster. BEP 17 (httpseeds) is out of scope. The Postgres `web_seeds` column is written and read but not exercised by a test run here (no database); see the Postgres CI item.
 - [x] [P2] Pay down the clippy clarity baseline *(tags: lint refactor, priority: P2, progress: 100, id: i-rpxzn1dd, created: 2026-12-30T17:19:55Z, updated: 2026-12-30T19:45:02Z)*
   > Done. All 27 `#[expect(clippy::too_many_lines)]` and 11 `#![expect(clippy::excessive_nesting)]` baselines are removed; `rg 'expect\(clippy::(too_many_lines|excessive_nesting)\)' crates` finds nothing. The five largest files were split into modules: `torrent_state/live/mod.rs` (3816 to 599 lines), `session.rs` (2867 to 302), `create_torrent_file.rs` (1987 to 162), `tracker_comms/src/client.rs` (1884 to 164) and `peer_connection.rs` (1821 to 240).
   > 
@@ -204,6 +210,9 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-31T12:30:25.500Z | i-k2haj6za | item_created | BEP 19: magnet ws= parameter, web seeds in the API, one request for several pieces |
+| 2026-12-31T12:30:25.434Z | i-za8zrwyo | item_created | BEP 19: end-to-end tests for v2-only and hybrid torrents, and for redirects and timeouts |
+| 2026-12-31T12:30:25.409Z | i-o59sfqyg | item_created | BEP 19: decide SSRF mitigation for web seed URLs |
 | 2026-12-31T11:46:28.953Z | i-3055mva3 | item_edited | body |
 | 2026-12-31T11:46:28.913Z | i-eqtt1lgd | item_edited | reason |
 | 2026-12-31T11:46:28.913Z | i-eqtt1lgd | status_changed | open → cancelled |
@@ -330,4 +339,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-31T11:46:28Z | checksum: sha256:0ceef0b837cd5462aef07ce7fd97f1ccc185d28033584d0a3c4f1dffe6e9112f | entries: 72 | history: 123 -->
+<!-- saved: 2026-12-31T12:30:25Z | checksum: sha256:130a72a1a625b442ea2fe5abe5e5fcbe7e81511e7821588bd5c80f1bb859355e | entries: 75 | history: 126 -->
