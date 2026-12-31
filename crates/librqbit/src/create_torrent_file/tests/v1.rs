@@ -438,3 +438,45 @@ async fn test_padded_torrent_initial_check_is_complete() {
     // Padding must not have been written to disk.
     assert!(!dir.path().join(".pad").exists());
 }
+
+/// A v1 piece length is anything from 1 byte to 1 GiB (not necessarily a power of two): the
+/// bounds that loading a torrent applies, so that nothing is created that can't be loaded.
+#[tokio::test]
+async fn test_v1_piece_length_bounds_are_the_ones_of_loading() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.bin"), content(5000, 1)).unwrap();
+    let create_with = |piece_length: u32| {
+        let opts = crate::CreateTorrentOptions {
+            name: Some("t"),
+            piece_length: Some(piece_length),
+            ..Default::default()
+        };
+        let path = dir.path().to_owned();
+        async move { create_torrent(&path, opts, &BlockingSpawner::new(1)).await }
+    };
+
+    for piece_length in [0, (1 << 30) + 1, 3 << 29, u32::MAX] {
+        let err = create_with(piece_length).await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::CreateTorrentError>(),
+            Some(&crate::CreateTorrentError::InvalidPieceLength(
+                piece_length,
+                librqbit_core::info_hash::TorrentVersion::V1
+            )),
+            "{piece_length}: {err:#}"
+        );
+        assert!(
+            err.to_string().contains("between 1 byte and 1 GiB"),
+            "{err:#}"
+        );
+    }
+
+    // Every piece length that is allowed makes a torrent that loads.
+    for piece_length in [1, 1000, 16384, 20000, 1 << 30] {
+        let created = create_with(piece_length).await.unwrap();
+        let bytes = created.as_bytes().unwrap();
+        let parsed = torrent_from_bytes(&bytes).unwrap();
+        assert_eq!(parsed.info.data.piece_length, piece_length);
+        parsed.info.data.validate().unwrap();
+    }
+}

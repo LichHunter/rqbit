@@ -9,6 +9,9 @@ use librqbit_core::torrent_metainfo_v2::{MAX_PIECE_LENGTH, MIN_PIECE_LENGTH};
 pub struct CreateTorrentOptions<'a> {
     pub name: Option<&'a str>,
     pub trackers: Vec<String>,
+    /// The piece length in bytes, chosen from the size of the data when `None`. It must be
+    /// between 1 byte and 1 GiB for a `V1` torrent, and a power of two between 16 KiB and
+    /// 1 GiB for `V2` and `Hybrid` ([`CreateTorrentError::InvalidPieceLength`] otherwise).
     pub piece_length: Option<u32>,
 
     /// BEP 47 padding files: in multi-file torrents, insert a padding file (`attr` = `p`,
@@ -54,19 +57,35 @@ pub struct CreateTorrentOptions<'a> {
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum CreateTorrentError {
     #[error(
-        "invalid piece length {0} for a {1} torrent: it must be a power of two between 16 KiB and 1 GiB"
+        "invalid piece length {0} for a {1} torrent: it must be {rule}",
+        rule = piece_length_rule(*.1)
     )]
     InvalidPieceLength(u32, TorrentVersion),
+}
+
+fn piece_length_rule(version: TorrentVersion) -> &'static str {
+    return match version {
+        TorrentVersion::V1 => "between 1 byte and 1 GiB",
+        _ => "a power of two between 16 KiB and 1 GiB",
+    };
 }
 
 pub(super) fn check_piece_length(
     piece_length: u32,
     version: TorrentVersion,
 ) -> Result<(), CreateTorrentError> {
+    let len = piece_length as u64;
     if version == TorrentVersion::V1 {
+        // Not a power of two necessarily (BEP 3), but what loading a torrent accepts: a piece
+        // length of 0 never fills a piece, and a longer one can't be loaded back.
+        if len == 0 || len > MAX_PIECE_LENGTH {
+            return Err(CreateTorrentError::InvalidPieceLength(
+                piece_length,
+                version,
+            ));
+        }
         return Ok(());
     }
-    let len = piece_length as u64;
     if !len.is_power_of_two() || !(MIN_PIECE_LENGTH..=MAX_PIECE_LENGTH).contains(&len) {
         return Err(CreateTorrentError::InvalidPieceLength(
             piece_length,
