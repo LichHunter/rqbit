@@ -20,8 +20,43 @@ pub enum Error {
     BadTorrentNoFiles,
     #[error("duplicate filenames in torrent")]
     BadTorrentDuplicateFilenames,
-    #[error("empty filename in torrent")]
+    #[error("empty path component in a filename in torrent")]
     BadTorrentEmptyFilename,
+    #[error("\".\" path component in a filename in torrent")]
+    BadTorrentDotComponent,
+    #[error("torrent has a piece length of 0")]
+    BadTorrentZeroPieceLength,
+    #[error("torrent piece length {piece_length} is larger than the {max} bytes supported")]
+    BadTorrentPieceLengthTooLarge { piece_length: u64, max: u64 },
+    #[error(
+        "torrent has {actual} bytes of piece hashes, but {total_pieces} pieces need {expected}"
+    )]
+    BadTorrentPiecesLength {
+        total_pieces: u32,
+        expected: u64,
+        actual: usize,
+    },
+    #[error(
+        "the file lengths of the torrent add up to more than {} bytes",
+        u64::MAX
+    )]
+    BadTorrentLengthOverflow,
+    #[error(
+        "torrent of {total_length} bytes with {piece_length} byte pieces has more than {} pieces",
+        u32::MAX
+    )]
+    BadTorrentTooManyPieces {
+        total_length: u64,
+        piece_length: u32,
+    },
+    #[error(
+        "torrent of {total_length} bytes with {piece_length} byte pieces has more than {} chunks",
+        u32::MAX
+    )]
+    BadTorrentTooManyChunks {
+        total_length: u64,
+        piece_length: u32,
+    },
 
     // BEP 52 (v2) errors
     #[error("v2 torrent missing file_tree")]

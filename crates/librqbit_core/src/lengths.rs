@@ -1,5 +1,9 @@
 use crate::{Error, constants::CHUNK_SIZE};
 
+/// The highest `piece length` accepted, v1 and v2 alike (1 GiB). A whole piece is held in
+/// memory while it is downloaded, so this bounds what a torrent can make a client allocate.
+pub const MAX_PIECE_LENGTH: u64 = 1 << 30;
+
 pub fn last_element_size<T>(total_length: T, piece_length: T) -> T
 where
     T: std::ops::Rem<Output = T> + Default + Eq + Copy,
@@ -109,24 +113,58 @@ impl Lengths {
     pub fn from_torrent<ByteBuf: AsRef<[u8]>>(
         torrent: &crate::torrent_metainfo::TorrentMetaV1Info<ByteBuf>,
     ) -> crate::Result<Lengths> {
-        let total_length = torrent
-            .iter_file_details_raw(encoding_rs::UTF_8)?
-            .map(|d| d.len)
-            .sum();
+        let mut total_length = 0u64;
+        for file in torrent.iter_file_details_raw(encoding_rs::UTF_8)? {
+            total_length = total_length
+                .checked_add(file.len)
+                .ok_or(Error::BadTorrentLengthOverflow)?;
+        }
         Lengths::new(total_length, torrent.piece_length)
     }
 
+    /// The piece space of `total_length` bytes cut into pieces of `piece_length` bytes.
+    ///
+    /// Refuses what the rest of the code can't represent, instead of panicking or wrapping
+    /// around later: a piece length of 0 or above [`MAX_PIECE_LENGTH`] (which is also what
+    /// bounds the memory that one piece takes), and a torrent with more than `u32::MAX`
+    /// pieces or chunks. Non-powers of two are fine (BEP 3 doesn't ask for one).
     pub fn new(total_length: u64, piece_length: u32) -> crate::Result<Self> {
+        if piece_length == 0 {
+            return Err(Error::BadTorrentZeroPieceLength);
+        }
+        if piece_length as u64 > MAX_PIECE_LENGTH {
+            return Err(Error::BadTorrentPieceLengthTooLarge {
+                piece_length: piece_length as u64,
+                max: MAX_PIECE_LENGTH,
+            });
+        }
         if total_length == 0 {
             return Err(Error::BadTorrentZeroLength);
         }
-        let total_pieces = total_length.div_ceil(piece_length as u64) as u32;
+        let too_many_pieces = || Error::BadTorrentTooManyPieces {
+            total_length,
+            piece_length,
+        };
+        let total_pieces = u32::try_from(total_length.div_ceil(piece_length as u64))
+            .map_err(|_| too_many_pieces())?;
+        let last_piece_length = last_element_size(total_length, piece_length as u64) as u32;
+        let chunks_per_piece = (piece_length as u64).div_ceil(CHUNK_SIZE as u64) as u32;
+
+        // `total_chunks` and the absolute index of a chunk are `u32`s.
+        let total_chunks = (total_pieces as u64 - 1) * chunks_per_piece as u64
+            + (last_piece_length as u64).div_ceil(CHUNK_SIZE as u64);
+        if total_chunks > u32::MAX as u64 {
+            return Err(Error::BadTorrentTooManyChunks {
+                total_length,
+                piece_length,
+            });
+        }
         Ok(Self {
             piece_length,
             total_length,
-            chunks_per_piece: (piece_length as u64).div_ceil(CHUNK_SIZE as u64) as u32,
+            chunks_per_piece,
             last_piece_id: total_pieces - 1,
-            last_piece_length: last_element_size(total_length, piece_length as u64) as u32,
+            last_piece_length,
         })
     }
 
@@ -199,7 +237,7 @@ impl Lengths {
     pub fn iter_pieces_within_offset(&self, offset_bytes: u64, len: u64) -> std::ops::Range<u32> {
         // Validation and correction
         let offset_bytes = offset_bytes.min(self.total_length);
-        let end_bytes = (offset_bytes + len).min(self.total_length);
+        let end_bytes = offset_bytes.saturating_add(len).min(self.total_length);
 
         let start_piece_id = (offset_bytes / self.piece_length as u64) as u32;
         let end_piece_id = if end_bytes == offset_bytes {
@@ -853,5 +891,121 @@ mod tests {
         assert!(l.chunk_info_from_received_data(piece, 0, 8192).is_none());
         assert!(l.chunk_info_from_received_data(piece, 8192, 8192).is_none());
         assert!(l.chunk_info_from_received_data(piece, 1, 16384).is_none());
+    }
+
+    // Hostile or broken sizes: an error each, never a panic and never a wrapped-around value.
+
+    #[test]
+    fn a_piece_length_of_zero_is_an_error() {
+        assert!(matches!(
+            Lengths::new(1, 0),
+            Err(Error::BadTorrentZeroPieceLength)
+        ));
+        // Whatever else is wrong with the torrent, the piece length is what is reported.
+        assert!(matches!(
+            Lengths::new(0, 0),
+            Err(Error::BadTorrentZeroPieceLength)
+        ));
+    }
+
+    #[test]
+    fn a_torrent_without_data_is_an_error() {
+        assert!(matches!(
+            Lengths::new(0, 16384),
+            Err(Error::BadTorrentZeroLength)
+        ));
+    }
+
+    #[test]
+    fn the_piece_length_is_capped_at_one_gibibyte() {
+        assert_eq!(MAX_PIECE_LENGTH, 1 << 30);
+        for piece_length in [1, 3, 16383, 16384, 20000, (1 << 30) - 1, 1 << 30] {
+            let l = Lengths::new(1, piece_length).unwrap();
+            assert_eq!(l.default_piece_length(), piece_length);
+            assert_eq!(l.total_pieces(), 1);
+        }
+        for piece_length in [(1 << 30) + 1, 3 << 29, u32::MAX] {
+            match Lengths::new(1, piece_length) {
+                Err(Error::BadTorrentPieceLengthTooLarge {
+                    piece_length: got,
+                    max,
+                }) => {
+                    assert_eq!(got, piece_length as u64);
+                    assert_eq!(max, 1 << 30);
+                }
+                other => panic!("{piece_length}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_error_messages_say_what_is_wrong() {
+        let msg = |e: Error| e.to_string();
+        assert_eq!(
+            msg(Lengths::new(1, 0).unwrap_err()),
+            "torrent has a piece length of 0"
+        );
+        assert_eq!(
+            msg(Lengths::new(1, u32::MAX).unwrap_err()),
+            "torrent piece length 4294967295 is larger than the 1073741824 bytes supported"
+        );
+        assert_eq!(
+            msg(Lengths::new(1 << 33, 1).unwrap_err()),
+            "torrent of 8589934592 bytes with 1 byte pieces has more than 4294967295 pieces"
+        );
+    }
+
+    #[test]
+    fn the_number_of_pieces_fits_a_u32() {
+        // The most pieces there can be: the last piece id is u32::MAX - 1.
+        let l = Lengths::new(u32::MAX as u64, 1).unwrap();
+        assert_eq!(l.total_pieces(), u32::MAX);
+        assert_eq!(l.last_piece_id().get(), u32::MAX - 1);
+        assert_eq!(l.total_chunks(), u32::MAX);
+        assert_eq!(l.piece_length(l.last_piece_id()), 1);
+        // One more used to wrap `total_pieces` around to 0 and underflow `last_piece_id`.
+        for total_length in [u32::MAX as u64 + 1, u32::MAX as u64 + 5, 1 << 40, u64::MAX] {
+            assert!(
+                matches!(
+                    Lengths::new(total_length, 1),
+                    Err(Error::BadTorrentTooManyPieces { .. })
+                ),
+                "{total_length}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_number_of_chunks_fits_a_u32() {
+        // Two chunks per piece: (2^31 - 1) full pieces and a last piece of one byte have
+        // exactly u32::MAX chunks, a last piece with a second chunk has one too many.
+        let full_pieces = (1u64 << 31) - 1;
+        let l = Lengths::new(full_pieces * 32768 + 1, 32768).unwrap();
+        assert_eq!(l.total_chunks(), u32::MAX);
+        let last = l.iter_chunk_infos(l.last_piece_id()).last().unwrap();
+        assert_eq!(last.absolute_index, u32::MAX - 1);
+        assert_eq!(last.size, 1);
+        let err = Lengths::new(full_pieces * 32768 + 16385, 32768).unwrap_err();
+        assert!(
+            matches!(err, Error::BadTorrentTooManyChunks { .. }),
+            "{err:?}"
+        );
+
+        // With the biggest pieces: 65535 full ones and a byte fit, 65536 full ones don't.
+        let l = Lengths::new(65535 * (1 << 30) + 1, 1 << 30).unwrap();
+        assert_eq!(l.total_pieces(), 65536);
+        assert_eq!(l.total_chunks(), 65535 * 65536 + 1);
+        assert!(matches!(
+            Lengths::new(65536 * (1 << 30), 1 << 30),
+            Err(Error::BadTorrentTooManyChunks { .. })
+        ));
+    }
+
+    #[test]
+    fn the_piece_range_of_a_file_does_not_overflow() {
+        let l = Lengths::new(3 * 16384, 16384).unwrap();
+        assert_eq!(l.iter_pieces_within_offset(16384, u64::MAX), 1..3);
+        assert_eq!(l.iter_pieces_within_offset(u64::MAX, u64::MAX), 3..3);
+        assert_eq!(l.iter_pieces_within_offset(0, u64::MAX), 0..3);
     }
 }

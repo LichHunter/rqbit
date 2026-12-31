@@ -27,8 +27,9 @@ use crate::{
 
 /// The lowest `piece length` BEP 52 allows: a piece is made of whole 16 KiB blocks.
 pub const MIN_PIECE_LENGTH: u64 = BLOCK_SIZE as u64;
-/// The highest `piece length` accepted (1 GiB). BEP 52 only asks for a power of two.
-pub const MAX_PIECE_LENGTH: u64 = 1 << 30;
+/// The highest `piece length` accepted (1 GiB), shared with v1. BEP 52 only asks for a power
+/// of two.
+pub use crate::lengths::MAX_PIECE_LENGTH;
 /// How deep the bencoding of an info dict may nest.
 pub const MAX_INFO_DEPTH: usize = 256;
 /// How deep the bencoding of a whole `.torrent` may nest.
