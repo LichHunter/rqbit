@@ -10,11 +10,15 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions,
     SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash,
 };
-use librqbit_protocol_test_support::fixtures::TorrentFixture;
+use librqbit_protocol_test_support::{fixtures::TorrentFixture, tracker_phase3::Phase3HttpTracker};
 use tempfile::TempDir;
 use tokio::time::timeout;
 
-async fn session(downloads: &Path, persistence: &Path) -> Result<Arc<Session>> {
+async fn session(
+    downloads: &Path,
+    persistence: &Path,
+    disable_trackers: bool,
+) -> Result<Arc<Session>> {
     return timeout(
         Duration::from_secs(30),
         Session::new_with_opts(
@@ -25,7 +29,7 @@ async fn session(downloads: &Path, persistence: &Path) -> Result<Arc<Session>> {
                     folder: Some(persistence.to_owned()),
                 }),
                 listen: None,
-                disable_trackers: true,
+                disable_trackers,
                 disable_local_service_discovery: true,
                 ..Default::default()
             },
@@ -46,20 +50,21 @@ struct Saved {
 }
 
 /// A session that adds one torrent (paused) and stops, so that it is persisted with its file.
-async fn saved_torrent() -> Result<Saved> {
+async fn saved_torrent(trackers: Vec<String>) -> Result<Saved> {
     let root = TempDir::new()?;
     let downloads = root.path().join("downloads");
     let persistence = root.path().join("session");
     std::fs::create_dir_all(&downloads)?;
     std::fs::create_dir_all(&persistence)?;
     let fixture = TorrentFixture::single_file("saved.bin", 77, 4 * 16384, 16384)?;
-    let session = session(&downloads, &persistence).await?;
+    let session = session(&downloads, &persistence, true).await?;
     let handle = session
         .add_torrent(
             AddTorrent::from_bytes(fixture.metainfo.clone()),
             Some(AddTorrentOptions {
                 paused: true,
                 disable_trackers: true,
+                trackers: (!trackers.is_empty()).then_some(trackers),
                 ..Default::default()
             }),
         )
@@ -88,7 +93,7 @@ fn listed(session: &Session) -> Vec<(usize, Arc<ManagedTorrent>)> {
 }
 
 async fn restart(saved: &Saved) -> Result<Arc<Session>> {
-    return session(&saved.downloads, &saved.persistence).await;
+    return session(&saved.downloads, &saved.persistence, true).await;
 }
 
 fn the_error_of(handle: &Arc<ManagedTorrent>) -> Result<String> {
@@ -103,7 +108,7 @@ fn the_error_of(handle: &Arc<ManagedTorrent>) -> Result<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_torrent_file_leaves_the_torrent_listed_with_the_reason() -> Result<()> {
-    let saved = saved_torrent().await?;
+    let saved = saved_torrent(Vec::new()).await?;
     std::fs::write(&saved.file, b"")?;
 
     let session = restart(&saved).await?;
@@ -121,7 +126,7 @@ async fn an_empty_torrent_file_leaves_the_torrent_listed_with_the_reason() -> Re
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_corrupt_torrent_file_leaves_the_torrent_listed_with_the_reason() -> Result<()> {
-    let saved = saved_torrent().await?;
+    let saved = saved_torrent(Vec::new()).await?;
     std::fs::write(&saved.file, b"this is not a torrent")?;
 
     let session = restart(&saved).await?;
@@ -140,7 +145,7 @@ async fn a_corrupt_torrent_file_leaves_the_torrent_listed_with_the_reason() -> R
 /// restores the torrent as if nothing had happened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_stored_entry_survives_so_a_repaired_file_restores_the_torrent() -> Result<()> {
-    let saved = saved_torrent().await?;
+    let saved = saved_torrent(Vec::new()).await?;
     std::fs::write(&saved.file, b"")?;
     let session = restart(&saved).await?;
     ensure!(listed(&session).len() == 1);
@@ -165,7 +170,7 @@ async fn the_stored_entry_survives_so_a_repaired_file_restores_the_torrent() -> 
 /// removes it, with what was stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_listed_failure_cannot_be_started_and_can_be_deleted() -> Result<()> {
-    let saved = saved_torrent().await?;
+    let saved = saved_torrent(Vec::new()).await?;
     std::fs::write(&saved.file, b"")?;
     let session = restart(&saved).await?;
     let handle = listed(&session).remove(0).1;
@@ -190,5 +195,80 @@ async fn a_listed_failure_cannot_be_started_and_can_be_deleted() -> Result<()> {
         "the deleted torrent came back after a restart"
     );
     session.stop().await;
+    return Ok(());
+}
+
+/// A torrent that has a tracker, whose saved file is empty: restoring falls back to a magnet,
+/// and a magnet is added only once its metadata is found. The tracker is up and has no peers,
+/// so it is never found. Starting the session must not wait for that.
+///
+/// Reproduces i-tl45fyg3: the start is still pending when the tracker has been asked for
+/// peers, and it stays so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "i-tl45fyg3: Session::new waits for a magnet fallback that cannot resolve"]
+async fn startup_does_not_wait_for_a_magnet_that_cannot_resolve() -> Result<()> {
+    let tracker = Phase3HttpTracker::bind(std::net::Ipv4Addr::LOCALHOST.into(), Vec::new()).await?;
+    let saved = saved_torrent(vec![tracker.url()]).await?;
+
+    // Control: with the file intact the same restart, tracker on, is not held up by anything.
+    // It runs on a copy: a restart rewrites what is stored.
+    let copy = saved.persistence.with_file_name("session-copy");
+    std::fs::create_dir_all(&copy)?;
+    for entry in std::fs::read_dir(&saved.persistence)? {
+        let entry = entry?;
+        std::fs::copy(entry.path(), copy.join(entry.file_name()))?;
+    }
+    let control = timeout(
+        Duration::from_secs(10),
+        session(&saved.downloads, &copy, false),
+    )
+    .await
+    .context("the control start, with the file intact, did not finish")??;
+    ensure!(listed(&control).len() == 1);
+    control.stop().await;
+
+    std::fs::write(&saved.file, b"")?;
+
+    let mut starting = tokio::spawn({
+        let (downloads, persistence) = (saved.downloads.clone(), saved.persistence.clone());
+        async move { session(&downloads, &persistence, false).await }
+    });
+    match timeout(Duration::from_secs(10), &mut starting).await {
+        Ok(started) => {
+            started??.stop().await;
+            return Ok(());
+        }
+        Err(_) => {
+            starting.abort();
+            anyhow::bail!(
+                "the session was still starting after 10 s; its tracker had been asked for peers {} times",
+                tracker.announce_count()
+            );
+        }
+    }
+}
+
+/// Trackers given when a torrent is added (they are not in its metainfo) are part of it: they
+/// must still be there after a restart that restores it from its saved file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "restoring from the saved file drops trackers that were given at add time"]
+async fn trackers_added_with_a_torrent_survive_a_restart() -> Result<()> {
+    let tracker_url = "http://127.0.0.1:9/announce".to_owned();
+    let saved = saved_torrent(vec![tracker_url.clone()]).await?;
+    let session = restart(&saved).await?;
+    let torrents = listed(&session);
+    ensure!(torrents.len() == 1, "{} torrents listed", torrents.len());
+    let trackers: Vec<String> = torrents[0]
+        .1
+        .shared()
+        .trackers
+        .iter()
+        .map(|tracker| tracker.to_string())
+        .collect();
+    session.stop().await;
+    ensure!(
+        trackers.contains(&tracker_url),
+        "after the restart its trackers are {trackers:?}"
+    );
     return Ok(());
 }
