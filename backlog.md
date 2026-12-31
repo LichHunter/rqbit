@@ -155,12 +155,20 @@
     > `resolve_duplicate_connection` matched rivals by `remote_peer_id` and direction only, so a stranger could evict a peer: the dropped connection ends in `NotNeeded` with no requeue, and the real peer was lost until it dialled us or was announced again.
     > 
     > Fixed: rivals must also come from the same host (`same_host`, compared canonically so an IPv4-mapped IPv6 address counts as the IPv4 one). A dual-stack peer that connects over v4 and v6 at once now keeps both connections, as peers with different IDs do. Test: `a_stranger_claiming_a_peers_id_does_not_evict_it` in tests/protocol_duplicate_connections.rs (its "not closed" checks use the file's 2 s `closed_by_peer` window: an absence cannot be awaited). Unit tests for `same_host` in duplicate.rs.
-  - [ ] [P2] Restore waits for every torrent: an unresolved magnet fallback can block Session::new *(tags: persistence bug, priority: P2, id: i-tl45fyg3, created: 2026-12-31T11:10:23Z, updated: 2026-12-31T11:10:23Z)*
-    > From reading `restore_persisted_torrents` while fixing i-3055mva3; not run. It pushes one `add_torrent` future per stored torrent and loops until all have finished. A stored torrent without a usable .torrent file falls back to a magnet, and a magnet add resolves its metadata inside `add_torrent` before the torrent is registered. With DHT or trackers configured, an entry that never resolves (an empty file, say, for a torrent that has trackers) keeps `Session::new_with_opts` waiting for as long as the resolution takes, so the API does not come up.
+  - [ ] [P2] Restore waits for every torrent: an unresolved magnet fallback can block Session::new *(tags: persistence bug, priority: P2, id: i-tl45fyg3, created: 2026-12-31T11:10:23Z, updated: 2026-12-31T11:19:18Z)*
+    > Reproduced 2026-12-31 (b919a787, ignored test `startup_does_not_wait_for_a_magnet_that_cannot_resolve` in tests/restore_failures.rs). A torrent with a live tracker that has no peers and an empty saved .torrent file: after 10 s `Session::new_with_opts` is still starting, and the tracker had been asked for peers twice (once per swarm). Control: the same start with the file intact (run on a copy of the stored state) finishes at once.
     > 
-    > Without any peer source it fails at once ("no known way to resolve peers") and is now listed in the error state, so the case in i-3055mva3 is not affected.
+    > Cause (code): `restore_persisted_torrents` pushes one `add_torrent` future per stored torrent and loops until all have finished. A stored torrent without a usable .torrent file falls back to a magnet, and a magnet add resolves its metadata inside `add_torrent` before the torrent is registered, so with a peer source that never delivers the metadata it never finishes. Without any peer source it fails at once ("no known way to resolve peers") and is listed in the error state (6fd373ea), so that case is not affected.
     > 
-    > Fix to consider: add magnet fallbacks in the background and list them as failed only when resolution ends. Mind the id: `preferred_id` is used as is, so a torrent added meanwhile could take it. First reproduce with a stored entry that has an unreachable tracker and an empty file, and a timeout on startup.
+    > Fix to consider: add magnet fallbacks in the background and list them as failed only when resolution ends. Mind the id: `preferred_id` is used as is, so a torrent added meanwhile could take it. Remove the #[ignore] from the test when fixed.
+  - [ ] [P1] Trackers given at add time are lost on restart when the torrent is restored from its saved file *(tags: persistence bug, id: i-9tpplbgj, created: 2026-12-31T11:19:18Z, updated: 2026-12-31T11:19:18Z)*
+    > Found while building the control for i-tl45fyg3; reproduced by the ignored test `trackers_added_with_a_torrent_survive_a_restart` (tests/restore_failures.rs): a torrent added from .torrent bytes with `AddTorrentOptions::trackers` has `shared().trackers == []` after a restart.
+    > 
+    > Cause (code): `SerializedTorrent::into_add_torrent` passes the stored trackers on only in the magnet fallback. For `TorrentFileBytes` the options carry `paused`, `output_folder`, `only_files` and `overwrite`, so trackers that are not in the metainfo are dropped, and the next `store` rewrites the entry without them (the stored list is rebuilt from the live torrent).
+    > 
+    > Not checked: a torrent added by magnet link with `tr=` trackers. Its saved bytes may or may not carry them; check this first, since it is the more common way to add extra trackers. Also not checked: the same for the Postgres store.
+    > 
+    > Fix to consider: pass the stored trackers as `opts.trackers` on the bytes path too (they merge with the metainfo's, see `tracker_tiers_of`). Remove the #[ignore] from the test when fixed.
 - [x] [P2] Pay down the clippy clarity baseline *(tags: lint refactor, priority: P2, progress: 100, id: i-rpxzn1dd, created: 2026-12-30T17:19:55Z, updated: 2026-12-30T19:45:02Z)*
   > Done. All 27 `#[expect(clippy::too_many_lines)]` and 11 `#![expect(clippy::excessive_nesting)]` baselines are removed; `rg 'expect\(clippy::(too_many_lines|excessive_nesting)\)' crates` finds nothing. The five largest files were split into modules: `torrent_state/live/mod.rs` (3816 to 599 lines), `session.rs` (2867 to 302), `create_torrent_file.rs` (1987 to 162), `tracker_comms/src/client.rs` (1884 to 164) and `peer_connection.rs` (1821 to 240).
   > 
@@ -200,6 +208,8 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-31T11:19:18.168Z | i-9tpplbgj | item_created | Trackers given at add time are lost on restart when the torrent is restored from its saved file |
+| 2026-12-31T11:19:18.130Z | i-tl45fyg3 | item_edited | body |
 | 2026-12-31T11:10:23.389Z | i-tl45fyg3 | item_created | Restore waits for every torrent: an unresolved magnet fallback can block Session::new |
 | 2026-12-31T11:10:23.355Z | i-3055mva3 | item_edited | body |
 | 2026-12-31T11:10:23.355Z | i-3055mva3 | status_changed | open → done |
@@ -317,4 +327,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-31T11:10:23Z | checksum: sha256:a72d2ceb4ea58c16a3378eb9d1d765e40d59c4be6071a24e6f783e5b593519f3 | entries: 71 | history: 114 -->
+<!-- saved: 2026-12-31T11:19:18Z | checksum: sha256:153632bc6d23656705331546167c8c61dfdf206aa78d4f93a7623a4216831f80 | entries: 72 | history: 116 -->
