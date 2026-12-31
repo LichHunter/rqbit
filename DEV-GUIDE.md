@@ -15,16 +15,3 @@ Start the server
 Run Web UI dev
 
     make webui-dev
-
-## Desktop app
-
-Stop the devserver, otherwise ports will conflict.
-
-Install deps
-
-    cargo install tauri-cli
-    make webui-deps
-
-Run tauri dev
-
-    cargo tauri dev

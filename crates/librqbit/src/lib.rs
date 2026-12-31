@@ -19,8 +19,7 @@
 //! # Overview
 //! The main type to start off with is [`Session`].
 //!
-//! It also proved useful to use the [`Api`] when building the rqbit desktop app, as it provides
-//! a facade that works with simple serializable types.
+//! The [`Api`] is a facade over the session that works with simple serializable types.
 //!
 
 #![warn(clippy::cast_possible_truncation)]

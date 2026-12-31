@@ -137,14 +137,10 @@ impl HttpApi {
         let cors_layer = {
             use tower_http::cors::{AllowHeaders, AllowOrigin};
 
-            const ALLOWED_ORIGINS: [&[u8]; 4] = [
+            const ALLOWED_ORIGINS: [&[u8]; 2] = [
                 // Webui-dev
                 b"http://localhost:3031",
                 b"http://127.0.0.1:3031",
-                // Tauri dev
-                b"http://localhost:1420",
-                // Tauri prod
-                b"tauri://localhost",
             ];
 
             let allow_regex = std::env::var("CORS_ALLOW_REGEXP")

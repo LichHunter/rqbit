@@ -5,7 +5,7 @@
   # rustc, cargo, clippy, rustfmt and rust-analyzer from nixpkgs.
   languages.rust.enable = true;
 
-  # Web UI and desktop front ends (`make webui-dev`, `npm run format`).
+  # Web UI front end (`make webui-dev`, `npm run format`).
   languages.javascript = {
     enable = true;
     npm.enable = true;

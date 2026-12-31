@@ -16,10 +16,8 @@ members = [
     "crates/tracker_comms",
     "crates/upnp-serve",
     "crates/protocol_test_support",
-    "desktop/src-tauri",
 ]
 
-# Everything except desktop
 default-members = [
     "crates/rqbit",
     "crates/librqbit",
@@ -159,9 +157,6 @@ siphasher = "1.0.3"
 size_format = "1"
 socket2 = "0.6"
 sqlx = { version = "0.8", default-features = false }
-tauri = "2"
-tauri-build = "2"
-tauri-plugin-shell = "2"
 tempfile = "3"
 thiserror = "2"
 tokio = "1"

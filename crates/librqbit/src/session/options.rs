@@ -32,7 +32,7 @@ pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
 /// Options for adding new torrents to the session.
 //
-// Serialize/deserialize is for Tauri.
+// Serialize/deserialize is for the HTTP API.
 #[derive(Default, Serialize, Deserialize)]
 pub struct AddTorrentOptions {
     #[serde(default)]

@@ -2,7 +2,6 @@ all:
 
 @PHONY: webui-deps
 webui-deps:
-	cd desktop && npm install
 	cd crates/librqbit/webui && npm install
 
 @PHONY: webui-dev

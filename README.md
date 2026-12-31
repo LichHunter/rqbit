@@ -6,8 +6,6 @@
 
 **rqbit** is a bittorrent client written in Rust. Has HTTP API and Web UI, and can be used as a library.
 
-Also has a desktop app built with [Tauri](https://tauri.app/).
-
 ## Usage quick start
 
 ### Optional - start the server
@@ -27,16 +25,6 @@ Assuming you are downloading to ~/Downloads. By default it'll download to curren
 Access at http://localhost:3030/web/. See screenshot below (torrent names and speeds are simulated).
 
 <img width="1000" src="https://github.com/user-attachments/assets/d916b3d9-ebbd-462a-889d-df3916cc2681" />
-
-## Desktop app
-
-The desktop app is a [thin wrapper](https://github.com/ikatson/rqbit/blob/main/desktop/src-tauri/src/main.rs) on top of the Web UI frontend.
-
-Download it in [Releases](https://github.com/ikatson/rqbit/releases) for OSX and Windows. For Linux, build manually with
-
-    cargo tauri build
-
-It looks similar to the Web UI (screenshot above).
 
 ## Streaming support
 
@@ -263,7 +251,6 @@ Supported query parameters, all optional:
 - crates/dht - Distributed Hash Table implementation
 - crates/upnp - upnp port forwarding
 - crates/upnp_serve - upnp MediaServer
-- desktop - desktop app built with [Tauri](https://tauri.app/)
 - [librqbit-utp](https://github.com/ikatson/librqbit-utp/) - uTP protocol
 - [librqbit-dualstack-sockets](https://github.com/ikatson/librqbit-dualstack-sockets) - cross-platform IPv6+IPv4 listeners with canonical IPs
 

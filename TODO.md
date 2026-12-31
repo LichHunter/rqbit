@@ -41,12 +41,6 @@ someday:
 - [x] cancellation from the client-side for the lib (i.e. stop the torrent manager)
 - [x] favicons for Web UI
 
-desktop:
-
-- [x] on first run show options
-- [x] allow to change options later (even with a session restart)
-- [ ] look at logs - allow writing them to files? Set RUST_LOG through API
-
 persistence:
 
 - [ ] store total uploaded bytes, so that on restart it comes back up

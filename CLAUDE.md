@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-rqbit is a BitTorrent client written in Rust with an HTTP API, Web UI, and desktop app (Tauri). The library (`librqbit`) can also be used standalone.
+rqbit is a BitTorrent client written in Rust with an HTTP API and Web UI. The library (`librqbit`) can also be used standalone.
 
 ## Build Commands
 
@@ -27,12 +27,9 @@ cargo test -p librqbit <test_name>   # test in specific crate
 cargo fmt --all -- --check
 cargo clippy --all-targets
 
-# Format webui/desktop TypeScript (run from repo root)
+# Format webui TypeScript (run from repo root)
 npm run format           # format all
 npm run format:check     # check only
-
-# Desktop app. You cannot test it or see it, so don't bother running expensive "cargo tauri build"
-cd desktop && npm install && tsc --noEmit
 ```
 
 ## Development Server
@@ -83,10 +80,7 @@ The main library - the binary is just a thin CLI wrapper. Key components:
 - `sha1w` - SHA1 wrapper (supports crypto-hash or openssl backends)
 
 ### Web UI (`crates/librqbit/webui`)
-React + TypeScript + Tailwind CSS frontend. Shared between the HTTP API web interface and the Tauri desktop app.
-
-### Desktop App (`desktop/`)
-Tauri wrapper around the web UI.
+React + TypeScript + Tailwind CSS frontend. Served by the HTTP API.
 
 ## Rust Development
 
@@ -111,4 +105,4 @@ Tauri wrapper around the web UI.
 ## Other directives
 - If you need to resort to running shell commands, always use "rg" instead of "grep".
 - Prefer using Serena MCP instead of searching / reading / writing raw files when makes sense.
-- **Always run `npm run format` after modifying webui or desktop TypeScript/TSX files.**
+- **Always run `npm run format` after modifying webui TypeScript/TSX files.**
