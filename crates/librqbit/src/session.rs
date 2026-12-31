@@ -252,8 +252,10 @@ impl Session {
             .values()
             .cloned()
             .collect::<Vec<_>>();
+        // The torrents stop running, and what is stored about them stays what the user asked for:
+        // a writer of the persistence store that is still running sees them paused.
         for torrent in torrents {
-            if let Err(e) = torrent.pause() {
+            if let Err(e) = torrent.pause_for_shutdown() {
                 debug!("error pausing torrent: {e:#}");
             }
         }

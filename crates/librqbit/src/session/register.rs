@@ -586,6 +586,7 @@ impl Session {
         let handle = Arc::new(ManagedTorrent {
             locked: RwLock::new(ManagedTorrentLocked {
                 paused: opts.paused,
+                paused_by_shutdown: false,
                 state: ManagedTorrentState::Initializing(initializing),
                 only_files,
             }),
@@ -637,6 +638,7 @@ impl Session {
         let handle = Arc::new(ManagedTorrent {
             locked: RwLock::new(ManagedTorrentLocked {
                 paused: true,
+                paused_by_shutdown: false,
                 state: ManagedTorrentState::Error(error),
                 only_files: stored.only_files().map(<[usize]>::to_vec),
             }),

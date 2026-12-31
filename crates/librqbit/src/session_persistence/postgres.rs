@@ -197,7 +197,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             web_seeds_exclusive: torrent.metadata.load().is_some(),
             output_folder: torrent.shared().options.output_folder.clone(),
             only_files: torrent.only_files(),
-            is_paused: torrent.is_paused(),
+            is_paused: torrent.is_paused_by_user(),
             torrent_file_problem: None,
         };
         self.store_row(id, &row).await
@@ -234,7 +234,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
                     .filter_map(|f| f.try_into().ok())
                     .collect::<Vec<i32>>()
             }))
-            .bind(torrent.is_paused())
+            .bind(torrent.is_paused_by_user())
             .bind::<i32>(id.try_into()?)
             .execute(&self.pool)
             .await
@@ -736,6 +736,113 @@ mod tests {
         assert!(urls(&handle).is_empty(), "{:?}", urls(&handle));
         third.stop().await;
         db.drop_database().await;
+    }
+
+    /// The pause that is stored is the user's: the two writes that carry it (the insert of a row
+    /// that does not exist yet, and the update of the metadata) do not take the pause of the
+    /// shutdown for it, and do take the user's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stored_pause_is_the_users() {
+        use crate::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
+        use librqbit_protocol_test_support::fixtures::TorrentFixture;
+
+        let db = TestDb::create().await;
+        let downloads = tempfile::TempDir::new().unwrap();
+        let fixture = TorrentFixture::single_file("pg.bin", 3, 4 * 16384, 16384).unwrap();
+        fixture.write_seed(downloads.path()).unwrap();
+        let session = Session::new_with_opts(
+            downloads.path().to_owned(),
+            SessionOptions {
+                dht: None,
+                persistence: None,
+                listen: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let handle = session
+            .add_torrent(
+                AddTorrent::from_bytes(fixture.metainfo.clone()),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    disable_trackers: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+        handle.wait_until_initialized().await.unwrap();
+        let stored_pause = |id| {
+            let db = &db;
+            async move { db.storage.get(id).await.unwrap().is_paused }
+        };
+        let force_paused = |id: i32| {
+            let db = &db;
+            async move {
+                sqlx::query("UPDATE torrents SET is_paused = TRUE WHERE id = $1")
+                    .bind(id)
+                    .execute(&db.storage.pool)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // The session stops while the torrent runs.
+        assert!(handle.pause_for_shutdown().unwrap());
+        assert!(handle.is_paused());
+
+        // A row that is inserted now: the torrent was not paused by the user.
+        db.storage.store(5, &handle).await.unwrap();
+        assert!(
+            !stored_pause(5).await,
+            "the insert took the shutdown for a pause"
+        );
+
+        // A row that says paused is brought back to what the user asked for.
+        force_paused(5).await;
+        assert!(stored_pause(5).await);
+        db.storage.update_metadata(5, &handle).await.unwrap();
+        assert!(
+            !stored_pause(5).await,
+            "the update took the shutdown for a pause"
+        );
+
+        // The user's pause is stored by both.
+        handle.pause().unwrap();
+        db.storage.update_metadata(5, &handle).await.unwrap();
+        assert!(stored_pause(5).await);
+        db.storage.delete(5).await.unwrap();
+        db.storage.store(5, &handle).await.unwrap();
+        assert!(stored_pause(5).await);
+
+        session.stop().await;
+        db.drop_database().await;
+    }
+
+    /// A restart brings back what the user left, on Postgres: see `tests::shutdown_persistence`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_brings_back_what_the_user_left() {
+        let dbs = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let result = crate::tests::shutdown_persistence::all_scenarios(|| {
+            let dbs = dbs.clone();
+            async move {
+                let db = TestDb::create().await;
+                let store = crate::tests::shutdown_persistence::Store::Postgres(db.url.clone());
+                dbs.lock().push(db);
+                Ok(store)
+            }
+        })
+        .await;
+        let dbs = std::mem::take(&mut *dbs.lock());
+        for db in dbs {
+            db.drop_database().await;
+        }
+        result.unwrap();
     }
 
     #[tokio::test]

@@ -228,7 +228,7 @@ impl JsonSessionPersistenceStore {
                 // we don't serialize this here, but to a file instead.
                 torrent_bytes: Default::default(),
                 only_files: torrent.only_files().clone(),
-                is_paused: torrent.is_paused(),
+                is_paused: torrent.is_paused_by_user(),
                 output_folder: torrent.shared().options.output_folder.clone(),
                 torrent_file_problem: None,
             };

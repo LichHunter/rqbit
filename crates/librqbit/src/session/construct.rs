@@ -139,6 +139,10 @@ async fn start_dht(
     Ok(Some(dht))
 }
 
+/// Replaces the persistence store of a session with one built from it (a test's).
+pub(crate) type StoreWrapper =
+    Box<dyn FnOnce(Arc<dyn SessionPersistenceStore>) -> Arc<dyn SessionPersistenceStore> + Send>;
+
 async fn persistence_factory(
     opts: &SessionOptions,
     spawner: BlockingSpawner,
@@ -439,12 +443,25 @@ impl Session {
         default_output_folder: PathBuf,
         opts: SessionOptions,
     ) -> BoxFuture<'static, anyhow::Result<Arc<Self>>> {
-        Self::build(default_output_folder, opts).boxed()
+        Self::build(default_output_folder, opts, None).boxed()
     }
 
+    /// Like [`Session::new_with_opts`], with the persistence store (if any) put through `wrap`:
+    /// a test sees, and can hold, every write the session makes.
+    #[cfg(test)]
+    pub(crate) fn new_with_wrapped_persistence(
+        default_output_folder: PathBuf,
+        opts: SessionOptions,
+        wrap: StoreWrapper,
+    ) -> BoxFuture<'static, anyhow::Result<Arc<Self>>> {
+        Self::build(default_output_folder, opts, Some(wrap)).boxed()
+    }
+
+    #[allow(clippy::too_many_lines)]
     async fn build(
         default_output_folder: PathBuf,
         mut opts: SessionOptions,
+        wrap_store: Option<StoreWrapper>,
     ) -> anyhow::Result<Arc<Self>> {
         let peer_id = opts
             .peer_id
@@ -472,6 +489,9 @@ impl Session {
             persistence_factory(&opts, spawner.clone(), must_finish.clone())
                 .await
                 .context("error initializing session persistence store")?;
+        let persistence = wrap_store
+            .into_iter()
+            .fold(persistence, |store, wrap| store.map(wrap));
 
         let proxy_config =
             parse_proxy_config(opts.connect.as_ref().and_then(|s| s.proxy_url.as_ref()))?;

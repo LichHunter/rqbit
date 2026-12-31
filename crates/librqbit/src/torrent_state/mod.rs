@@ -112,6 +112,11 @@ pub(crate) struct ManagedTorrentLocked {
     //
     // This should change only on "unpause".
     pub(crate) paused: bool,
+    // The session paused the torrent because it is stopping (`pause_for_shutdown`), not the
+    // user: `paused` is set then too, but what is persisted is what the user asked for. Set only
+    // together with `paused`, and cleared by whatever the user does with the torrent next (a
+    // pause, an unpause). It lives with the torrent, so a new session never inherits it.
+    pub(crate) paused_by_shutdown: bool,
     pub(crate) state: ManagedTorrentState,
     pub(crate) only_files: Option<Vec<usize>>,
 }
@@ -661,6 +666,7 @@ impl ManagedTorrent {
             .context("session is dead, cannot start torrent")?;
         let mut g = self.locked.write();
         g.paused = start_paused;
+        g.paused_by_shutdown = false;
         let cancellation_token = session.cancellation_token().child_token();
 
         start_locked(
@@ -677,6 +683,17 @@ impl ManagedTorrent {
         self.locked.read().paused
     }
 
+    /// Whether the torrent is paused because the user asked for it: what the persistence stores
+    /// record, so that a restart brings back what the user left.
+    ///
+    /// Differs from [`ManagedTorrent::is_paused`] only for a torrent that the session paused
+    /// because it is stopping: it is paused, and the user did not pause it, so it runs again
+    /// when the application starts the next time.
+    pub fn is_paused_by_user(&self) -> bool {
+        let g = self.locked.read();
+        g.paused && !g.paused_by_shutdown
+    }
+
     /// Pause the torrent if it's live.
     pub(crate) fn pause(&self) -> anyhow::Result<()> {
         let mut g = self.locked.write();
@@ -685,11 +702,18 @@ impl ManagedTorrent {
                 let paused = live.pause()?;
                 g.state = ManagedTorrentState::Paused(paused);
                 g.paused = true;
+                g.paused_by_shutdown = false;
                 self.state_change_notify.notify_waiters();
                 Ok(())
             }
             ManagedTorrentState::Initializing(_) => {
                 bail!("torrent is initializing, can't pause");
+            }
+            // The session has paused it for its shutdown, and now the user wants it paused: from
+            // here on it is the user's pause.
+            ManagedTorrentState::Paused(_) if g.paused_by_shutdown => {
+                g.paused_by_shutdown = false;
+                Ok(())
             }
             ManagedTorrentState::Paused(_) => {
                 bail!("torrent is already paused");
@@ -697,6 +721,30 @@ impl ManagedTorrent {
             ManagedTorrentState::Error(_) => {
                 bail!("can't pause torrent in error state")
             }
+            ManagedTorrentState::None => bail!("bug: torrent is in empty state"),
+        }
+    }
+
+    /// Pause the torrent because the session is stopping, if it is live: what the user asked for
+    /// stays as it was ([`ManagedTorrent::is_paused_by_user`]). Returns whether it paused it.
+    ///
+    /// A torrent that is paused already stays as the user left it. One that is initializing or
+    /// failed is not touched (it can not be paused, and the check ends with the session): it
+    /// is not recorded as paused either, unless the user had asked for that.
+    pub(crate) fn pause_for_shutdown(&self) -> anyhow::Result<bool> {
+        let mut g = self.locked.write();
+        match &g.state {
+            ManagedTorrentState::Live(live) => {
+                let paused = live.pause()?;
+                g.state = ManagedTorrentState::Paused(paused);
+                g.paused = true;
+                g.paused_by_shutdown = true;
+                self.state_change_notify.notify_waiters();
+                Ok(true)
+            }
+            ManagedTorrentState::Initializing(_)
+            | ManagedTorrentState::Paused(_)
+            | ManagedTorrentState::Error(_) => Ok(false),
             ManagedTorrentState::None => bail!("bug: torrent is in empty state"),
         }
     }
