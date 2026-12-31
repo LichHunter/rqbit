@@ -22,7 +22,7 @@
   - [ ] [P1] Per-file stats *(id: i-zwnzsgp3, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
   - [ ] [P1] DHT: clean up announced peer cache *(tags: dht, id: i-2vspso5c, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
     > Sub-item: only send a token to torrents really close to us.
-  - [ ] [P1] Desktop: write logs to files, set RUST_LOG through API *(tags: desktop, id: i-eqtt1lgd, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
+  - [-] [P1] Desktop: write logs to files, set RUST_LOG through API *(reason: The desktop app was removed (fa7c16a0); this fork is used as a library., tags: desktop, id: i-eqtt1lgd, created: 2026-12-30T17:08:10Z, updated: 2026-12-31T11:46:28Z)*
   - [ ] [P1] Persist total uploaded bytes across restarts *(tags: persistence, id: i-uapowk41, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
   - [ ] [P1] Forget old peers once a torrent is completed *(tags: efficiency, id: i-ub57qew4, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
   - [ ] [P1] .rqbit-session.json ends up 0 bytes when disk is full *(tags: persistence bug, id: i-32v5m20v, created: 2026-12-30T17:08:10Z, updated: 2026-12-31T10:10:39Z)*
@@ -143,12 +143,12 @@
     > Follow-up: the vendored copy in vendor/librqbit-dualstack-sockets should be dropped once upstream (ikatson/librqbit-dualstack-sockets) makes the same change; an upstream issue or PR has not been opened.
   - [ ] [P3] MSE/PE (protocol encryption) is not implemented *(tags: feature mse, priority: P3, id: i-mcol5sl3, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > No Message Stream Encryption for v1 or v2; libtorrent falls back to plaintext with it. Work: DH key exchange, RC4 stream on TCP and uTP, required/preferred/off policy, matching incoming SKEY hashes against every 20-byte protocol id of a hybrid. Not a BEP; mainly useful against ISP throttling.
-  - [x] [P2] Restore silently drops a torrent whose .torrent is empty and which has no peer source *(tags: persistence bug, priority: P2, progress: 100, id: i-3055mva3, created: 2026-12-31T10:10:39Z, updated: 2026-12-31T11:10:23Z)*
+  - [x] [P2] Restore silently drops a torrent whose .torrent is empty and which has no peer source *(tags: persistence bug, priority: P2, progress: 100, id: i-3055mva3, created: 2026-12-31T10:10:39Z, updated: 2026-12-31T11:46:28Z)*
     > Fixed in 6fd373ea. Any persisted torrent that cannot be added back is now listed (same id and info hash) in the error state with the reason: the file problem (empty, unreadable) plus why the magnet fallback failed, or the decode error for a corrupt file. It has no metadata and nothing is persisted for it, so the stored entry stays: a repaired file restores the torrent at the next start, and deleting it removes the entry and its files. Starting it says why it cannot; delete skips files it cannot know. One unreadable entry no longer aborts the whole restore.
     > 
     > Tests: tests/restore_failures.rs (all four failed before the change; putting back either expect("TODO") fails the start/delete one).
     > 
-    > Not done: the web UI and the desktop app were not looked at with such an entry. The API already tolerates a missing metadata (list and details), but how the UI renders an error torrent with no files or name is unverified.
+    > The web UI and the desktop app, which were never checked with such an entry, have since been removed.
   - [x] [P2] Duplicate-connection rule trusts the unauthenticated peer ID: a stranger can evict a peer *(tags: security peers, priority: P2, progress: 100, id: i-5fa9xp83, created: 2026-12-31T10:43:19Z, updated: 2026-12-31T10:48:39Z)*
     > Found by reading `live/duplicate.rs` (466d0598). Confirmed with a test before the fix: a raw peer on 127.0.0.2 claiming the (greater) ID of a peer we had dialled made us drop the real peer's connection.
     > 
@@ -204,6 +204,9 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-31T11:46:28.953Z | i-3055mva3 | item_edited | body |
+| 2026-12-31T11:46:28.913Z | i-eqtt1lgd | item_edited | reason |
+| 2026-12-31T11:46:28.913Z | i-eqtt1lgd | status_changed | open → cancelled |
 | 2026-12-31T11:37:01.772Z | i-tl45fyg3 | item_edited | body |
 | 2026-12-31T11:37:01.772Z | i-tl45fyg3 | status_changed | open → done |
 | 2026-12-31T11:26:13.596Z | i-9tpplbgj | item_edited | body |
@@ -327,4 +330,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-31T11:37:01Z | checksum: sha256:aa83f4fa46204796a46deac2b59f3d08c22bb971778872fc010cbe1a019f903a | entries: 72 | history: 120 -->
+<!-- saved: 2026-12-31T11:46:28Z | checksum: sha256:0ceef0b837cd5462aef07ce7fd97f1ccc185d28033584d0a3c4f1dffe6e9112f | entries: 72 | history: 123 -->
