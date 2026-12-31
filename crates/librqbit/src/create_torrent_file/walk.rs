@@ -101,8 +101,20 @@ pub(super) fn choose_piece_length(_input_files: &[InputEntry<'_>]) -> u32 {
     2 * 1024 * 1024
 }
 
+/// The bytes of a file name, as the torrent has them. A name that is not UTF-8 is a valid name
+/// on Unix, and a torrent may have it (BEP 3 says "string"): it must not make creating a torrent
+/// panic. Elsewhere the names are Unicode already (or are made so, with U+FFFD for what has no
+/// Unicode form).
 pub(super) fn osstr_to_bytes(o: &OsStr) -> Vec<u8> {
-    o.to_str().unwrap().to_owned().into_bytes()
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        o.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        o.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
 /// Compute BEP 47 `attr` flags for a regular file. Returns `None` if there are none.
@@ -130,4 +142,21 @@ pub(super) fn hidden_attr(path: &Path) -> bool {
     return path
         .file_name()
         .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_utf8_keeps_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = b"caf\xe9 \xff.bin";
+        assert_eq!(osstr_to_bytes(OsStr::from_bytes(raw)), raw);
+        assert_eq!(
+            osstr_to_bytes(OsStr::new("na\u{ef}ve")),
+            "na\u{ef}ve".as_bytes()
+        );
+    }
 }
