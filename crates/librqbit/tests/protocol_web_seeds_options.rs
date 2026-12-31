@@ -289,7 +289,9 @@ async fn a_server_error_is_retried_after_the_backoff_which_doubles() -> Result<(
     let elapsed = started.elapsed();
 
     fixture.verify(&std::fs::read(download.root.path().join(&fixture.name))?)?;
-    let requests = server.requests();
+    let requests = timeout(DEADLINE, server.settled_requests())
+        .await
+        .context("the server did not answer every request")??;
     let summary: Vec<(Option<u16>, Option<String>)> = requests
         .iter()
         .map(|request| (request.status, request.range.clone()))

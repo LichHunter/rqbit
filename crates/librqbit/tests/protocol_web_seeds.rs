@@ -12,7 +12,7 @@ mod common;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use common::{LocalSession, completed};
+use common::{LocalSession, completed, settled_requests};
 use librqbit::{
     AddTorrent, AddTorrentOptions, ListenerMode, ManagedTorrent, Session, SessionOptions,
     SessionPersistenceConfig, api::TorrentIdOrHash,
@@ -91,7 +91,7 @@ async fn a_single_file_torrent_downloads_from_a_web_seed_alone() -> Result<()> {
     completed(&download.handle).await?;
 
     fixture.verify(&std::fs::read(download.root.path().join(&fixture.name))?)?;
-    let requests = server.requests();
+    let requests = settled_requests(&server).await?;
     ensure_only_ranged_reads(&requests)?;
     // Each piece was asked for once, so exactly the file was sent.
     ensure!(
@@ -159,7 +159,7 @@ async fn a_folder_torrent_downloads_file_by_file_and_never_asks_for_padding() ->
     ensure!(std::fs::read(folder.join("second.bin"))? == second);
     ensure!(std::fs::read(folder.join("the end.txt"))? == last);
 
-    let requests = server.requests();
+    let requests = settled_requests(&server).await?;
     ensure_only_ranged_reads(&requests)?;
     // The pieces that hold the end of one file and the start of the next are two requests, and
     // each byte of each file was sent once.

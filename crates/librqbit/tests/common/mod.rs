@@ -121,3 +121,21 @@ pub async fn completed(handle: &Arc<ManagedTorrent>) -> Result<()> {
         .context("torrent transfer timed out")??;
     return Ok(());
 }
+
+/// The requests of a web seed server, read once all of them were answered (or failing the test
+/// after [`DEADLINE`]). Read the requests this way, not with `requests()`, to look at what a
+/// finished download got from a server: the server notes the status and the bytes of an answer
+/// after it wrote it, and the download can be complete before that.
+#[allow(dead_code)]
+pub async fn settled_requests(
+    server: &librqbit_protocol_test_support::web_seed::WebSeedServer,
+) -> Result<Vec<librqbit_protocol_test_support::web_seed::WebSeedRequest>> {
+    return timeout(DEADLINE, server.settled_requests())
+        .await
+        .with_context(|| {
+            format!(
+                "timed out waiting for every request to be answered, there are {:?}",
+                server.requests()
+            )
+        })?;
+}

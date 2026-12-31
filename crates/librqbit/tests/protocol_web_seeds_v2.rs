@@ -265,7 +265,7 @@ async fn a_v2_only_folder_downloads_file_by_file_and_never_asks_for_the_gaps() -
     ensure!(padding >= 3, "{padding} padding entries: no gaps to test");
     // 11 + 1 + 2 + 1 + 1 pieces hold files, the rest of the pieces' bytes are padding: the
     // server was asked for the files' bytes and for nothing else.
-    let asked: u64 = server.requests().iter().map(|r| r.bytes_sent).sum();
+    let asked: u64 = settled(&server).await?.iter().map(|r| r.bytes_sent).sum();
     ensure!(asked == folder_dataset().total_len() as u64, "{asked}");
     // An empty file was created on disk without being asked for.
     ensure!(
@@ -296,7 +296,7 @@ async fn a_hybrid_folder_downloads_file_by_file_and_never_asks_for_padding_files
     // A hybrid's padding files are `.pad/<length>` entries of its v1 file list.
     let padding = padding_entries(&download.handle)?;
     ensure!(padding >= 3, "{padding} padding entries: no gaps to test");
-    let asked: u64 = server.requests().iter().map(|r| r.bytes_sent).sum();
+    let asked: u64 = settled(&server).await?.iter().map(|r| r.bytes_sent).sum();
     ensure!(asked == folder_dataset().total_len() as u64, "{asked}");
     download.session.shutdown().await?;
     return Ok(());

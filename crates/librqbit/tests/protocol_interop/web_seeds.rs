@@ -93,6 +93,15 @@ fn range_of(request: &WebSeedRequest) -> Result<(usize, usize)> {
     return Ok((first.parse()?, last.parse()?));
 }
 
+/// The requests of the server once all of them were answered. The server notes the status of an
+/// answer after it wrote it, and the oracle can have finished by then: read the requests this way
+/// to look at the answers, not with `requests()`.
+async fn settled(server: &WebSeedServer) -> Result<Vec<WebSeedRequest>> {
+    return timeout(DEADLINE, server.settled_requests())
+        .await
+        .context("the server did not answer every request")?;
+}
+
 /// What libtorrent asked the server for: only `GET`s with a `Range`, all answered 206, and
 /// between them every byte of each of `files` (path, length) and nothing else.
 fn assert_ranges_cover(requests: &[WebSeedRequest], files: &[(Vec<&str>, usize)]) -> Result<()> {
@@ -191,7 +200,7 @@ async fn libtorrent_downloads_a_single_file_from_a_web_seed_file_url() -> Result
     fixture.verify(&tokio::fs::read(downloaded.download_root.join(&fixture.name)).await?)?;
 
     assert_ranges_cover(
-        &server.requests(),
+        &settled(&server).await?,
         &[(vec!["files", "other name.bin"], fixture.content.len())],
     )?;
     downloaded.oracle.shutdown().await?;
@@ -535,7 +544,7 @@ async fn libtorrent_downloads_rqbit_created_torrents_from_their_web_seeds() -> R
                     (full, *length)
                 })
                 .collect();
-            let requests = server.requests();
+            let requests = settled(&server).await?;
             assert_ranges_cover(&requests, &covered)
                 .with_context(|| format!("{version:?}, {} web seeds", urls.len()))?;
             downloaded.oracle.shutdown().await?;

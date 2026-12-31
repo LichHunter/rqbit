@@ -400,8 +400,7 @@ pub async fn answered(server: &WebSeedServer, count: usize) -> Result<()> {
 /// answer's status after it has written it, which the client may have seen (and the torrent
 /// completed on) before. Only for servers that are not holding answers.
 pub async fn settled(server: &WebSeedServer) -> Result<Vec<WebSeedRequest>> {
-    answered(server, server.request_count()).await?;
-    return Ok(server.requests());
+    return crate::common::settled_requests(server).await;
 }
 
 /// How many entries of the torrent's file list are padding.

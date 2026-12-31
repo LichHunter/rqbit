@@ -14,7 +14,7 @@ mod common;
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
-use common::{LocalSession, completed};
+use common::{LocalSession, completed, settled_requests};
 use librqbit::{
     AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerMode, ManagedTorrent,
     TorrentVersion, create_torrent, spawn_utils::BlockingSpawner, torrent_from_bytes,
@@ -180,7 +180,7 @@ async fn create_and_download(
     verify(dataset, root.path())?;
 
     // Everything came from the web seed, in ranged reads of real content.
-    let requests = server.requests();
+    let requests = settled_requests(&server).await?;
     ensure!(!requests.is_empty(), "the web seed was never asked");
     for request in &requests {
         ensure!(

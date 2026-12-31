@@ -334,6 +334,17 @@ impl WebSeedServer {
         return Ok(());
     }
 
+    /// The requests, once every one that has arrived has been answered. The server notes an
+    /// answer's status and the bytes it sent after it has written the answer, and a client (and
+    /// the download it feeds) can be done with the answer before that: the requests read right
+    /// after a download holds a request with no status and no bytes, when the server task has not
+    /// run yet. Use this to read them after a download, not [`Self::requests`]. Only for servers
+    /// that are not holding answers ([`Self::hold_responses`]): it waits for those as well.
+    pub async fn settled_requests(&self) -> Result<Vec<WebSeedRequest>> {
+        self.wait_for_answered(self.request_count()).await?;
+        return Ok(self.requests());
+    }
+
     /// Waits until at least `count` clients have closed their connection while the server held
     /// their request ([`Self::hold_responses`]): the server saw the client give up. Deterministic:
     /// it wakes when the server's connection task reads the end of the stream.
@@ -1526,6 +1537,49 @@ mod tests {
 
         // Released: later requests are answered at once.
         assert_eq!(Raw::get(&server, "/seed.bin", None).await?.status, 200);
+        return Ok(());
+    }
+
+    /// The log of a server is complete (status and bytes of every request) only after the
+    /// answers were written: `settled_requests` waits for exactly that, and `requests` does not.
+    #[tokio::test]
+    async fn settled_requests_waits_until_every_request_is_answered() -> Result<()> {
+        let fixture = fixture();
+        let server = WebSeedServer::single_file(&fixture, &[]).await?;
+        let hold = server.hold_responses();
+        let address = server.socket_addr();
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await?;
+            stream
+                .write_all(
+                    b"GET /seed.bin HTTP/1.1\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            let mut all = Vec::new();
+            stream.read_to_end(&mut all).await?;
+            return anyhow::Ok(all);
+        });
+        server.wait_for_requests(1).await?;
+
+        // Held: the request is in the log, unanswered, and `settled_requests` has nothing to give
+        // yet. It is polled once here: a future that would complete is seen to complete.
+        assert_eq!(server.requests()[0].status, None);
+        let mut settling = std::pin::pin!(server.settled_requests());
+        let polled = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(settling.as_mut(), cx))
+        })
+        .await;
+        assert!(
+            polled.is_pending(),
+            "settled_requests returned while a request was held"
+        );
+
+        hold.release();
+        client.await??;
+        let settled = server.settled_requests().await?;
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].status, Some(206));
+        assert_eq!(settled[0].bytes_sent, 10);
         return Ok(());
     }
 

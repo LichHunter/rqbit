@@ -15,7 +15,7 @@ mod common;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
-use common::{DEADLINE, LocalSession, completed};
+use common::{DEADLINE, LocalSession, completed, settled_requests};
 use librqbit::{
     AddTorrent, AddTorrentOptions, ListenerMode, ManagedTorrent, Session, SessionOptions,
     SessionPersistenceConfig, api::TorrentIdOrHash,
@@ -207,7 +207,7 @@ async fn the_web_seeds_of_a_resolved_magnet_survive_a_restart_and_are_used() -> 
     second.unpause(&handle).await?;
     completed(&handle).await?;
     fixture.verify(&std::fs::read(saved.downloads.join(&fixture.name))?)?;
-    ensure_only_ranged_reads(&server.requests())?;
+    ensure_only_ranged_reads(&settled_requests(&server).await?)?;
     second.stop().await;
     peer.shutdown().await?;
     return Ok(());
@@ -272,7 +272,7 @@ async fn the_web_seeds_of_a_magnet_restored_without_its_file_are_kept_once() -> 
     second.unpause(&handle).await?;
     completed(&handle).await?;
     fixture.verify(&std::fs::read(saved.downloads.join(&fixture.name))?)?;
-    ensure_only_ranged_reads(&server.requests())?;
+    ensure_only_ranged_reads(&settled_requests(&server).await?)?;
     second.stop().await;
     peer.shutdown().await?;
     return Ok(());
@@ -333,7 +333,7 @@ async fn a_btih_magnet_downloads_from_its_ws_web_seed_alone() -> Result<()> {
     );
     completed(&handle).await?;
     fixture.verify(&std::fs::read(root.path().join(&fixture.name))?)?;
-    let requests = server.requests();
+    let requests = settled_requests(&server).await?;
     ensure_only_ranged_reads(&requests)?;
     let sent: u64 = requests.iter().map(|request| request.bytes_sent).sum();
     ensure!(
@@ -510,7 +510,7 @@ async fn v2_magnet_downloads_from_ws(
     );
     completed(&handle).await?;
     ensure_v2_files(root.path())?;
-    let requests = server.requests();
+    let requests = settled_requests(&server).await?;
     ensure_only_ranged_reads(&requests)?;
     let sent: u64 = requests.iter().map(|request| request.bytes_sent).sum();
     let total: usize = V2_FILES.iter().map(|(_, length, _)| length).sum();
