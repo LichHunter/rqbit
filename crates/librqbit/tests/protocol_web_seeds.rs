@@ -205,6 +205,62 @@ async fn a_web_seed_and_a_peer_finish_the_torrent_together() -> Result<()> {
     return Ok(());
 }
 
+/// A session that does not allow web seeds on the local network (the default) is given a torrent
+/// whose only web seed is on loopback. The address policy refuses it for good, before any
+/// request is made, and the torrent comes from a peer all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_web_seed_that_the_address_policy_refuses_is_never_asked_and_a_peer_gives_the_torrent()
+-> Result<()> {
+    let fixture = TorrentFixture::single_file("refused.bin", 38, 20 * PIECE_LENGTH, PIECE_LENGTH)?;
+    let server = WebSeedServer::single_file(&fixture, &[]).await?;
+    let fixture = fixture.with_url_list(vec![server.base_url(&[])]);
+
+    let seed_root = TempDir::new()?;
+    fixture.write_seed(seed_root.path())?;
+    let seed = LocalSession::new(seed_root.path(), ListenerMode::TcpOnly, false).await?;
+    seed.seed(&fixture).await?;
+    let seed_address = seed.listen_addr().context("the seed is not listening")?;
+
+    let root = TempDir::new()?;
+    let session = librqbit::Session::new_with_opts(
+        root.path().to_owned(),
+        librqbit::SessionOptions {
+            dht: None,
+            persistence: None,
+            disable_trackers: true,
+            disable_local_service_discovery: true,
+            // The default, said out loud: web seeds on the local network are refused.
+            allow_local_web_seeds: false,
+            listen: None,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let handle = session
+        .add_torrent(
+            AddTorrent::from_bytes(fixture.metainfo.clone()),
+            Some(AddTorrentOptions {
+                disable_trackers: true,
+                initial_peers: Some(vec![seed_address]),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("the torrent was not added")?;
+    completed(&handle).await?;
+
+    fixture.verify(&std::fs::read(root.path().join(&fixture.name))?)?;
+    ensure!(
+        server.request_count() == 0,
+        "the refused web seed was asked {} times",
+        server.request_count()
+    );
+    session.stop().await;
+    seed.shutdown().await?;
+    return Ok(());
+}
+
 /// A web seed that sends wrong bytes is not trusted: nothing it sent is kept, the torrent
 /// completes from the other one, and after three pieces that failed their check it is not asked
 /// again.

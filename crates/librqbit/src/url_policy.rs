@@ -13,7 +13,7 @@
 //!   lookup), [`AddressPolicy::reach_of_answer`] judges the answer of a lookup, and
 //!   [`AddressPolicy::admit`] applies the rules that depend on where the request came from.
 //! - [`check_redirect`] judges the structure of a redirect: the limit, loops, the scheme, https
-//!   to http. ([`redirect_decision`] is the older form of it, for `reqwest::redirect::Policy`.)
+//!   to http.
 //! - [`FilteringResolver`] wraps a DNS resolver and removes the addresses that are not allowed,
 //!   so that a connection is only ever made to an address that passed (a second lookup is
 //!   filtered again, so DNS rebinding does not help).
@@ -322,13 +322,6 @@ impl UrlBlocked {
     }
 }
 
-/// What to do with a redirect.
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Decision {
-    Follow,
-    Refuse(UrlBlocked),
-}
-
 /// The address policy.
 #[derive(Clone, Debug)]
 pub(crate) struct AddressPolicy {
@@ -598,36 +591,6 @@ pub(crate) fn check_redirect(previous: &[Url], next: &Url) -> Result<(), UrlBloc
         return Err(UrlBlocked::HttpsDowngrade);
     }
     Ok(())
-}
-
-/// Whether to follow the redirect to `next`, for `reqwest::redirect::Policy::custom`, which
-/// can only judge what the URLs say: [`check_redirect`], then the address rules for an IP
-/// literal. A name has no address here, so a redirect from a name to a local-network literal is
-/// refused (the safe side).
-///
-/// This is how the client of the web seeds followed redirects before it did them itself
-/// (`WebSeedHttp::send_range`, which resolves names too); it stays for the bare client until the
-/// web seed worker has moved to `send_range`.
-pub(crate) fn redirect_decision(previous: &[Url], next: &Url, policy: &AddressPolicy) -> Decision {
-    if let Err(error) = check_redirect(previous, next) {
-        return Decision::Refuse(error);
-    }
-    let target = match policy.inspect(next) {
-        Ok(target) => target,
-        Err(error) => return Decision::Refuse(error),
-    };
-    let Target::Ip(reach) = target else {
-        return Decision::Follow;
-    };
-    // Only a request that is on a local-network literal already may go to another one.
-    let from = match previous.last().map(|from| policy.inspect(from)) {
-        Some(Ok(Target::Ip(reach))) => reach,
-        _ => Reach::Global,
-    };
-    match policy.admit(next, reach, Some(from)) {
-        Ok(()) => Decision::Follow,
-        Err(error) => Decision::Refuse(error),
-    }
 }
 
 /// A DNS resolver that only gives the addresses that the policy allows.

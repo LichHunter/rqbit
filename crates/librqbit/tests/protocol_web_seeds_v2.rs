@@ -321,11 +321,9 @@ async fn a_hybrid_folder_downloads_from_the_url_list_of_the_torrent() -> Result<
     return Ok(());
 }
 
-/// BUG (torrent_state/live/web_seed.rs, `get_piece_from_web_seed`): the counters of the torrent and
-/// of the session add the whole length of each piece, the zero-filled padding in it included, so
-/// that a v2 or hybrid folder counts more bytes (and a faster speed) than came over the network.
+/// The counters of the torrent and of the session count what came over the network: the
+/// zero-filled padding of a v2 or hybrid folder is not part of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "bug: web seed pieces count their padding as fetched bytes (live/web_seed.rs)"]
 async fn padding_is_not_counted_as_fetched_bytes_for_a_v2_only_folder() -> Result<()> {
     let (download, server) =
         download(&folder_dataset(), TorrentVersion::V2, Given::Options, false).await?;
@@ -335,7 +333,6 @@ async fn padding_is_not_counted_as_fetched_bytes_for_a_v2_only_folder() -> Resul
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "bug: web seed pieces count their padding as fetched bytes (live/web_seed.rs)"]
 async fn padding_is_not_counted_as_fetched_bytes_for_a_hybrid_folder() -> Result<()> {
     let (download, server) = download(
         &folder_dataset(),

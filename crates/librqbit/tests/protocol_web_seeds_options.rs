@@ -63,6 +63,8 @@ async fn add_files(
             listen: None,
             disable_trackers: true,
             disable_local_service_discovery: true,
+            // The test servers are on loopback.
+            allow_local_web_seeds: true,
             web_seed,
             ..Default::default()
         },

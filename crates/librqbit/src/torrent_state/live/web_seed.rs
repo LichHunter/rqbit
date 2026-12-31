@@ -30,6 +30,7 @@ use url::Url;
 use crate::{
     WebSeedOptions,
     piece_tracker::{AcquireRequest, AcquireResult},
+    session::{WebSeedHttp, web_seed_http::WebSeedHttpError},
     web_seed::{Segment, WebSeedLayout, segments},
 };
 
@@ -69,8 +70,11 @@ enum FetchError {
     WrongRange(String),
     #[error("the server sent {got} bytes of the {expected} that were asked")]
     WrongLength { got: u64, expected: u64 },
+    /// The request could not be made, or the body broke off. If it is the address policy that
+    /// refused the URL, a redirect, or what a name resolves to, see
+    /// [`WebSeedHttpError::is_permanent`].
     #[error("request failed: {0}")]
-    Request(#[source] reqwest::Error),
+    Request(#[source] WebSeedHttpError),
     #[error("nothing from the server for {0:?}")]
     Timeout(Duration),
     #[error(
@@ -104,6 +108,9 @@ impl FetchError {
             | FetchError::WrongRange(_)
             | FetchError::Denied(_)
             | FetchError::Encoded(_) => Remedy::DropSeed,
+            // The policy refused the URL (or a redirect) for a reason that does not change:
+            // no later try will be allowed either. A name whose lookup may change is a retry.
+            FetchError::Request(error) if error.is_permanent() => Remedy::DropSeed,
             FetchError::Missing(_) | FetchError::WrongSize { .. } => Remedy::DropFile,
             FetchError::Status(_)
             | FetchError::WrongLength { .. }
@@ -144,7 +151,8 @@ struct SeedState {
     url: Url,
     addr: SocketAddr,
     layout: WebSeedLayout,
-    client: reqwest::Client,
+    /// The only way this task reaches a server: it judges every URL by the address policy.
+    http: WebSeedHttp,
     options: WebSeedOptions,
     counters: PeerCountersAtomic,
     /// Entries of the file list that the server can't give: those with no usable URL, and those
@@ -221,7 +229,7 @@ impl TorrentStateLive {
                 layout.url(&url, file).is_some()
             }),
             layout,
-            client: session.web_seed_client().clone(),
+            http: session.web_seed_http().clone(),
             counters: PeerCountersAtomic::default(),
             strikes: Strikes::new(options.max_strikes),
             backoff: Backoff::new(options.first_backoff, options.max_backoff),
@@ -467,10 +475,13 @@ impl TorrentStateLive {
         let mut response = wait_for_server(
             &mut budget,
             options.first_byte_timeout,
-            send_range_request(&seed.client, url, &range),
+            // The time limit covers the lookups of names and every hop of the redirects, not
+            // only the last request.
+            seed.http.send_range(url, range.clone()),
         )
         .await
-        .map_err(|failure| failure.into_error(options.first_byte_timeout, too_slow(0)))??;
+        .map_err(|failure| failure.into_error(options.first_byte_timeout, too_slow(0)))?
+        .map_err(FetchError::Request)?;
         check_answer(response.status(), response.headers(), &range, file_len)?;
 
         let mut got = 0u64;
@@ -478,7 +489,7 @@ impl TorrentStateLive {
             let part = wait_for_server(&mut budget, options.read_timeout, response.chunk())
                 .await
                 .map_err(|failure| failure.into_error(options.read_timeout, too_slow(got)))?
-                .map_err(FetchError::Request)?;
+                .map_err(|error| FetchError::Request(error.into()))?;
             let Some(part) = part else {
                 break;
             };
@@ -600,28 +611,6 @@ fn encoding_other_than_identity(headers: &reqwest::header::HeaderMap) -> Option<
         }
     }
     None
-}
-
-/// Sends the request for `range` of a file, and gives the answer once its head is in.
-///
-/// This is the only place where the web seed task sends a request.
-async fn send_range_request(
-    client: &reqwest::Client,
-    url: &Url,
-    range: &Range<u64>,
-) -> Result<reqwest::Response, FetchError> {
-    client
-        .get(url.clone())
-        .header(
-            reqwest::header::RANGE,
-            format!("bytes={}-{}", range.start, range.end - 1),
-        )
-        // The bytes as they are in the file. Without this a server may compress its answer, and
-        // the length of the range is no longer that of the body.
-        .header(reqwest::header::ACCEPT_ENCODING, "identity")
-        .send()
-        .await
-        .map_err(FetchError::Request)
 }
 
 /// Why reading a range for a piece stopped.
@@ -847,6 +836,56 @@ mod tests {
         );
         // An answer that is encoded is never the bytes of the range.
         assert_eq!(remedy(FetchError::Encoded("gzip".to_owned())), "seed");
+    }
+
+    #[test]
+    fn a_refusal_of_the_address_policy_is_a_drop_unless_the_answer_of_a_lookup_can_change() {
+        use crate::url_policy::{BlockReason, UrlBlocked};
+
+        let remedy =
+            |blocked: UrlBlocked| match FetchError::Request(WebSeedHttpError::Blocked(blocked))
+                .remedy()
+            {
+                Remedy::Retry => "retry",
+                Remedy::DropFile => "file",
+                Remedy::DropSeed => "seed",
+            };
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        // What the URL says does not change.
+        assert_eq!(
+            remedy(UrlBlocked::Address {
+                ip,
+                reason: BlockReason::Loopback
+            }),
+            "seed"
+        );
+        assert_eq!(
+            remedy(UrlBlocked::LocalHostname("localhost".into())),
+            "seed"
+        );
+        assert_eq!(remedy(UrlBlocked::TooManyRedirects), "seed");
+        assert_eq!(
+            remedy(UrlBlocked::RedirectToLocalNetwork {
+                ip: "10.0.0.1".parse().unwrap()
+            }),
+            "seed"
+        );
+        // A name whose lookup gave nothing allowed, or moved into the local network since it
+        // was judged, may be fine at the next try: DNS changes.
+        assert_eq!(
+            remedy(UrlBlocked::LocalNetworkNotAllowed {
+                host: "moves.test".into(),
+                ip: "10.0.0.1".parse().unwrap()
+            }),
+            "retry"
+        );
+        assert_eq!(
+            remedy(UrlBlocked::NoPermittedAddress {
+                host: "nothing.test".into(),
+                rejected: vec![(ip, BlockReason::Loopback)]
+            }),
+            "retry"
+        );
     }
 
     fn headers(pairs: &[(&str, &str)]) -> reqwest::header::HeaderMap {

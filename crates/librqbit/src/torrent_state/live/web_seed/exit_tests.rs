@@ -36,6 +36,11 @@ struct Setup {
 
 /// A torrent of 4 pieces that has no web seeds, and a server that has its file.
 async fn setup(options: WebSeedOptions) -> Result<Setup> {
+    return setup_with_policy(options, true).await;
+}
+
+/// Like [`setup`]; `allow_local_web_seeds` is the session's option (the server is on loopback).
+async fn setup_with_policy(options: WebSeedOptions, allow_local_web_seeds: bool) -> Result<Setup> {
     let fixture = TorrentFixture::single_file("exits.bin", 61, 4 * PIECE, PIECE)?;
     let server = WebSeedServer::single_file(&fixture, &[]).await?;
     let dir = TempDir::new()?;
@@ -47,6 +52,7 @@ async fn setup(options: WebSeedOptions) -> Result<Setup> {
             listen: None,
             disable_trackers: true,
             disable_local_service_discovery: true,
+            allow_local_web_seeds,
             web_seed: options,
             ..Default::default()
         },
@@ -195,6 +201,32 @@ async fn a_banned_web_seed_says_how_many_pieces_failed_and_has_nothing_reserved(
             .contains("2 of its pieces failed their check")
     );
     ensure!(setup.server.request_count() == 2);
+    ensure!(reserved_by(&setup.live, web_seed_address(0))? == 0);
+    return Ok(());
+}
+
+/// The session does not allow web seeds on the local network (the default) and this one is on
+/// loopback: the address policy refuses it before any request is made, for a reason that does
+/// not change, so the task ends with that reason and has nothing reserved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_web_seed_that_the_address_policy_refuses_is_dropped_for_good_without_a_request()
+-> Result<()> {
+    let setup = setup_with_policy(WebSeedOptions::default(), false).await?;
+    let url = setup.server.base_url(&[]);
+
+    let exit = timeout(DEADLINE, setup.live.run_web_seed(url.parse()?, 0)).await??;
+    let WebSeedExit::Dropped(FetchError::Request(error)) = &exit else {
+        anyhow::bail!("not dropped for the policy: {exit:?}");
+    };
+    ensure!(error.is_permanent(), "{error:?}");
+    ensure!(
+        exit.to_string().contains("loopback"),
+        "the reason is not in the message: {exit}"
+    );
+    ensure!(
+        setup.server.request_count() == 0,
+        "the refused server was asked"
+    );
     ensure!(reserved_by(&setup.live, web_seed_address(0))? == 0);
     return Ok(());
 }

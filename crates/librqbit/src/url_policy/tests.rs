@@ -11,8 +11,8 @@ use url::Url;
 
 use super::{
     AddressClass::{self, Blocked, Global, LocalNetwork},
-    AddressPolicy, BlockReason, Decision, FilteringResolver, MAX_REDIRECTS, Reach, Target,
-    UrlBlocked, check_redirect, classify, is_local_hostname, redirect_decision,
+    AddressPolicy, BlockReason, FilteringResolver, MAX_REDIRECTS, Reach, Target, UrlBlocked,
+    check_redirect, classify, is_local_hostname,
 };
 
 type Answer = Result<Vec<IpAddr>, String>;
@@ -761,8 +761,40 @@ fn in_chain_finds_the_policy_error_among_the_sources() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// redirect_decision
+// the rules of a redirect, in the order that `WebSeedHttp::send_range` applies them
 // ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Eq, PartialEq)]
+enum Decision {
+    Follow,
+    Refuse(UrlBlocked),
+}
+
+/// What `send_range` does with a redirect to `next` for what the URLs say (an IP literal has its
+/// address judged; a name would be looked up, which the real client does and this does not):
+/// [`check_redirect`], then [`AddressPolicy::inspect`] and [`AddressPolicy::admit`] with the
+/// reach of the request that was redirected. The tests of the client itself, against servers,
+/// are in `session/web_seed_http/tests.rs`.
+fn redirect_decision(previous: &[Url], next: &Url, policy: &AddressPolicy) -> Decision {
+    if let Err(error) = check_redirect(previous, next) {
+        return Decision::Refuse(error);
+    }
+    let target = match policy.inspect(next) {
+        Ok(target) => target,
+        Err(error) => return Decision::Refuse(error),
+    };
+    let Target::Ip(reach) = target else {
+        return Decision::Follow;
+    };
+    let from = match previous.last().map(|from| policy.inspect(from)) {
+        Some(Ok(Target::Ip(reach))) => reach,
+        _ => Reach::Global,
+    };
+    match policy.admit(next, reach, Some(from)) {
+        Ok(()) => Decision::Follow,
+        Err(error) => Decision::Refuse(error),
+    }
+}
 
 fn urls(texts: &[&str]) -> Vec<Url> {
     texts.iter().map(|text| url(text)).collect()

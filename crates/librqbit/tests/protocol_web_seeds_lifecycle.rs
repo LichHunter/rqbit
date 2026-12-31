@@ -547,15 +547,8 @@ const WOKEN_BY_THE_STREAM: Duration = Duration::from_secs(3);
 
 /// A torrent with nothing selected is finished, and its web seed idle. Opening a stream on a file
 /// of it makes the file wanted: the web seed has to start getting its pieces then, not at its
-/// next look.
-///
-/// BUG (torrent_state/live/web_seed.rs and streaming.rs): `FileStream` creation does not signal
-/// `new_pieces_notify`, so the idle web seed task only notices the stream at its 5 second timer
-/// (`IDLE_RECHECK`). Measured: with a 12 s budget the first request arrives and the test passes
-/// after 5.36 s in total; with the 3 s budget it fails with "deadline has elapsed". Remove the
-/// `ignore` when opening a stream wakes the web seed.
+/// next look (its timer is 5 s, `WebSeedOptions::idle_recheck`; this test does not change it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "bug: opening a stream does not wake an idle web seed task, it starts at its 5 s timer"]
 async fn opening_a_stream_on_a_finished_torrent_wakes_its_web_seed() -> Result<()> {
     let fixture = single("streamed.bin", 80, 8)?;
     let server = WebSeedServer::single_file(&fixture, &[]).await?;

@@ -59,8 +59,7 @@ use tracing::debug;
 use url::Url;
 
 use crate::url_policy::{
-    AddressPolicy, Decision, FilteringResolver, Reach, Target, UrlBlocked, check_redirect,
-    redirect_decision,
+    AddressPolicy, FilteringResolver, Reach, Target, UrlBlocked, check_redirect,
 };
 
 /// Why a request to a web seed failed.
@@ -90,7 +89,6 @@ impl From<reqwest::Error> for WebSeedHttpError {
 impl WebSeedHttpError {
     /// The policy error behind this one, if there is: the refusal itself, or one inside the
     /// chain of a request error.
-    #[allow(dead_code, reason = "the web seed worker calls it with send_range")]
     pub(crate) fn blocked(&self) -> Option<&UrlBlocked> {
         match self {
             Self::Blocked(blocked) => Some(blocked),
@@ -101,7 +99,6 @@ impl WebSeedHttpError {
     /// Whether to give up on the web seed: the policy refused it for a reason that does not
     /// change ([`UrlBlocked::is_permanent`]). Everything else (the network, the server, a
     /// lookup that DNS can change) is worth another try.
-    #[allow(dead_code, reason = "the web seed worker calls it with send_range")]
     pub(crate) fn is_permanent(&self) -> bool {
         self.blocked().is_some_and(UrlBlocked::is_permanent)
     }
@@ -114,9 +111,6 @@ pub(crate) struct WebSeedHttp {
     strict: reqwest::Client,
     /// For the hops that lead to the local network.
     normal: reqwest::Client,
-    /// The client of before `send_range`: it follows redirects by itself, judging what the
-    /// URLs say. Only for the web seed worker until it calls `send_range`.
-    legacy: reqwest::Client,
     /// The resolver that the clients use, unfiltered: for the lookup that judges a name.
     resolver: Arc<dyn Resolve>,
     policy: AddressPolicy,
@@ -142,16 +136,6 @@ impl WebSeedHttp {
                     .build()?,
             )
         };
-        let for_redirects = policy.clone();
-        let legacy = build(
-            filtering.clone(),
-            Policy::custom(move |attempt| {
-                match redirect_decision(attempt.previous(), attempt.url(), &for_redirects) {
-                    Decision::Follow => attempt.follow(),
-                    Decision::Refuse(why) => attempt.error(why),
-                }
-            }),
-        )?;
         let normal = build(filtering.clone(), Policy::none())?;
         let strict = if policy.is_enforcing() {
             build(filtering.public_only(), Policy::none())?
@@ -162,7 +146,6 @@ impl WebSeedHttp {
         Ok(Self {
             strict,
             normal,
-            legacy,
             resolver,
             policy,
         })
@@ -177,7 +160,6 @@ impl WebSeedHttp {
     /// `range` must not be empty.
     ///
     /// A redirect status without a usable `Location` is a response like any other.
-    #[allow(dead_code, reason = "the web seed worker calls it once it is switched")]
     pub(crate) async fn send_range(
         &self,
         url: &Url,
@@ -240,13 +222,6 @@ impl WebSeedHttp {
             }
         };
         self.policy.reach_of_answer(host, &answer)
-    }
-
-    /// The client of before [`Self::send_range`]: the redirect and resolver rules, without
-    /// the check of the URL, and without resolving names before it follows a redirect. Only for
-    /// the caller that has not switched to `send_range` yet.
-    pub(crate) fn client(&self) -> &reqwest::Client {
-        &self.legacy
     }
 }
 

@@ -146,6 +146,8 @@ async fn run(a_length: usize, thief_completes_first: bool) -> Result<()> {
             listen: None,
             disable_trackers: true,
             disable_local_service_discovery: true,
+            // The test server is on loopback.
+            allow_local_web_seeds: true,
             ..Default::default()
         },
     )

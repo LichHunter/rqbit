@@ -19,7 +19,6 @@ use std::{
 
 use librqbit_protocol_test_support::web_seed::{WebSeedFault, WebSeedFile, WebSeedServer};
 use parking_lot::Mutex;
-use reqwest::header::RANGE;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -110,7 +109,7 @@ async fn the_error_finds_the_policy_in_a_request_error_and_knows_if_it_is_perman
     // The bare client has the filtering resolver and no judgement of its own.
     let http = client(AddressPolicy::enforcing());
     let error = http
-        .client()
+        .normal
         .get(format!("http://localhost:{port}/a.bin"))
         .send()
         .await
@@ -915,7 +914,7 @@ async fn localhost_is_refused_by_the_url_check_and_by_the_resolver() {
     assert!(resolver.lookups().is_empty(), "no lookup of a local name");
     // The bare client (without the judgement of the URL): the resolver refuses it.
     let error = http
-        .client()
+        .normal
         .get(Url::parse(&url).unwrap())
         .send()
         .await
@@ -1585,64 +1584,6 @@ async fn a_session_that_allows_local_web_seeds_has_no_address_policy() {
     server.set_path_fault(&["a.bin"], WebSeedFault::Redirect("/a.bin".to_owned()));
     let error = send(http, &server.file_url(&["a.bin"])).await.unwrap_err();
     assert!(matches!(blocked(&error), UrlBlocked::RedirectLoop { .. }));
-}
-
-#[tokio::test]
-async fn the_bare_client_of_a_session_refuses_redirects_to_metadata_addresses() {
-    // The old client of the session, started with the default policy: it is what the web seed
-    // worker uses until it calls `send_range`. Its first request goes to the loopback server
-    // (a literal is not seen by the resolver), the redirect to the metadata address is refused
-    // by its redirect policy.
-    let server = server_at(LOOPBACK, 0).await;
-    server.set_path_fault(
-        &["a.bin"],
-        WebSeedFault::Redirect("http://169.254.169.254/latest/meta-data/".to_owned()),
-    );
-    let (_folder, session) = session(false).await;
-    let error = session
-        .web_seed_client()
-        .get(server.file_url(&["a.bin"]))
-        .header(RANGE, RANGE_HEADER)
-        .send()
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        WebSeedHttpError::from(error).blocked(),
-        Some(UrlBlocked::Address {
-            reason: BlockReason::LinkLocal,
-            ..
-        })
-    ));
-    assert_eq!(server.request_count(), 1);
-}
-
-#[tokio::test]
-async fn the_old_client_follows_redirects_that_pass_and_refuses_the_others() {
-    // Until the web seed worker calls `send_range`, it sends its requests with this client.
-    let server = server_at(LOOPBACK, 1).await;
-    let http = client(global_loopback());
-    server.set_path_fault(&["a.bin"], WebSeedFault::Redirect("/0".to_owned()));
-    let response = http
-        .client()
-        .get(server.file_url(&["a.bin"]))
-        .header(RANGE, RANGE_HEADER)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 206);
-    assert_eq!(response.url().path(), "/0");
-
-    server.set_path_fault(&["a.bin"], WebSeedFault::Redirect("/a.bin".to_owned()));
-    let error = http
-        .client()
-        .get(server.file_url(&["a.bin"]))
-        .send()
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        WebSeedHttpError::from(error).blocked(),
-        Some(UrlBlocked::RedirectLoop { .. })
-    ));
 }
 
 #[tokio::test]
