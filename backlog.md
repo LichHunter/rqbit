@@ -185,8 +185,10 @@
     > If a peer takes the first piece of a batch before the web seed sends its request, the planned range still starts at that piece: it is read and dropped to get to the next ones. Correct, one piece of waste, in a narrow window. Fix: start the range after the pieces that are no longer ours when nothing was requested yet (`get_batch_from_web_seed`, `skip_rest_of_piece`).
   - [ ] [P2] BEP 19: the add/remove web seed API returns full URLs, tokens included *(tags: bep19 security api, priority: P2, id: i-nqyubm6e, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T22:57:03Z)*
     > `GET/POST/DELETE /torrents/{id}/web_seeds` return the URLs as given, because a client removes a web seed by URL. Stats, errors and logs have the redacted form and a stable `id`. Decide: remove by `id` and return redacted URLs, or keep and document that the API is as trusted as the add call.
-  - [ ] [P3] Tests with fixed deadlines fail when the CPUs are shared with busy loops *(tags: flake tests, priority: P3, id: i-9e75s0ya, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T22:57:03Z)*
-    > `tests::e2e::test_e2e_download_tcp` (32 peers, no web seeds) times out after 182 s with two CPUs shared by four busy loops, on a tree without batching; it passes alone and in every normal full run. `protocol_phase5_nat` has fixed sleeps (TARGET_HEAD_START 12 s, CONTROL_OBSERVATION 22 s) and failed 4 tests once, while the disk was filling (never reproduced, cause unproven). `dns_preferences_order_...` failed once with "Address already in use" (never reproduced). Hybrid LSD downloads time out once in a while at a load of about 40 (not explained); `libtorrent_discovers_rqbit_via_udp_tracker` oracle shutdown timed out once (hardened, never reproduced in about 60 runs). Look at each only if it comes back; do not lengthen timeouts.
+  - [ ] [P3] Tests with fixed deadlines fail when the CPUs are shared with busy loops *(tags: flake tests, priority: P3, id: i-9e75s0ya, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T23:08:10Z)*
+    > `tests::e2e::test_e2e_download_tcp` (32 peers, no web seeds) times out after 182 s with two CPUs shared by four busy loops, on a tree without batching; it passes alone and in every normal full run. `protocol_phase5_nat` has fixed sleeps (TARGET_HEAD_START 12 s, CONTROL_OBSERVATION 22 s) and failed 4 tests once, while the disk was filling (never reproduced, cause unproven). Hybrid LSD downloads time out once in a while at a load of about 40 (not explained); `libtorrent_discovers_rqbit_via_udp_tracker` oracle shutdown timed out once (hardened, never reproduced in about 60 runs). Look at each only if it comes back; do not lengthen timeouts.
+    > 
+    > Explained and fixed: `dns_preferences_order_...` failing with "Address already in use" (the DNS test server bound UDP to a system-chosen port and then TCP to the same number; it now retries with another port; 1 failure in 30 runs before, 0 in 60 after).
   - [ ] [P3] File names from torrents: Windows is untested, and two gaps *(tags: windows security, priority: P3, id: i-m0q1h2f0, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T22:57:03Z)*
     > The Windows rewrite rules (`librqbit_core::path_safety`) are tested through a platform flag, never on Windows. Not handled: component length and MAX_PATH. A v2 symlink target is not remapped after `make_unique` renamed a path (predates the web seed work). A UTF-8 BOM in a name is kept.
   - [ ] [P3] Address policy: proxies that resolve names, tracker peer hosts, no CLI for runtime web seeds *(tags: bep19 security, priority: P3, id: i-g137laf8, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T22:57:03Z)*
@@ -230,6 +232,7 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2026-12-31T23:08:10.838Z | i-9e75s0ya | item_edited | body |
 | 2026-12-31T22:57:03.513Z | i-g137laf8 | item_created | Address policy: proxies that resolve names, tracker peer hosts, no CLI for runtime web seeds |
 | 2026-12-31T22:57:03.447Z | i-m0q1h2f0 | item_created | File names from torrents: Windows is untested, and two gaps |
 | 2026-12-31T22:57:03.380Z | i-9e75s0ya | item_created | Tests with fixed deadlines fail when the CPUs are shared with busy loops |
@@ -370,4 +373,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-31T22:57:03Z | checksum: sha256:819ed861e7fb14cc73d24e050b49d1c27c032f23602c646bd13efa7ace3581ac | entries: 80 | history: 137 -->
+<!-- saved: 2026-12-31T23:08:10Z | checksum: sha256:a1d0d64f072f71bc3816bea6b4594e34ca6ca6be32d7aeff09a97ba18dbb7df6 | entries: 80 | history: 138 -->
