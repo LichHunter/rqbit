@@ -4,6 +4,9 @@ pub mod paused;
 pub mod stats;
 mod streaming;
 pub mod utils;
+pub(crate) mod web_seeds;
+
+pub use web_seeds::{WebSeedError, WebSeeds};
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -397,11 +400,11 @@ pub struct ManagedTorrentShared {
     pub info_hashes: InfoHashes,
     pub(crate) spawner: BlockingSpawner,
     pub trackers: HashSet<url::Url>,
-    /// BEP 19 web seeds: HTTP servers that have the torrent's files.
-    pub web_seeds: Vec<url::Url>,
-    /// What is known about each web seed, in the order of `web_seeds`: created with the web seed
-    /// and kept for as long as the torrent is, whatever its state.
-    pub(crate) web_seed_status: Vec<Arc<crate::web_seed_status::WebSeedStatus>>,
+    /// BEP 19 web seeds: HTTP servers that have the torrent's files, each with what is known
+    /// about it (its status, created with it and kept as long as it is listed, whatever state the
+    /// torrent is in). They can be added and removed while the torrent runs: see
+    /// [`ManagedTorrent::add_web_seed`].
+    pub web_seeds: WebSeeds,
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
@@ -492,6 +495,77 @@ impl ManagedTorrent {
 
     pub fn only_files(&self) -> Option<Vec<usize>> {
         self.locked.read().only_files.clone()
+    }
+
+    /// The BEP 19 web seeds of the torrent, in the order they were added.
+    pub fn web_seeds(&self) -> Vec<url::Url> {
+        self.shared.web_seeds.urls()
+    }
+
+    /// Adds a web seed (an `http` or `https` URL, by the rules of a `url-list` entry), and
+    /// stores the new list in the session's persistence, if it has any. `Ok(false)` if the
+    /// torrent has the web seed already.
+    ///
+    /// A live torrent starts getting pieces from it at once. Any other (paused, checking its
+    /// files, in error) starts doing so when it is live again. At most
+    /// [`MAX_WEB_SEEDS`](librqbit_core::torrent_metainfo::MAX_WEB_SEEDS) web seeds are allowed.
+    pub async fn add_web_seed(self: &Arc<Self>, url: &str) -> Result<bool, WebSeedError> {
+        let url = web_seeds::check_web_seed(url)?;
+        let _changes = self.shared.web_seeds.changes().await;
+        let added = self.add_web_seed_now(url)?;
+        if added {
+            self.persist_web_seeds().await;
+        }
+        Ok(added)
+    }
+
+    /// Removes a web seed, and stores the new list in the session's persistence, if it has any:
+    /// a web seed that is removed does not come back at a restart, whether it was added later or
+    /// the `.torrent` file (or the magnet link) lists it. `Ok(false)` if the torrent does not
+    /// have it.
+    ///
+    /// Its worker ends before this returns: a request it is waiting for is abandoned, and the
+    /// pieces it had reserved can be had by others.
+    pub async fn remove_web_seed(self: &Arc<Self>, url: &str) -> Result<bool, WebSeedError> {
+        let url = web_seeds::check_web_seed(url)?;
+        let _changes = self.shared.web_seeds.changes().await;
+        let Some(removed) = self.remove_web_seed_now(&url)? else {
+            return Ok(false);
+        };
+        self.persist_web_seeds().await;
+        removed.stopped().await;
+        Ok(true)
+    }
+
+    /// The change of the list for [`Self::add_web_seed`], under the state lock so that the state
+    /// is not changed meanwhile: see the docs of [`web_seeds`].
+    pub(crate) fn add_web_seed_now(&self, url: url::Url) -> Result<bool, WebSeedError> {
+        if self.metadata.load().is_none() {
+            return Err(WebSeedError::NotResolved);
+        }
+        let g = self.locked.read();
+        let live = match &g.state {
+            ManagedTorrentState::Live(live) => Some(live),
+            _ => None,
+        };
+        self.shared.web_seeds.add(url, live)
+    }
+
+    pub(crate) fn remove_web_seed_now(
+        &self,
+        url: &url::Url,
+    ) -> Result<Option<web_seeds::Removed>, WebSeedError> {
+        if self.metadata.load().is_none() {
+            return Err(WebSeedError::NotResolved);
+        }
+        let _g = self.locked.read();
+        Ok(self.shared.web_seeds.remove(url))
+    }
+
+    async fn persist_web_seeds(self: &Arc<Self>) {
+        if let Some(session) = self.shared.session.upgrade() {
+            session.try_update_persistence_web_seeds(self).await;
+        }
     }
 
     pub fn with_state<R>(&self, f: impl FnOnce(&ManagedTorrentState) -> R) -> R {

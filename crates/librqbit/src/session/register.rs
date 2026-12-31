@@ -28,7 +28,7 @@ use crate::{
     storage::{BoxStorageFactory, StorageFactoryExt, filesystem::FilesystemStorageFactory},
     torrent_state::{
         ManagedTorrentHandle, ManagedTorrentLocked, ManagedTorrentOptions, ManagedTorrentState,
-        TorrentMetadata, initializing::TorrentStateInitializing,
+        TorrentMetadata, WebSeeds, initializing::TorrentStateInitializing,
     },
     type_aliases::{PeerStream, SwarmPeer},
 };
@@ -564,8 +564,7 @@ impl Session {
             info_hash,
             info_hashes,
             trackers: trackers.into_iter().collect(),
-            web_seed_status: crate::web_seed_status::WebSeedStatus::for_urls(&web_seeds),
-            web_seeds,
+            web_seeds: WebSeeds::new(web_seeds),
             spawner: self.spawner.clone(),
             peer_id: self.peer_id,
             storage_factory,
@@ -624,8 +623,8 @@ impl Session {
                 .trackers()
                 .filter_map(|tracker| url::Url::parse(tracker).ok())
                 .collect(),
-            web_seeds: Vec::new(),
-            web_seed_status: Vec::new(),
+            // It has no metadata, so its web seeds can't be changed either.
+            web_seeds: WebSeeds::new(Vec::new()),
             spawner: self.spawner.clone(),
             peer_id: self.peer_id,
             storage_factory: FilesystemStorageFactory::default().boxed(),

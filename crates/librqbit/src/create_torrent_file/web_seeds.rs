@@ -37,7 +37,7 @@ pub enum WebSeedRule {
 
 /// The reason `entry` is not a web seed, found by the same checks in the same order as
 /// `parse_web_seed`.
-fn diagnose(entry: &str) -> WebSeedRule {
+pub(crate) fn diagnose(entry: &str) -> WebSeedRule {
     if entry.len() > MAX_WEB_SEED_URL_LEN {
         return WebSeedRule::TooLong {
             len: entry.len(),
@@ -66,7 +66,7 @@ fn diagnose(entry: &str) -> WebSeedRule {
 
 /// `url` for an error message: not longer than a line, and without the user name and password
 /// it may hold, which must not end up in a log.
-pub(super) fn shown(url: &str) -> String {
+pub(crate) fn shown(url: &str) -> String {
     const SHOWN_LEN: usize = 120;
     let mut text = match Url::parse(url.trim()) {
         Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {

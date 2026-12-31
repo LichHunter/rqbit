@@ -415,12 +415,7 @@ async fn an_answer_that_says_identity_is_accepted() -> Result<()> {
 }
 
 fn web_seeds_of(handle: &ManagedTorrent) -> Vec<String> {
-    return handle
-        .shared()
-        .web_seeds
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    return handle.web_seeds().iter().map(ToString::to_string).collect();
 }
 
 /// Web seeds that the caller adds are used next to the ones the file lists, each once, and the

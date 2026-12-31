@@ -126,12 +126,7 @@ async fn create(
 }
 
 fn web_seeds_of(handle: &ManagedTorrent) -> Vec<String> {
-    return handle
-        .shared()
-        .web_seeds
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    return handle.web_seeds().iter().map(ToString::to_string).collect();
 }
 
 /// A fresh session with no tracker, DHT or peer, and the torrent added to it.

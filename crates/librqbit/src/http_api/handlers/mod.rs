@@ -47,6 +47,9 @@ async fn h_api_root() -> impl IntoResponse {
             "POST /torrents/{id_or_infohash}/forget": "Forget about the torrent, keep the files",
             "POST /torrents/{id_or_infohash}/delete": "Forget about the torrent, remove the files",
             "POST /torrents/{id_or_infohash}/add_peers": "Add peers (newline-delimited)",
+            "GET /torrents/{id_or_infohash}/web_seeds": "The BEP 19 web seeds of the torrent: {\"web_seeds\": [\"http://...\"]}",
+            "POST /torrents/{id_or_infohash}/web_seeds": "Add a web seed, used at once if the torrent is live. JSON body {\"url\": \"http://...\"}. 200 {\"added\": bool, \"web_seeds\": [...]} (added is false if it was there), 400 if the URL is not a web seed, 409 if the torrent has 32 already",
+            "DELETE /torrents/{id_or_infohash}/web_seeds": "Remove a web seed, which stops being used at once and does not come back after a restart. JSON body {\"url\": \"http://...\"}. 200 {\"removed\": bool, \"web_seeds\": [...]} (removed is false if it was not there), 400 if the URL is not a web seed",
             "POST /torrents/{id_or_infohash}/update_only_files": "Change the selection of files to download. You need to POST json of the following form {\"only_files\": [0, 1, 2]}",
             "POST /rust_log": "Set RUST_LOG to this post launch (for debugging)",
         },
@@ -75,6 +78,7 @@ pub fn make_api_router(state: ApiState) -> Router {
             "/torrents/{id}/peer_stats/prometheus",
             get(torrents::h_peer_stats_prometheus),
         )
+        .route("/torrents/{id}/web_seeds", get(torrents::h_web_seeds))
         .route("/torrents/{id}/playlist", get(playlist::h_torrent_playlist))
         .route("/torrents/playlist", get(playlist::h_global_playlist))
         .route("/torrents/resolve_magnet", post(other::h_resolve_magnet))
@@ -122,6 +126,10 @@ pub fn make_api_router(state: ApiState) -> Router {
                 post(torrents::h_torrent_action_update_only_files),
             )
             .route("/torrents/{id}/add_peers", post(torrents::h_add_peers))
+            .route(
+                "/torrents/{id}/web_seeds",
+                post(torrents::h_add_web_seed).delete(torrents::h_remove_web_seed),
+            )
             .route("/torrents/create", post(torrents::h_create_torrent));
     }
 

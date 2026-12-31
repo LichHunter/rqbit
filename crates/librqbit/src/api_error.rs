@@ -3,7 +3,7 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use serde::{Serialize, Serializer};
 
-use crate::api::TorrentIdOrHash;
+use crate::{api::TorrentIdOrHash, torrent_state::WebSeedError};
 
 // Convenience error type.
 #[derive(Debug)]
@@ -79,6 +79,19 @@ impl ApiError {
         }
     }
 
+    /// A web seed that was refused: 400 for a URL that is not one, 409 when the torrent cannot
+    /// take it (it has the most there can be, or no metadata to ask a web seed for files).
+    pub fn web_seed(error: WebSeedError) -> Self {
+        let status = match error {
+            WebSeedError::Invalid { .. } => StatusCode::BAD_REQUEST,
+            WebSeedError::TooMany { .. } | WebSeedError::NotResolved => StatusCode::CONFLICT,
+        };
+        Self {
+            status: Some(status),
+            kind: ApiErrorKind::WebSeed(error),
+        }
+    }
+
     pub const fn unauthorized() -> Self {
         Self {
             status: Some(StatusCode::UNAUTHORIZED),
@@ -101,6 +114,9 @@ pub enum ApiErrorKind {
     Unauthorized,
     #[error("{0}")]
     Text(&'static str),
+    /// A web seed that cannot be added or removed: see [`ApiError::web_seed`].
+    #[error(transparent)]
+    WebSeed(#[from] WebSeedError),
 
     // TODO: consider just boxing all other errors into anyhow
     #[error(transparent)]
@@ -140,6 +156,9 @@ impl Serialize for ApiError {
                 ApiErrorKind::OtherError(_) => "internal_error",
                 ApiErrorKind::OtherCore(_) => "internal_error",
                 ApiErrorKind::Text(_) => "internal_error",
+                ApiErrorKind::WebSeed(WebSeedError::Invalid { .. }) => "invalid_web_seed",
+                ApiErrorKind::WebSeed(WebSeedError::TooMany { .. }) => "too_many_web_seeds",
+                ApiErrorKind::WebSeed(WebSeedError::NotResolved) => "torrent_not_resolved",
             },
             human_readable: format!("{self}"),
             status: self.status().as_u16(),

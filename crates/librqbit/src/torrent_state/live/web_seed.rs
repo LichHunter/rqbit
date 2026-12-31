@@ -18,19 +18,22 @@ use std::{
 };
 
 use anyhow::Context;
+use librqbit_core::spawn_utils::spawn_with_cancel;
 use librqbit_core::{
     constants::CHUNK_SIZE,
     lengths::{ChunkInfo, ValidPieceIndex},
 };
 use peer_binary_protocol::Piece;
 use reqwest::StatusCode;
-use tracing::{debug, trace, warn};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, debug_span, trace, warn};
 use url::Url;
 
 use crate::{
     WebSeedOptions,
     piece_tracker::{AcquireRequest, AcquireResult},
     session::{WebSeedHttp, web_seed_http::WebSeedHttpError},
+    torrent_state::web_seeds::{WebSeedId, WebSeedWorker},
     web_seed::{Segment, WebSeedLayout, segments},
     web_seed_status::{WebSeedDisabledReason, WebSeedFailureKind, WebSeedStatus},
 };
@@ -157,14 +160,25 @@ enum PieceError {
     Other(anyhow::Error),
 }
 
-/// The made-up address of the `index`th web seed of a torrent, in the range reserved for
-/// documentation (RFC 3849) and with port 0, so that it can't be a peer's.
+/// The made-up address of the web seed with id `index` (never reused in a torrent, see
+/// `torrent_state::web_seeds`), in the range reserved for documentation (RFC 3849) and with
+/// port 0, so that it can't be a peer's. The id fills the 64 low bits: seeds that are added and
+/// removed over and over never get the same address.
 fn web_seed_address(index: usize) -> SocketAddr {
-    let index = u16::try_from(index.saturating_add(1)).unwrap_or(u16::MAX);
+    let index = u64::try_from(index)
+        .unwrap_or(u64::MAX - 1)
+        .saturating_add(1);
+    let [a, b, c, d] = [48, 32, 16, 0].map(|shift| ((index >> shift) & 0xffff) as u16);
     SocketAddr::new(
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0xb19, 0, 0, 0, 0, index)),
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0xb19, 0, a, b, c, d)),
         0,
     )
+}
+
+/// The address of the web seed with this id.
+#[cfg(test)]
+pub(crate) fn web_seed_address_of(id: WebSeedId) -> SocketAddr {
+    web_seed_address(id.get())
 }
 
 /// What a web seed task knows about its server.
@@ -225,6 +239,38 @@ impl Drop for Reservations<'_> {
 }
 
 impl TorrentStateLive {
+    /// Starts the task of one web seed. The only place where one is started: both the start of
+    /// the torrent and adding a web seed to a live torrent come through here.
+    ///
+    /// The task ends when the returned worker is cancelled, or the torrent is paused or stopped
+    /// (its token is the parent of the worker's), or by itself if the server turns out to be no
+    /// good. Whichever way it ends, it gives back the pieces it had reserved before the worker
+    /// is `finished`.
+    pub(crate) fn spawn_web_seed(
+        self: &Arc<Self>,
+        id: WebSeedId,
+        url: &Url,
+        status: Arc<WebSeedStatus>,
+    ) -> WebSeedWorker {
+        let cancel = self.cancellation_token.child_token();
+        let finished = CancellationToken::new();
+        let done = finished.clone().drop_guard();
+        let state = self.clone();
+        let task_url = url.clone();
+        spawn_with_cancel(
+            debug_span!(parent: self.shared.span.clone(), "web_seed", %url),
+            format!("[{}]web_seed {url}", self.shared.id),
+            cancel.clone(),
+            async move {
+                // Declared before the task is made, so that it is dropped after it: after the
+                // reservations of the task have been given back.
+                let _done = done;
+                state.task_web_seed(task_url, id.get(), status).await
+            },
+        );
+        WebSeedWorker::new(cancel, finished)
+    }
+
     /// The task of one web seed, see [`Self::run_web_seed`]. Says once why it ended.
     pub(super) async fn task_web_seed(
         self: Arc<Self>,
@@ -423,6 +469,22 @@ impl TorrentStateLive {
             }
             AcquireResult::NoneAvailable => Ok(None),
         }
+    }
+
+    /// How many pieces the web seed with this id has reserved.
+    #[cfg(test)]
+    pub(crate) fn pieces_reserved_by_web_seed(&self, id: WebSeedId) -> crate::Result<usize> {
+        let addr = web_seed_address(id.get());
+        let guard = self.lock_read("test: pieces_reserved_by_web_seed");
+        let tracker = guard.get_pieces()?;
+        Ok((0..self.lengths.total_pieces())
+            .filter_map(|piece| self.lengths.validate_piece_index(piece))
+            .filter(|piece| {
+                tracker
+                    .get_inflight(*piece)
+                    .is_some_and(|inflight| inflight.peer == addr)
+            })
+            .count())
     }
 
     /// Gives the pieces that the web seed had reserved back, for others to get.

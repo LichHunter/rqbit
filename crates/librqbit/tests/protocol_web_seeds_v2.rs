@@ -52,12 +52,7 @@ enum Given {
 }
 
 fn web_seeds_of(handle: &ManagedTorrent) -> Vec<String> {
-    return handle
-        .shared()
-        .web_seeds
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    return handle.web_seeds().iter().map(ToString::to_string).collect();
 }
 
 /// One file of every kind that matters to a v2 layout: smaller than a piece, exactly a piece,

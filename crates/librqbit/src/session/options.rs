@@ -100,6 +100,13 @@ pub struct AddTorrentOptions {
     /// BEP 19 web seeds (`http://` or `https://` URLs) to use in addition to the ones the
     /// `.torrent` file lists in its `url-list`. Invalid URLs are ignored.
     pub web_seeds: Option<Vec<String>>,
+
+    /// Use exactly the `web_seeds` given (none if there are none) and ignore those that the
+    /// `.torrent` file lists in its `url-list` or the magnet link has as `ws`. This is how a
+    /// torrent that is restored from the session store gets back the list it had, in which a web
+    /// seed that the user removed stays removed.
+    #[serde(default)]
+    pub web_seeds_exclusive: bool,
 }
 
 pub struct ListOnlyResponse {

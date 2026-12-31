@@ -63,6 +63,8 @@ mod superseed;
 mod swarm_peers;
 mod upload;
 mod web_seed;
+#[cfg(test)]
+pub(crate) use web_seed::web_seed_address_of;
 
 use std::{
     borrow::Cow,

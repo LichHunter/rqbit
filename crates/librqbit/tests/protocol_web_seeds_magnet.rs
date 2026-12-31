@@ -37,12 +37,7 @@ fn encoded(value: &str) -> String {
 }
 
 fn web_seeds_of(handle: &ManagedTorrent) -> Vec<String> {
-    return handle
-        .shared()
-        .web_seeds
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    return handle.web_seeds().iter().map(ToString::to_string).collect();
 }
 
 fn ensure_only_ranged_reads(requests: &[WebSeedRequest]) -> Result<()> {

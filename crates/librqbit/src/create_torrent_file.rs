@@ -7,7 +7,7 @@ mod tests;
 mod v1;
 mod v2;
 mod walk;
-mod web_seeds;
+pub(crate) mod web_seeds;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

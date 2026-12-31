@@ -38,11 +38,20 @@ pub struct SerializedTorrent {
     #[serde(skip)]
     torrent_bytes: Bytes,
     trackers: HashSet<String>,
-    /// All the web seeds the torrent uses: those its `.torrent` file lists and those it was
-    /// given. A magnet that has found its metadata has no file that lists any, so they are
-    /// kept here. Absent in files written before web seeds were supported.
+    /// The web seeds the torrent uses. Absent in files written before web seeds were supported.
+    ///
+    /// With [`web_seeds_exclusive`](Self::web_seeds_exclusive) set this is the whole list, and
+    /// nothing is added to it when the torrent is restored. Without (what was written before web
+    /// seeds could be removed) it is those the torrent was given, and the ones its `.torrent`
+    /// file lists are added to them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     web_seeds: Vec<String>,
+    /// `web_seeds` is the whole list: a web seed that is not in it (one that the user removed,
+    /// though the `.torrent` file lists it) is not used. The list is always written whole, so
+    /// that a removal sticks; only entries written by an older version lack the flag, and they
+    /// keep being merged with the file's own list until the list is first changed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    web_seeds_exclusive: bool,
     output_folder: PathBuf,
     only_files: Option<Vec<usize>>,
     is_paused: bool,
@@ -122,8 +131,10 @@ impl SerializedTorrent {
             // magnet carries them already; for a saved file they are added to the file's own
             // (the ones it lists are not repeated).
             trackers: (!trackers.is_empty()).then_some(trackers),
-            // Merged with the file's own `url-list`, without repeating what it lists.
+            // Merged with the file's own `url-list`, without repeating what it lists, unless this
+            // is the whole list.
             web_seeds: (!self.web_seeds.is_empty()).then_some(self.web_seeds),
+            web_seeds_exclusive: self.web_seeds_exclusive,
             ..Default::default()
         };
 
@@ -145,9 +156,21 @@ pub trait SessionPersistenceStore: core::fmt::Debug + Send + Sync + BitVFactory 
         id: TorrentId,
         torrent: &ManagedTorrentHandle,
     ) -> anyhow::Result<()>;
+    /// Stores the web seeds that the torrent has now, as the whole list (the torrent's
+    /// `.torrent` file or magnet link is not consulted for more when it is restored), and nothing
+    /// else about it.
+    async fn update_web_seeds(
+        &self,
+        id: TorrentId,
+        torrent: &ManagedTorrentHandle,
+    ) -> anyhow::Result<()>;
     async fn stream_all(
         &self,
     ) -> anyhow::Result<BoxStream<'_, anyhow::Result<(TorrentId, SerializedTorrent)>>>;
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn serialize_info_hash<S>(id: &Id20, serializer: S) -> Result<S::Ok, S::Error>
@@ -209,6 +232,7 @@ mod tests {
             torrent_bytes: Bytes::new(),
             trackers: HashSet::from(["http://tracker.example/announce".to_owned()]),
             web_seeds: Vec::new(),
+            web_seeds_exclusive: false,
             output_folder: PathBuf::from("/downloads/x"),
             only_files: Some(vec![0, 2]),
             is_paused: false,
@@ -291,6 +315,33 @@ mod tests {
         // Nothing stored, nothing given.
         let (_, opts) = v1_torrent().into_add_torrent().unwrap();
         assert_eq!(opts.web_seeds, None);
+    }
+
+    /// A list that is the whole list says so in the entry, also when it is empty (every web seed
+    /// removed), and is restored as exactly that; an entry without the flag is the older kind.
+    #[test]
+    fn a_whole_list_of_web_seeds_is_marked_and_restored_as_such() {
+        for web_seeds in [Vec::new(), vec!["http://mirror.example/files/".to_owned()]] {
+            let st = SerializedTorrent {
+                web_seeds: web_seeds.clone(),
+                web_seeds_exclusive: true,
+                ..v1_torrent()
+            };
+            let json = serde_json::to_string(&st).unwrap();
+            assert!(json.contains(r#""web_seeds_exclusive":true"#), "{json}");
+            let (_, opts) = serde_json::from_str::<SerializedTorrent>(&json)
+                .unwrap()
+                .into_add_torrent()
+                .unwrap();
+            assert!(opts.web_seeds_exclusive);
+            assert_eq!((!web_seeds.is_empty()).then_some(web_seeds), opts.web_seeds);
+        }
+
+        let (_, opts) = serde_json::from_str::<SerializedTorrent>(OLD_FORMAT_ENTRY)
+            .unwrap()
+            .into_add_torrent()
+            .unwrap();
+        assert!(!opts.web_seeds_exclusive);
     }
 
     #[test]

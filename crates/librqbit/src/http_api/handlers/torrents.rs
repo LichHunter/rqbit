@@ -248,6 +248,56 @@ pub async fn h_torrent_action_update_only_files(
         .map(axum::Json)
 }
 
+pub async fn h_web_seeds(
+    State(state): State<ApiState>,
+    Path(idx): Path<TorrentIdOrHash>,
+) -> Result<impl IntoResponse> {
+    state.api.api_web_seeds(idx).map(axum::Json)
+}
+
+#[derive(Deserialize)]
+pub struct WebSeedRequest {
+    url: String,
+}
+
+/// The body of `POST` and `DELETE` of a web seed: `{"url": "<web seed URL>"}`. Read here, not
+/// by the `Json` extractor, so that a bad body is answered in the JSON error format of the rest
+/// of the API.
+fn web_seed_request(body: &[u8]) -> Result<WebSeedRequest> {
+    serde_json::from_slice(body).map_err(|error| {
+        ApiError::from((
+            StatusCode::BAD_REQUEST,
+            anyhow::anyhow!("the body must be JSON like {{\"url\": \"http://...\"}}: {error}"),
+        ))
+    })
+}
+
+pub async fn h_add_web_seed(
+    State(state): State<ApiState>,
+    Path(idx): Path<TorrentIdOrHash>,
+    body: Bytes,
+) -> Result<impl IntoResponse> {
+    let request = web_seed_request(&body)?;
+    state
+        .api
+        .api_add_web_seed(idx, &request.url)
+        .await
+        .map(axum::Json)
+}
+
+pub async fn h_remove_web_seed(
+    State(state): State<ApiState>,
+    Path(idx): Path<TorrentIdOrHash>,
+    body: Bytes,
+) -> Result<impl IntoResponse> {
+    let request = web_seed_request(&body)?;
+    state
+        .api
+        .api_remove_web_seed(idx, &request.url)
+        .await
+        .map(axum::Json)
+}
+
 pub async fn h_session_stats(State(state): State<ApiState>) -> impl IntoResponse {
     axum::Json(state.api.api_session_stats())
 }

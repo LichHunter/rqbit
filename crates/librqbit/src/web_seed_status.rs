@@ -214,11 +214,6 @@ impl WebSeedStatus {
         })
     }
 
-    /// The statuses of `urls`, in the order of the web seeds of the torrent.
-    pub(crate) fn for_urls(urls: &[Url]) -> Vec<Arc<Self>> {
-        urls.iter().map(Self::new).collect()
-    }
-
     fn touch(&self) {
         self.changed.send_replace(());
     }
@@ -407,9 +402,12 @@ impl Drop for RunGuard {
 }
 
 impl ManagedTorrentShared {
-    /// The statistics of the torrent's web seeds, in the order of [`Self::web_seeds`].
+    /// The statistics of the torrent's web seeds, in the order of [`Self::web_seeds`]: a web seed
+    /// that is removed is gone from them, one that is added has an entry (new, all zero) from
+    /// the moment it is added.
     pub fn web_seed_stats(&self) -> Vec<WebSeedStats> {
-        self.web_seed_status
+        self.web_seeds
+            .statuses()
             .iter()
             .map(|status| status.snapshot())
             .collect()
@@ -439,19 +437,15 @@ impl ManagedTorrent {
         mut done: impl FnMut(&[WebSeedStats]) -> bool,
     ) -> Vec<WebSeedStats> {
         loop {
-            // The receivers are taken before looking, so that a change in between is not missed.
-            let mut receivers: Vec<_> = self
-                .shared()
-                .web_seed_status
-                .iter()
-                .map(|status| status.subscribe())
-                .collect();
-            let stats = self.web_seed_stats();
+            // The receivers are taken before looking, so that a change in between is not missed:
+            // that of the list (a web seed added or removed) and that of each web seed in it.
+            let web_seeds = &self.shared().web_seeds;
+            let mut receivers = vec![web_seeds.subscribe()];
+            let statuses = web_seeds.statuses();
+            receivers.extend(statuses.iter().map(|status| status.subscribe()));
+            let stats: Vec<_> = statuses.iter().map(|status| status.snapshot()).collect();
             if done(&stats) {
                 return stats;
-            }
-            if receivers.is_empty() {
-                return std::future::pending().await;
             }
             let waits = receivers
                 .iter_mut()

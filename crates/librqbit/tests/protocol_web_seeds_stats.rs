@@ -682,8 +682,7 @@ async fn two_web_seeds_have_independent_stats_in_list_order() -> Result<()> {
     );
     ensure!(
         run.handle
-            .shared()
-            .web_seeds
+            .web_seeds()
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()

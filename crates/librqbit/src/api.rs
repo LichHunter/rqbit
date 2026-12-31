@@ -371,6 +371,43 @@ impl Api {
         Ok(Default::default())
     }
 
+    /// The BEP 19 web seeds of the torrent.
+    pub fn api_web_seeds(&self, idx: TorrentIdOrHash) -> Result<WebSeedsResponse> {
+        let handle = self.mgr_handle(idx)?;
+        Ok(WebSeedsResponse::of(&handle))
+    }
+
+    /// Adds a web seed to the torrent, which starts using it at once if it is live.
+    pub async fn api_add_web_seed(
+        &self,
+        idx: TorrentIdOrHash,
+        url: &str,
+    ) -> Result<AddWebSeedResponse> {
+        let handle = self.mgr_handle(idx)?;
+        let added = handle.add_web_seed(url).await.map_err(ApiError::web_seed)?;
+        Ok(AddWebSeedResponse {
+            added,
+            web_seeds: WebSeedsResponse::of(&handle).web_seeds,
+        })
+    }
+
+    /// Removes a web seed from the torrent, which stops using it at once.
+    pub async fn api_remove_web_seed(
+        &self,
+        idx: TorrentIdOrHash,
+        url: &str,
+    ) -> Result<RemoveWebSeedResponse> {
+        let handle = self.mgr_handle(idx)?;
+        let removed = handle
+            .remove_web_seed(url)
+            .await
+            .map_err(ApiError::web_seed)?;
+        Ok(RemoveWebSeedResponse {
+            removed,
+            web_seeds: WebSeedsResponse::of(&handle).web_seeds,
+        })
+    }
+
     pub fn api_set_rust_log(&self, new_value: String) -> Result<EmptyJsonResponse> {
         let tx = self
             .rust_log_reload_tx
@@ -557,6 +594,36 @@ pub struct TorrentDetailsResponseFile {
 
 #[derive(Default, Serialize)]
 pub struct EmptyJsonResponse {}
+
+/// The web seeds of a torrent, in the order they were added.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct WebSeedsResponse {
+    pub web_seeds: Vec<String>,
+}
+
+impl WebSeedsResponse {
+    fn of(handle: &ManagedTorrentHandle) -> Self {
+        Self {
+            web_seeds: handle.web_seeds().iter().map(ToString::to_string).collect(),
+        }
+    }
+}
+
+/// What adding a web seed did: `added` is false if the torrent had it already.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct AddWebSeedResponse {
+    pub added: bool,
+    /// The web seeds of the torrent after the change.
+    pub web_seeds: Vec<String>,
+}
+
+/// What removing a web seed did: `removed` is false if the torrent did not have it.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct RemoveWebSeedResponse {
+    pub removed: bool,
+    /// The web seeds of the torrent after the change.
+    pub web_seeds: Vec<String>,
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct TorrentDetailsResponse {

@@ -26,6 +26,7 @@ struct TorrentsTableRecord {
     torrent_bytes: Vec<u8>,
     trackers: Vec<String>,
     web_seeds: Vec<String>,
+    web_seeds_exclusive: bool,
     output_folder: String,
     only_files: Option<Vec<i32>>,
     is_paused: bool,
@@ -44,6 +45,7 @@ impl TorrentsTableRecord {
                 torrent_bytes: self.torrent_bytes.into(),
                 trackers: self.trackers.into_iter().collect(),
                 web_seeds: self.web_seeds,
+                web_seeds_exclusive: self.web_seeds_exclusive,
                 output_folder: PathBuf::from(self.output_folder),
                 only_files: self
                     .only_files
@@ -97,14 +99,36 @@ impl PostgresSessionStorage {
             "ALTER TABLE torrents ADD COLUMN IF NOT EXISTS web_seeds TEXT[] NOT NULL DEFAULT '{}'"
         );
 
+        // Whether `web_seeds` is the whole list, or only what the torrent was given on top of
+        // what its `.torrent` file lists. Rows written before are the latter: they stay as they
+        // are until the list is first changed.
+        exec!(
+            "ALTER TABLE torrents ADD COLUMN IF NOT EXISTS web_seeds_exclusive BOOLEAN NOT NULL DEFAULT FALSE"
+        );
+
         Ok(Self { pool })
+    }
+
+    /// Replaces the web seeds of a torrent with `web_seeds`, which is now the whole list.
+    async fn update_web_seeds_row(
+        &self,
+        id: TorrentId,
+        web_seeds: &[String],
+    ) -> anyhow::Result<()> {
+        sqlx::query("UPDATE torrents SET web_seeds = $1, web_seeds_exclusive = TRUE WHERE id = $2")
+            .bind(web_seeds)
+            .bind::<i32>(id.try_into()?)
+            .execute(&self.pool)
+            .await
+            .context("error executing UPDATE torrents SET web_seeds")?;
+        Ok(())
     }
 
     /// Inserts the torrent, or, when `id` already exists, replaces only its `.torrent` bytes
     /// (they change when a BEP 52 torrent fetches its missing piece layers).
     async fn store_row(&self, id: TorrentId, torrent: &SerializedTorrent) -> anyhow::Result<()> {
-        let q = "INSERT INTO torrents (id, info_hash, info_hash_v2, torrent_bytes, trackers, output_folder, only_files, is_paused, web_seeds)
-        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        let q = "INSERT INTO torrents (id, info_hash, info_hash_v2, torrent_bytes, trackers, output_folder, only_files, is_paused, web_seeds, web_seeds_exclusive)
+        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         ON CONFLICT(id) DO UPDATE SET torrent_bytes = EXCLUDED.torrent_bytes";
         sqlx::query(q)
             .bind::<i32>(id.try_into()?)
@@ -126,6 +150,7 @@ impl PostgresSessionStorage {
             }))
             .bind(torrent.is_paused)
             .bind(&torrent.web_seeds)
+            .bind(torrent.web_seeds_exclusive)
             .execute(&self.pool)
             .await
             .context("error executing INSERT INTO torrents")?;
@@ -163,9 +188,13 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             web_seeds: torrent
                 .shared()
                 .web_seeds
+                .urls()
                 .iter()
                 .map(|u| u.to_string())
                 .collect(),
+            // The list the torrent has is the whole list (unless it could not be restored, see
+            // the JSON store).
+            web_seeds_exclusive: torrent.metadata.load().is_some(),
             output_folder: torrent.shared().options.output_folder.clone(),
             only_files: torrent.only_files(),
             is_paused: torrent.is_paused(),
@@ -211,6 +240,19 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .await
             .context("error executing UPDATE torrents")?;
         Ok(())
+    }
+
+    async fn update_web_seeds(
+        &self,
+        id: TorrentId,
+        torrent: &ManagedTorrentHandle,
+    ) -> anyhow::Result<()> {
+        let web_seeds: Vec<String> = torrent
+            .web_seeds()
+            .iter()
+            .map(|url| url.to_string())
+            .collect();
+        self.update_web_seeds_row(id, &web_seeds).await
     }
 
     async fn stream_all(
@@ -429,6 +471,8 @@ mod tests {
 
     struct TestDb {
         server_url: String,
+        /// The URL of this test's own database.
+        url: String,
         name: String,
         storage: PostgresSessionStorage,
     }
@@ -456,6 +500,7 @@ mod tests {
             let storage = PostgresSessionStorage::new(url.as_str()).await.unwrap();
             Self {
                 server_url,
+                url: url.to_string(),
                 name,
                 storage,
             }
@@ -482,6 +527,7 @@ mod tests {
             torrent_bytes: Bytes::from_static(b"original torrent bytes"),
             trackers: HashSet::from(["http://tracker.example/announce".to_owned()]),
             web_seeds: vec!["http://mirror.example/files/".to_owned()],
+            web_seeds_exclusive: false,
             output_folder: PathBuf::from("/downloads/x"),
             only_files: Some(vec![0, 2]),
             is_paused: true,
@@ -504,6 +550,7 @@ mod tests {
         assert_eq!(actual.torrent_bytes, expected.torrent_bytes);
         assert_eq!(actual.trackers, expected.trackers);
         assert_eq!(actual.web_seeds, expected.web_seeds);
+        assert_eq!(actual.web_seeds_exclusive, expected.web_seeds_exclusive);
         assert_eq!(actual.output_folder, expected.output_folder);
         assert_eq!(actual.only_files, expected.only_files);
         assert_eq!(actual.is_paused, expected.is_paused);
@@ -555,6 +602,139 @@ mod tests {
         assert_eq!((all[0].0, all[1].0), (1, 2));
         assert_same(&all[0].1, &v1);
         assert_same(&all[1].1, &hybrid);
+        db.drop_database().await;
+    }
+
+    /// A change of the web seeds replaces the whole list, to the empty one too, and makes the
+    /// row say that the list is the whole list; nothing else of the row changes.
+    #[tokio::test]
+    async fn the_web_seeds_are_replaced_as_the_whole_list() {
+        let db = TestDb::create().await;
+        let original = v1_torrent(1);
+        db.storage.store_row(1, &original).await.unwrap();
+        db.storage.store_row(2, &v1_torrent(2)).await.unwrap();
+        assert!(!db.storage.get(1).await.unwrap().web_seeds_exclusive);
+
+        let two = vec![
+            "http://one.example/files/".to_owned(),
+            "http://two.example/files/".to_owned(),
+        ];
+        db.storage.update_web_seeds_row(1, &two).await.unwrap();
+        let stored = db.storage.get(1).await.unwrap();
+        assert_eq!(stored.web_seeds, two);
+        assert!(stored.web_seeds_exclusive);
+        let expected = SerializedTorrent {
+            web_seeds: two,
+            web_seeds_exclusive: true,
+            ..original
+        };
+        assert_same(&stored, &expected);
+
+        // Removing the last one is a change too, not "nothing stored".
+        db.storage.update_web_seeds_row(1, &[]).await.unwrap();
+        let stored = db.storage.get(1).await.unwrap();
+        assert!(stored.web_seeds.is_empty());
+        assert!(stored.web_seeds_exclusive);
+
+        // The other torrent is as it was.
+        assert_same(&db.storage.get(2).await.unwrap(), &v1_torrent(2));
+        db.drop_database().await;
+    }
+
+    /// A row of a database that was made before the column existed keeps its list as it was
+    /// (merged with the `.torrent` file's), until the list is first changed.
+    #[tokio::test]
+    async fn a_row_from_before_the_column_is_not_exclusive() {
+        let db = TestDb::create().await;
+        db.storage.store_row(1, &v1_torrent(1)).await.unwrap();
+        sqlx::query("ALTER TABLE torrents DROP COLUMN web_seeds_exclusive")
+            .execute(&db.storage.pool)
+            .await
+            .unwrap();
+        db.storage.pool.close().await;
+
+        // Opening the database adds the column, with every row as it was.
+        let migrated = PostgresSessionStorage::new(&db.url).await.unwrap();
+        let stored = migrated.get(1).await.unwrap();
+        assert!(!stored.web_seeds_exclusive);
+        assert_eq!(stored.web_seeds, v1_torrent(1).web_seeds);
+        // And again: opening a migrated database is no error.
+        PostgresSessionStorage::new(&db.url).await.unwrap();
+
+        migrated.update_web_seeds_row(1, &[]).await.unwrap();
+        assert!(migrated.get(1).await.unwrap().web_seeds_exclusive);
+        migrated.pool.close().await;
+        db.drop_database().await;
+    }
+
+    /// The whole way through a session on Postgres: web seeds are added and removed (one the
+    /// `.torrent` lists among them), the session is stopped, and a new one on the same database
+    /// has the changed list, not the file's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_changed_web_seed_list_survives_a_restart() {
+        use crate::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
+        use crate::{SessionPersistenceConfig, api::TorrentIdOrHash};
+        use librqbit_protocol_test_support::fixtures::TorrentFixture;
+
+        let db = TestDb::create().await;
+        let downloads = tempfile::TempDir::new().unwrap();
+        let start = || async {
+            let session = Session::new_with_opts(
+                downloads.path().to_owned(),
+                SessionOptions {
+                    dht: None,
+                    persistence: Some(SessionPersistenceConfig::Postgres {
+                        connection_string: db.url.clone(),
+                    }),
+                    listen: None,
+                    disable_trackers: true,
+                    disable_local_service_discovery: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            session.wait_for_restore().await;
+            session
+        };
+        let listed = "http://listed.example/files/";
+        let added = "http://added.example/files/";
+        let fixture = TorrentFixture::single_file("pg.bin", 9, 4 * 16384, 16384)
+            .unwrap()
+            .with_url_list(vec![listed.to_owned()]);
+
+        let first = start().await;
+        let handle = first
+            .add_torrent(
+                AddTorrent::from_bytes(fixture.metainfo.clone()),
+                Some(AddTorrentOptions {
+                    paused: true,
+                    disable_trackers: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+        let id = handle.id();
+        assert!(handle.add_web_seed(added).await.unwrap());
+        assert!(handle.remove_web_seed(listed).await.unwrap());
+        first.stop().await;
+
+        let second = start().await;
+        let handle = second.get(TorrentIdOrHash::Id(id)).unwrap();
+        let urls = |handle: &crate::ManagedTorrent| -> Vec<String> {
+            handle.web_seeds().iter().map(ToString::to_string).collect()
+        };
+        assert_eq!(urls(&handle), [added]);
+        assert!(handle.remove_web_seed(added).await.unwrap());
+        second.stop().await;
+
+        let third = start().await;
+        let handle = third.get(TorrentIdOrHash::Id(id)).unwrap();
+        assert!(urls(&handle).is_empty(), "{:?}", urls(&handle));
+        third.stop().await;
         db.drop_database().await;
     }
 

@@ -311,6 +311,15 @@ impl Session {
         }
     }
 
+    /// The web seeds of the torrent changed: store the list that it has now.
+    pub(crate) async fn try_update_persistence_web_seeds(&self, handle: &ManagedTorrentHandle) {
+        if let Some(p) = self.persistence.as_ref()
+            && let Err(e) = p.update_web_seeds(handle.id(), handle).await
+        {
+            tracing::warn!(storage=?p, error=?e, "error updating the web seeds")
+        }
+    }
+
     /// The torrent's `.torrent` bytes changed (it fetched its missing piece layers): persist
     /// them, so that a restart does not need to fetch them again. Storing a torrent again
     /// replaces its bytes.

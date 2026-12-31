@@ -185,6 +185,8 @@ curl -s 'http://127.0.0.1:3030/'
     "GET /torrents/{id_or_infohash}/playlist": "Playlist for supported players",
     "GET /torrents/{id_or_infohash}/stats/v1": "Torrent stats",
     "GET /torrents/{id_or_infohash}/stream/{file_idx}": "Stream a file. Accepts Range header to seek.",
+    "GET /torrents/{id_or_infohash}/web_seeds": "The BEP 19 web seeds of the torrent: {\"web_seeds\": [\"http://...\"]}",
+    "DELETE /torrents/{id_or_infohash}/web_seeds": "Remove a web seed, which stops being used at once and does not come back after a restart. JSON body {\"url\": \"http://...\"}. 200 {\"removed\": bool, \"web_seeds\": [...]} (removed is false if it was not there), 400 if the URL is not a web seed",
     "POST /rust_log": "Set RUST_LOG to this post launch (for debugging)",
     "POST /torrents": "Add a torrent here. magnet: or http:// or a local file.",
     "POST /torrents/create": "Create a torrent and start seeding. Body should be a local folder",
@@ -194,6 +196,7 @@ curl -s 'http://127.0.0.1:3030/'
     "POST /torrents/{id_or_infohash}/forget": "Forget about the torrent, keep the files",
     "POST /torrents/{id_or_infohash}/pause": "Pause torrent",
     "POST /torrents/{id_or_infohash}/start": "Resume torrent",
+    "POST /torrents/{id_or_infohash}/web_seeds": "Add a web seed, used at once if the torrent is live. JSON body {\"url\": \"http://...\"}. 200 {\"added\": bool, \"web_seeds\": [...]} (added is false if it was there), 400 if the URL is not a web seed, 409 if the torrent has 32 already",
     "POST /torrents/{id_or_infohash}/update_only_files": "Change the selection of files to download. You need to POST json of the following form {\"only_files\": [0, 1, 2]}"
   },
   "server": "rqbit",

@@ -148,6 +148,8 @@ struct State {
     trickle_gate: Arc<Semaphore>,
     /// How many steps of such answers were written.
     trickled: watch::Sender<usize>,
+    /// How many clients closed their connection while their request was held.
+    gone: watch::Sender<usize>,
 }
 
 pub struct WebSeedServer {
@@ -156,6 +158,7 @@ pub struct WebSeedServer {
     arrived: watch::Receiver<usize>,
     answered: watch::Receiver<usize>,
     trickled: watch::Receiver<usize>,
+    gone: watch::Receiver<usize>,
     task: JoinHandle<()>,
 }
 
@@ -175,6 +178,7 @@ impl WebSeedServer {
         let (arrived, arrived_rx) = watch::channel(0);
         let (answered, answered_rx) = watch::channel(0);
         let (trickled, trickled_rx) = watch::channel(0);
+        let (gone, gone_rx) = watch::channel(0);
         let state = Arc::new(Mutex::new(State {
             files,
             requests: Vec::new(),
@@ -185,6 +189,7 @@ impl WebSeedServer {
             answered,
             trickle_gate: Arc::new(Semaphore::new(0)),
             trickled,
+            gone,
         }));
         let listener = TcpListener::bind(SocketAddr::new(address, 0)).await?;
         let address = listener.local_addr()?;
@@ -200,6 +205,7 @@ impl WebSeedServer {
             arrived: arrived_rx,
             answered: answered_rx,
             trickled: trickled_rx,
+            gone: gone_rx,
             task,
         });
     }
@@ -320,6 +326,18 @@ impl WebSeedServer {
         return Ok(());
     }
 
+    /// Waits until at least `count` clients have closed their connection while the server held
+    /// their request ([`Self::hold_responses`]): the server saw the client give up. Deterministic:
+    /// it wakes when the server's connection task reads the end of the stream.
+    pub async fn wait_for_disconnects(&self, count: usize) -> Result<()> {
+        self.gone
+            .clone()
+            .wait_for(|gone| *gone >= count)
+            .await
+            .context("the server stopped")?;
+        return Ok(());
+    }
+
     /// Lets `steps` more steps of answers with [`WebSeedFault::Trickle`] through: each step is
     /// written when a permit is there for it, to whichever answer is waiting first. Without
     /// permits such an answer sends its head and then nothing.
@@ -425,6 +443,17 @@ struct Reply {
     close: bool,
 }
 
+/// Resolves when the client has closed its end of the connection (`true`), or, if it sends
+/// something while its request waits (a pipelined request, which no client of these tests
+/// makes), at once with `false`. Nothing is consumed from the stream.
+async fn peer_closed(stream: &TcpStream) -> bool {
+    let mut byte = [0u8; 1];
+    return match stream.peek(&mut byte).await {
+        Ok(0) | Err(_) => true,
+        Ok(_) => false,
+    };
+}
+
 async fn serve_connection(mut stream: TcpStream, connection: u64, state: Arc<Mutex<State>>) {
     let mut buffered = Vec::new();
     loop {
@@ -447,8 +476,22 @@ async fn serve_connection(mut stream: TcpStream, connection: u64, state: Arc<Mut
             (index, reply, flag)
         };
         if let Some(mut flag) = flag {
-            // A dropped hold releases too.
-            let _ = flag.wait_for(|held| !*held).await;
+            // A dropped hold releases too. A client that gives up meanwhile is noted, and the
+            // request is still answered when the hold ends, as before.
+            let mut watching = true;
+            loop {
+                tokio::select! {
+                    _ = flag.wait_for(|held| !*held) => break,
+                    closed = peer_closed(&stream), if watching => {
+                        watching = false;
+                        if closed {
+                            let state = state.lock().unwrap();
+                            let gone = state.gone.borrow().saturating_add(1);
+                            state.gone.send_replace(gone);
+                        }
+                    }
+                }
+            }
         }
         let sent = write_reply(&mut stream, &reply, &state).await;
         let write_failed = sent.is_err();

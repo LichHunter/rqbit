@@ -184,29 +184,6 @@ impl JsonSessionPersistenceStore {
             bail!("storages other than FilesystemStorageFactory are not supported");
         }
 
-        let st = SerializedTorrent {
-            trackers: torrent
-                .shared()
-                .trackers
-                .iter()
-                .map(|u| u.to_string())
-                .collect(),
-            web_seeds: torrent
-                .shared()
-                .web_seeds
-                .iter()
-                .map(|u| u.to_string())
-                .collect(),
-            info_hash: torrent.info_hash(),
-            info_hash_v2: torrent.info_hashes().v2(),
-            // we don't serialize this here, but to a file instead.
-            torrent_bytes: Default::default(),
-            only_files: torrent.only_files().clone(),
-            is_paused: torrent.is_paused(),
-            output_folder: torrent.shared().options.output_folder.clone(),
-            torrent_file_problem: None,
-        };
-
         let torrent_bytes = torrent
             .metadata
             .load()
@@ -223,7 +200,40 @@ impl JsonSessionPersistenceStore {
             }
         }
 
-        self.db_content.write().await.torrents.insert(id, st);
+        // The entry is made with the lock held: of two writes of the same torrent, the one that
+        // takes the lock last has seen the state that is newest (a web seed that was added
+        // meanwhile is not written over with the list from before).
+        {
+            let mut db = self.db_content.write().await;
+            let st = SerializedTorrent {
+                trackers: torrent
+                    .shared()
+                    .trackers
+                    .iter()
+                    .map(|u| u.to_string())
+                    .collect(),
+                web_seeds: torrent
+                    .shared()
+                    .web_seeds
+                    .urls()
+                    .iter()
+                    .map(|u| u.to_string())
+                    .collect(),
+                // The whole list: what the user removed must not come back from the `.torrent`
+                // file or the magnet link. (A torrent that could not be restored has no list
+                // of its own: it has none, and must not hide what the file lists.)
+                web_seeds_exclusive: torrent.metadata.load().is_some(),
+                info_hash: torrent.info_hash(),
+                info_hash_v2: torrent.info_hashes().v2(),
+                // we don't serialize this here, but to a file instead.
+                torrent_bytes: Default::default(),
+                only_files: torrent.only_files().clone(),
+                is_paused: torrent.is_paused(),
+                output_folder: torrent.shared().options.output_folder.clone(),
+                torrent_file_problem: None,
+            };
+            db.torrents.insert(id, st);
+        }
         self.flush().await?;
 
         Ok(())
@@ -376,6 +386,15 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
         id: TorrentId,
         torrent: &ManagedTorrentHandle,
     ) -> anyhow::Result<()> {
+        self.update_db(id, torrent, false).await
+    }
+
+    async fn update_web_seeds(
+        &self,
+        id: TorrentId,
+        torrent: &ManagedTorrentHandle,
+    ) -> anyhow::Result<()> {
+        // The file has one entry per torrent, written whole.
         self.update_db(id, torrent, false).await
     }
 }

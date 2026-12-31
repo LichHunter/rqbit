@@ -158,19 +158,9 @@ impl TorrentStateLive {
             self.clone().task_upload_scheduler(ratelimit_upload_rx),
         );
 
-        let seeds = self
-            .shared
-            .web_seeds
-            .iter()
-            .zip(&self.shared.web_seed_status);
-        for (index, (url, status)) in seeds.enumerate() {
-            self.spawn(
-                debug_span!(parent: self.shared.span.clone(), "web_seed", %url),
-                format!("[{}]web_seed {url}", self.shared.id),
-                self.clone()
-                    .task_web_seed(url.clone(), index, status.clone()),
-            );
-        }
+        // The torrent is being started with its state locked for writing: no web seed is added
+        // or removed meanwhile (see `torrent_state::web_seeds`).
+        self.shared.web_seeds.start_workers(self);
 
         if self.shared.options.choke.enabled() {
             self.spawn(
