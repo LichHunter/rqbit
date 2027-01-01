@@ -436,6 +436,42 @@ async fn enabled_libtorrent_retries_without_mse_when_the_mse_attempt_is_closed()
     return Ok(());
 }
 
+/// The same when the peer answers the MSE attempt with a refusal of what libtorrent offered
+/// (the peer allows plain data only, libtorrent offers RC4 alone): libtorrent, enabled, dials
+/// again without MSE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enabled_libtorrent_retries_without_mse_when_the_offer_is_refused() -> Result<()> {
+    let setup = Setup::new(TorrentVersion::V1).await?;
+    let dialed = libtorrent_dials(
+        &setup,
+        PeerTransport::Tcp,
+        Libtorrent {
+            encryption: Some(OracleEncryption::Enabled),
+            level: Some(OracleLevel::Rc4),
+            prefer_rc4: false,
+        }
+        .options(),
+        listen(Some(takes(EncryptionLevel::Plaintext, false)), &setup.ids),
+        2,
+    )
+    .await?;
+    let (first, second) = (&dialed.seen[0], &dialed.seen[1]);
+    let context = || format!("{:#?} {:#?}", dialed.seen, dialed.report);
+    ensure!(
+        first.failure() == Some(&MseFailure::NoCommonCrypto { offered: RC4 }),
+        "{}",
+        context()
+    );
+    ensure!(
+        second.plain_start && second.mse.is_none() && second.handshake.is_some(),
+        "{}",
+        context()
+    );
+    ensure!(dialed.report.mse_dials() == 1, "{}", context());
+    ensure!(dialed.report.ready_connections() == 1, "{}", context());
+    return Ok(());
+}
+
 /// What follows libtorrent's handshake when it dials with MSE (forced, RC4): the handshake is the
 /// start of the decrypted stream, plain (`\x13BitTorrent protocol`), and the next thing is its
 /// extension handshake (message id 20), since the test peer's handshake announces the extension
