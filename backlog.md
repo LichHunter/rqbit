@@ -141,7 +141,7 @@
     > Separate finding, 2026-12-30: the probe-then-bind helper (f7935308) was itself racy. Tracing the interop suite under strace showed fork copying the probe fd into a child that had not exec'd yet, so the closed probe's port stayed bound for milliseconds and the rebind failed with EADDRINUSE. The helper was removed in b006c192. If this test fails with "error binding: Address already in use", that is a different cause from the shared-port one.
     > 
     > Follow-up: the vendored copy in vendor/librqbit-dualstack-sockets should be dropped once upstream (ikatson/librqbit-dualstack-sockets) makes the same change; an upstream issue or PR has not been opened.
-  - [ ] [P3] MSE/PE (protocol encryption) is not implemented *(tags: feature mse, priority: P3, id: i-mcol5sl3, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+  - [x] [P3] MSE/PE (protocol encryption) is not implemented *(tags: feature mse, priority: P3, progress: 100, id: i-mcol5sl3, created: 2026-12-30T17:12:05Z, updated: 2027-01-01T01:21:27Z)*
     > No Message Stream Encryption for v1 or v2; libtorrent falls back to plaintext with it. Work: DH key exchange, RC4 stream on TCP and uTP, required/preferred/off policy, matching incoming SKEY hashes against every 20-byte protocol id of a hybrid. Not a BEP; mainly useful against ISP throttling.
   - [x] [P2] Restore silently drops a torrent whose .torrent is empty and which has no peer source *(tags: persistence bug, priority: P2, progress: 100, id: i-3055mva3, created: 2026-12-31T10:10:39Z, updated: 2026-12-31T11:46:28Z)*
     > Fixed in 6fd373ea. Any persisted torrent that cannot be added back is now listed (same id and info hash) in the error state with the reason: the file problem (empty, unreadable) plus why the magnet fallback failed, or the decode error for a corrupt file. It has no metadata and nothing is persisted for it, so the stored entry stays: a repaired file restores the torrent at the next start, and deleting it removes the entry and its files. Starting it says why it cannot; delete skips files it cannot know. One unreadable entry no longer aborts the whole restore.
@@ -193,6 +193,14 @@
     > The Windows rewrite rules (`librqbit_core::path_safety`) are tested through a platform flag, never on Windows. Not handled: component length and MAX_PATH. A v2 symlink target is not remapped after `make_unique` renamed a path (predates the web seed work). A UTF-8 BOM in a name is kept.
   - [ ] [P3] Address policy: proxies that resolve names, tracker peer hosts, no CLI for runtime web seeds *(tags: bep19 security, priority: P3, id: i-g137laf8, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T22:57:03Z)*
     > A proxy that resolves names itself (`socks5h`, an HTTP proxy from the environment) cannot be pinned to the address that was judged; rqbit's own proxy option accepts `socks5://` only. Host names in a tracker's response are not filtered (at most 50 are used). There is no CLI subcommand to add or remove a web seed of a running torrent (the API has it). Failed-restore torrents answer `NotResolved` to add/remove; a failed persist of the web seed list only warns.
+  - [ ] [P2] MSE: a hybrid torrent dialed over MSE stays a v1 connection to libtorrent *(tags: mse bep52 interop, priority: P2, id: i-ttd9hcfw, created: 2027-01-01T01:21:27Z, updated: 2027-01-01T01:21:27Z)*
+    > libtorrent 2.1.2 answers a plain hybrid dial (v1 hash + v2 bit) with the truncated v2 hash (upgrade) but answers the same dial inside MSE with the v1 hash: no hash requests, no piece layers, v2_verified false. Pinned by `hybrid_over_mse_is_not_upgraded_by_libtorrent`. Options: dial hybrids over MSE with the v2 id (libtorrent accepts it as SKEY and handshake id), at the cost that a client that knows only the v1 id of a hybrid refuses the MSE attempt (then plain fallback, two connects). Decide with measurements against other clients.
+  - [ ] [P3] MSE: no memory of peers that do not speak it; DH cost and RC4 read path unmeasured *(tags: mse perf, priority: P3, id: i-s60akqsx, created: 2027-01-01T01:21:27Z, updated: 2027-01-01T01:21:27Z)*
+    > - A peer that does not speak MSE costs two connections on every dial, and a peer that ignores the key exchange costs the MSE timeout (5 s) first. libtorrent keeps no memory either; a per-peer "no MSE" memory is possible.
+    > - The handshake is a 768-bit modular exponentiation (about 1 ms, not constant time) on the async task: measure under load, spawn_blocking only if needed.
+    > - The listener's lookup iterates every torrent's protocol ids per MSE handshake.
+    > - MseReader loses vectored reads on the RC4/prefix path: measure before changing.
+    > - uTP/SOCKS refused-attempt cases of the libtorrent table are not run (no deterministic end-of-attempt signal on uTP).
 - [x] [P2] Pay down the clippy clarity baseline *(tags: lint refactor, priority: P2, progress: 100, id: i-rpxzn1dd, created: 2026-12-30T17:19:55Z, updated: 2026-12-30T19:45:02Z)*
   > Done. All 27 `#[expect(clippy::too_many_lines)]` and 11 `#![expect(clippy::excessive_nesting)]` baselines are removed; `rg 'expect\(clippy::(too_many_lines|excessive_nesting)\)' crates` finds nothing. The five largest files were split into modules: `torrent_state/live/mod.rs` (3816 to 599 lines), `session.rs` (2867 to 302), `create_torrent_file.rs` (1987 to 162), `tracker_comms/src/client.rs` (1884 to 164) and `peer_connection.rs` (1821 to 240).
   > 
@@ -232,6 +240,9 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2027-01-01T01:21:27.770Z | i-s60akqsx | item_created | MSE: no memory of peers that do not speak it; DH cost and RC4 read path unmeasured |
+| 2027-01-01T01:21:27.703Z | i-ttd9hcfw | item_created | MSE: a hybrid torrent dialed over MSE stays a v1 connection to libtorrent |
+| 2027-01-01T01:21:27.672Z | i-mcol5sl3 | status_changed | open → done |
 | 2026-12-31T23:08:10.838Z | i-9e75s0ya | item_edited | body |
 | 2026-12-31T22:57:03.513Z | i-g137laf8 | item_created | Address policy: proxies that resolve names, tracker peer hosts, no CLI for runtime web seeds |
 | 2026-12-31T22:57:03.447Z | i-m0q1h2f0 | item_created | File names from torrents: Windows is untested, and two gaps |
@@ -373,4 +384,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2026-12-31T23:08:10Z | checksum: sha256:a1d0d64f072f71bc3816bea6b4594e34ca6ca6be32d7aeff09a97ba18dbb7df6 | entries: 80 | history: 138 -->
+<!-- saved: 2027-01-01T01:21:27Z | checksum: sha256:58db67314f3ad0776f0f4510939d40eed4e6e7c5f1ad9ae5a7dad8fc82c3c707 | entries: 82 | history: 141 -->
