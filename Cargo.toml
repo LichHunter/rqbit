@@ -10,6 +10,7 @@ members = [
     "crates/sha1w",
     "crates/librqbit_core",
     "crates/librqbit_lsd",
+    "crates/librqbit_mse",
     "crates/peer_binary_protocol",
     "crates/dht",
     "crates/upnp",
@@ -26,6 +27,7 @@ default-members = [
     "crates/bencode",
     "crates/sha1w",
     "crates/librqbit_core",
+    "crates/librqbit_mse",
     "crates/peer_binary_protocol",
     "crates/dht",
     "crates/upnp",
@@ -77,6 +79,7 @@ clone_to_owned = { path = "crates/clone_to_owned", package = "librqbit-clone-to-
 librqbit-core = { path = "crates/librqbit_core", version = "9.0.0-rc.0", default-features = false }
 dht = { path = "crates/dht", package = "librqbit-dht", version = "9.0.0-rc.0", default-features = false }
 librqbit-lsd = { path = "crates/librqbit_lsd", version = "9.0.0-rc.0", default-features = false }
+mse = { path = "crates/librqbit_mse", package = "librqbit-mse", version = "9.0.0-rc.0", default-features = false }
 peer_binary_protocol = { path = "crates/peer_binary_protocol", package = "librqbit-peer-protocol", version = "9.0.0-rc.0", default-features = false }
 sha1w = { path = "crates/sha1w", package = "librqbit-sha1-wrapper", version = "9.0.0-rc.0", default-features = false }
 tracker_comms = { path = "crates/tracker_comms", package = "librqbit-tracker-comms", version = "9.0.0-rc.0", default-features = false }
@@ -137,6 +140,7 @@ metrics-exporter-prometheus = { version = "0.17", default-features = false }
 mime_guess = { version = "2", default-features = false }
 network-interface = "2"
 nix = "0.30"
+num-bigint = "0.4"
 notify = "8"
 openssl = "0.10"
 parking_lot = "0.12"
