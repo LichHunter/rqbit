@@ -555,6 +555,13 @@ async fn run_case_inner(row: &Row, roles: Roles, transport: PeerTransport) -> Re
             completed(&handle).await?;
         }
         verify_dataset(&download_root, None)?;
+        // The oracle's account of the connection comes on its message stream, and is only read
+        // from it here: the transfer being done says nothing about whether it has arrived.
+        oracle
+            .wait_report("a completed handshake", |report| {
+                report.ready_connections() >= 1
+            })
+            .await?;
         check_connected(
             &expected,
             roles,
@@ -733,8 +740,15 @@ fn check_libtorrent_view(
             "libtorrent dialed {} MSE connections, {mse_attempts} expected",
             report.mse_dials()
         );
+        // libtorrent logs its offer when it sends it, and that is after the peer's half of the
+        // key exchange: a peer that refuses MSE at once (`Disabled`) never gets an offer.
+        let offers_made = if rqbit.policy == EncryptionPolicy::Disabled {
+            0
+        } else {
+            mse_attempts
+        };
         ensure!(
-            report.offered_by_libtorrent() == vec![libtorrent.level.bits(); mse_attempts],
+            report.offered_by_libtorrent() == vec![libtorrent.level.bits(); offers_made],
             "libtorrent offered {:?}",
             report.offered_by_libtorrent()
         );
