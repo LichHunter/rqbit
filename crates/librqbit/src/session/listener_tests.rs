@@ -66,6 +66,14 @@ struct ListenerHarness {
 
 impl ListenerHarness {
     async fn new(limit: usize, read_timeout: Duration) -> Result<Self> {
+        return Self::with_encryption(limit, read_timeout, None).await;
+    }
+
+    async fn with_encryption(
+        limit: usize,
+        read_timeout: Duration,
+        encryption: Option<mse::EncryptionOptions>,
+    ) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let session = Session::new_with_opts(
             directory.path().to_owned(),
@@ -77,6 +85,7 @@ impl ListenerHarness {
                 connect: Some(ConnectionOptions {
                     peer_opts: Some(PeerConnectionOptions {
                         read_write_timeout: Some(read_timeout),
+                        encryption,
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -205,7 +214,18 @@ async fn failed_handshake_does_not_stall_other_eof_checks_or_session_drop() -> R
 
 #[tokio::test]
 async fn malformed_handshake_does_not_stall_other_eof_checks() -> Result<()> {
-    let harness = ListenerHarness::new(256, Duration::from_secs(30)).await?;
+    // Encryption is disabled here: with it enabled, 68 zero bytes are the start of an MSE
+    // handshake (a key is 96 bytes) and the peer is waited for until the MSE timeout. What is
+    // tested is that a plain handshake that is wrong is refused at once.
+    let harness = ListenerHarness::with_encryption(
+        256,
+        Duration::from_secs(30),
+        Some(mse::EncryptionOptions {
+            policy: mse::EncryptionPolicy::Disabled,
+            ..Default::default()
+        }),
+    )
+    .await?;
     let mut peers = harness.pending_peers(3).await?;
     timeout(DEADLINE, peers[0].write_all(&[0; 68]))
         .await
