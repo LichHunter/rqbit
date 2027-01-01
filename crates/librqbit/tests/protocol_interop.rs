@@ -5,6 +5,8 @@ mod bep52;
 mod common;
 #[path = "protocol_interop/mse_libtorrent.rs"]
 mod mse_libtorrent;
+#[path = "protocol_interop/raw_tap.rs"]
+mod raw_tap;
 #[path = "protocol_interop/utp_proxy.rs"]
 mod utp_proxy;
 #[path = "protocol_interop/web_seeds.rs"]

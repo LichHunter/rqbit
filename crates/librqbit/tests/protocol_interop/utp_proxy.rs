@@ -19,7 +19,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use tokio::{net::UdpSocket, task::JoinHandle};
 
-use super::{RecordedDirection, RecordedWire, WireSource};
+use super::{RecordedDirection, RecordedWire, WireSource, raw_tap::RawLink};
 
 const ST_DATA: u8 = 0;
 const ST_FIN: u8 = 1;
@@ -94,6 +94,32 @@ impl UtpProxy {
 
     /// One [`RecordedWire`] per uTP connection that carried data, in order of its link id.
     pub fn links(&self) -> Result<Vec<RecordedWire>> {
+        let mut links: BTreeMap<u16, RecordedWire> = BTreeMap::new();
+        for (link, source, stream) in self.streams()? {
+            let direction = parse_direction(&stream)
+                .with_context(|| format!("uTP link {link}, sent by {source:?}"))?;
+            *links.entry(link).or_default().direction(source) = direction;
+        }
+        return Ok(links.into_values().collect());
+    }
+
+    /// One [`RawLink`] per uTP connection that carried data, in order of its link id: the bytes
+    /// of each direction, as the stream they were, and not looked at (so that it works for
+    /// a connection that is not a plain BitTorrent one).
+    pub fn raw_links(&self) -> Result<Vec<RawLink>> {
+        let mut links: BTreeMap<u16, RawLink> = BTreeMap::new();
+        for (link, source, stream) in self.streams()? {
+            let raw = links.entry(link).or_default();
+            match source {
+                WireSource::Rqbit => raw.rqbit = stream,
+                WireSource::Oracle => raw.oracle = stream,
+            }
+        }
+        return Ok(links.into_values().collect());
+    }
+
+    /// The stream of each direction of each link that carried data: (link id, who sent it, bytes).
+    fn streams(&self) -> Result<Vec<(u16, WireSource, Vec<u8>)>> {
         let captured = self.captured.lock().unwrap();
         // (link id, from the dialler) -> data by sequence number.
         let mut streams: BTreeMap<(u16, bool), HashMap<u16, Vec<u8>>> = BTreeMap::new();
@@ -114,20 +140,18 @@ impl UtpProxy {
                 .or_default()
                 .insert(header.sequence, header.payload.to_vec());
         }
-        let mut links: BTreeMap<u16, RecordedWire> = BTreeMap::new();
+        let mut reassembled = Vec::new();
         for ((link, from_dialler), chunks) in streams {
             let stream = reassemble(&chunks)
-                .with_context(|| format!("uTP link {link}, from the dialler: {from_dialler}"))?;
-            let direction = parse_direction(&stream)
                 .with_context(|| format!("uTP link {link}, from the dialler: {from_dialler}"))?;
             // The dialler is the side `client` names: rqbit for `WireSource::Rqbit`.
             let source = match (self.client, from_dialler) {
                 (WireSource::Rqbit, true) | (WireSource::Oracle, false) => WireSource::Rqbit,
                 (WireSource::Rqbit, false) | (WireSource::Oracle, true) => WireSource::Oracle,
             };
-            *links.entry(link).or_default().direction(source) = direction;
+            reassembled.push((link, source, stream));
         }
-        return Ok(links.into_values().collect());
+        return Ok(reassembled);
     }
 }
 
