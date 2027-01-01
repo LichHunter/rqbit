@@ -85,6 +85,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         Ok(len)
     }
 
+    fn on_encryption_negotiated(&self, encryption: crate::PeerEncryption) {
+        self.lock_flow_control("encryption").encryption = encryption;
+    }
+
     fn on_protocol_negotiated(&self, protocol_v2: bool) {
         self.lock_flow_control("protocol version").protocol_v2 = protocol_v2;
     }
@@ -95,13 +99,13 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         // connection's protocol version.
         let peer_v2_bit = handshake.supports_v2();
         let upload_only = self.state.is_finished_and_no_active_streams();
-        let protocol_v2 = {
+        let (protocol_v2, encryption) = {
             let mut flow = self.lock_flow_control("handshake capabilities");
             flow.fast = fast;
             flow.supports_extended = handshake.supports_extended();
             flow.negotiate_dht(false);
             flow.last_upload_only = Some(upload_only);
-            flow.protocol_v2
+            (flow.protocol_v2, flow.encryption)
         };
         let remote_id = handshake.peer_id;
         self.state.set_peer_live(self.addr, handshake, ckind);
@@ -140,6 +144,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 live.fast = fast;
                 live.supports_v2 = Some(peer_v2_bit);
                 live.protocol_v2 = Some(protocol_v2);
+                live.encryption = Some(encryption);
                 live.choke.allowed_fast_sent = allowed_fast;
                 live.choke.pending_uploads = Some(pending_uploads);
                 if unchoked_from_start {

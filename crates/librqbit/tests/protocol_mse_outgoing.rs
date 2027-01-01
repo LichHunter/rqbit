@@ -12,7 +12,8 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, CreateTorrentOptions,
+    PeerEncryption, Session, SessionOptions, create_torrent, spawn_utils::BlockingSpawner,
 };
 use librqbit_core::hash_id::Id20;
 use librqbit_protocol_test_support::peer::{handshake, wire_message};
@@ -83,7 +84,13 @@ impl Drop for MetadataPeer {
     }
 }
 
-async fn serve(stream: TcpStream, id: Id20, info: Vec<u8>, mse: bool) -> Result<()> {
+type Reader = Box<dyn AsyncRead + Unpin + Send>;
+type Writer = Box<dyn AsyncWrite + Unpin + Send>;
+
+/// Take a connection of a dialer: the halves, with the dialer's handshake read and checked. `mse`
+/// is a peer that speaks MSE (and only that, it takes a plain handshake for an error), otherwise
+/// a plain peer that closes a connection that starts with anything else than the handshake.
+async fn open(stream: TcpStream, id: Id20, mse: bool) -> Result<(Reader, Writer)> {
     let (mut reader, mut writer) = stream.into_split();
     let mut head = [0u8; 20];
     reader.read_exact(&mut head).await?;
@@ -91,7 +98,7 @@ async fn serve(stream: TcpStream, id: Id20, info: Vec<u8>, mse: bool) -> Result<
         ensure!(!mse, "a plain handshake");
         let mut rest = [0u8; 48];
         reader.read_exact(&mut rest).await?;
-        return serve_metadata(reader, writer, id, info).await;
+        return Ok((Box::new(reader), Box::new(writer)));
     }
     // Not a handshake: a peer that speaks plain only ends it here.
     ensure!(mse, "not a plain handshake");
@@ -109,6 +116,11 @@ async fn serve(stream: TcpStream, id: Id20, info: Vec<u8>, mse: bool) -> Result<
     let mut theirs = [0u8; 68];
     reader.read_exact(&mut theirs).await?;
     ensure!(theirs[28..48] == id.0, "dialed for another torrent");
+    return Ok((Box::new(reader), Box::new(writer)));
+}
+
+async fn serve(stream: TcpStream, id: Id20, info: Vec<u8>, mse: bool) -> Result<()> {
+    let (reader, writer) = open(stream, id, mse).await?;
     return serve_metadata(reader, writer, id, info).await;
 }
 
@@ -269,5 +281,179 @@ async fn disabled_sessions_fetch_from_a_plain_peer_without_any_mse_attempt() -> 
         ) == (0, 0, 0)
     );
     session.stop().await;
+    return Ok(());
+}
+
+/// A seeder of the torrent `id` that has every piece and unchokes, and holds each connection open
+/// until it is dropped. It says when a dialer sends `interested`: a downloader does that after
+/// it has processed the seeder's handshake and bitfield, so from then on the downloader's stats
+/// know how the connection is protected.
+struct HoldingSeeder {
+    address: SocketAddr,
+    interested: tokio::sync::mpsc::UnboundedReceiver<()>,
+    task: JoinHandle<()>,
+}
+
+const ID_INTERESTED: u8 = 2;
+const ID_BITFIELD: u8 = 5;
+const ID_UNCHOKE: u8 = 1;
+
+impl HoldingSeeder {
+    async fn start(id: Id20, pieces: usize, mse: bool) -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let address = listener.local_addr()?;
+        let (interested_tx, interested) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let interested_tx = interested_tx.clone();
+                tokio::spawn(async move {
+                    // A connection that fails is a dialer the seeder did not like (an MSE
+                    // attempt of a plain seeder): the test reads what became of it from the
+                    // downloader.
+                    let _ = hold(stream, id, pieces, mse, interested_tx).await;
+                });
+            }
+        });
+        return Ok(Self {
+            address,
+            interested,
+            task,
+        });
+    }
+
+    /// A dialer has sent `interested` (once per call).
+    async fn interested(&mut self) -> Result<()> {
+        timeout(DEADLINE, self.interested.recv())
+            .await
+            .context("the downloader never said it was interested")?
+            .context("the seeder stopped")?;
+        return Ok(());
+    }
+}
+
+impl Drop for HoldingSeeder {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn hold(
+    stream: TcpStream,
+    id: Id20,
+    pieces: usize,
+    mse: bool,
+    interested: tokio::sync::mpsc::UnboundedSender<()>,
+) -> Result<()> {
+    let (mut reader, mut writer) = open(stream, id, mse).await?;
+    writer
+        .write_all(&handshake(id.0, [0x42; 20], [0; 8]))
+        .await?;
+    let mut bitfield = vec![0u8; pieces.div_ceil(8)];
+    for piece in 0..pieces {
+        bitfield[piece / 8] |= 0x80 >> (piece % 8);
+    }
+    writer
+        .write_all(&wire_message(ID_BITFIELD, &bitfield))
+        .await?;
+    writer.write_all(&wire_message(ID_UNCHOKE, &[])).await?;
+    loop {
+        let mut length = [0u8; 4];
+        reader.read_exact(&mut length).await?;
+        let mut frame = vec![0u8; u32::from_be_bytes(length) as usize];
+        reader.read_exact(&mut frame).await?;
+        if frame.first() == Some(&ID_INTERESTED) {
+            let _ = interested.send(());
+        }
+    }
+}
+
+/// How a downloader with `encryption` says it protects its connection to a seeder that speaks
+/// MSE (`mse`) or does not, read from its per-peer stats once the seeder has the downloader's
+/// `interested` and is holding the connection.
+async fn downloader_reports(
+    encryption: Option<mse::EncryptionOptions>,
+    mse: bool,
+) -> Result<Option<PeerEncryption>> {
+    let seed_root = TempDir::new()?;
+    let download_root = TempDir::new()?;
+    const PIECE: u32 = 16384;
+    let path = seed_root.path().join("held.bin");
+    std::fs::write(&path, vec![7u8; 3 * PIECE as usize - 5])?;
+    let created = create_torrent(
+        &path,
+        CreateTorrentOptions {
+            name: Some("held.bin"),
+            piece_length: Some(PIECE),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await?;
+    let mut seeder = HoldingSeeder::start(created.info_hash(), 3, mse).await?;
+    let session = session(download_root.path(), encryption).await?;
+    let handle = timeout(
+        DEADLINE,
+        session.add_torrent(
+            AddTorrent::from_bytes(created.as_bytes()?.to_vec()),
+            Some(AddTorrentOptions {
+                disable_trackers: true,
+                initial_peers: Some(vec![seeder.address]),
+                ..Default::default()
+            }),
+        ),
+    )
+    .await
+    .context("adding the torrent timed out")??
+    .into_handle()
+    .context("the downloader has no handle")?;
+    seeder.interested().await?;
+    let snapshot = handle
+        .live()
+        .context("the torrent is not live")?
+        .per_peer_stats_snapshot(Default::default());
+    let peer = snapshot
+        .peers
+        .get(&seeder.address.to_string())
+        .with_context(|| format!("no peer {}: {:?}", seeder.address, snapshot.peers.keys()))?;
+    let reported = peer.encryption;
+    session.stop().await;
+    return Ok(reported);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stats_of_a_peer_dialed_with_mse_say_rc4() -> Result<()> {
+    ensure!(downloader_reports(None, true).await? == Some(PeerEncryption::Rc4));
+    return Ok(());
+}
+
+/// The seeder picks what the downloader offered, and a downloader that offers plain data only
+/// is given it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stats_of_a_peer_dialed_with_an_offer_of_plain_data_say_plaintext() -> Result<()> {
+    let offer = mse::EncryptionOptions {
+        level: mse::EncryptionLevel::Plaintext,
+        ..Default::default()
+    };
+    ensure!(downloader_reports(Some(offer), true).await? == Some(PeerEncryption::Plaintext));
+    return Ok(());
+}
+
+/// A plain seeder closes the MSE attempt, and the plain connection it gets after that is `none`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stats_of_a_peer_that_needed_the_plain_fallback_say_none() -> Result<()> {
+    ensure!(downloader_reports(None, false).await? == Some(PeerEncryption::None));
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stats_of_a_peer_dialed_with_encryption_disabled_say_none() -> Result<()> {
+    let disabled = mse::EncryptionOptions {
+        policy: mse::EncryptionPolicy::Disabled,
+        ..Default::default()
+    };
+    ensure!(downloader_reports(Some(disabled), false).await? == Some(PeerEncryption::None));
     return Ok(());
 }

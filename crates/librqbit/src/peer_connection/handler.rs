@@ -32,11 +32,10 @@ pub trait PeerConnectionHandler {
     /// dialed peer: when the first connection succeeds, even if a second one is made afterwards
     /// to retry without (or with) encryption.
     fn on_connected(&self, _connection_time: Duration) {}
-    /// How a dialed connection is protected: called once, with the peer's handshake accepted and
-    /// right before [`Self::on_protocol_negotiated`]. `PeerEncryption::None` is a plain
-    /// connection (policy `Disabled`, or the fallback after a failed MSE attempt). Only
-    /// `manage_peer_outgoing` calls it; what an incoming connection has is known to whoever
-    /// accepted it.
+    /// How the connection is protected: called once, with the peer's handshake accepted and
+    /// right before [`Self::on_protocol_negotiated`], for dialed and incoming connections alike.
+    /// `PeerEncryption::None` is a plain connection (policy `Disabled`, a peer that did not
+    /// start MSE, or the fallback after a failed MSE attempt).
     fn on_encryption_negotiated(&self, _encryption: PeerEncryption) {}
     /// Whether we are currently waiting for the peer to send us data (e.g. we have
     /// outstanding requests to it). While true, a silent peer is dropped after

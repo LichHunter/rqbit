@@ -326,6 +326,10 @@ pub(crate) struct LivePeerState {
     /// handshake has been processed, as `supports_v2`.
     pub protocol_v2: Option<bool>,
 
+    /// How the connection is protected (message stream encryption). `None` until the handshake
+    /// has been processed, as `supports_v2`.
+    pub encryption: Option<crate::PeerEncryption>,
+
     /// Our choking state towards this peer.
     pub choke: Box<UploadChoke>,
 }
@@ -380,6 +384,7 @@ impl LivePeerState {
             upload_only: false,
             supports_v2: None,
             protocol_v2: None,
+            encryption: None,
             choke: Box::new(UploadChoke {
                 slot: None,
                 last_unchoked_seq: 0,
@@ -848,6 +853,44 @@ mod v2_flags_tests {
         peer.destroy(&peers);
     }
 
+    /// A live peer exists a moment before its handshake is processed: until then it makes no
+    /// claim about its encryption (`none` would say the connection is plain), and the JSON of the
+    /// stats has no field; after, it says what the connection has.
+    #[test]
+    fn no_encryption_claim_until_the_handshake_is_processed() {
+        use crate::PeerEncryption;
+        let peers = peers();
+        let (sender, _receiver) = unbounded_channel();
+        let addr: SocketAddr = "127.0.0.1:6883".parse().unwrap();
+        let mut peer = Peer::new_live_for_incoming_connection(
+            addr,
+            Id20::new([3; 20]),
+            sender,
+            &peers,
+            ConnectionKind::Tcp,
+        );
+        let stats = PeerStats::from(&peer);
+        assert_eq!(stats.encryption, None);
+        assert!(
+            serde_json::to_value(&stats)
+                .unwrap()
+                .get("encryption")
+                .is_none()
+        );
+
+        for (encryption, json) in [
+            (PeerEncryption::None, "none"),
+            (PeerEncryption::Plaintext, "plaintext"),
+            (PeerEncryption::Rc4, "rc4"),
+        ] {
+            peer.get_live_mut().unwrap().encryption = Some(encryption);
+            let stats = PeerStats::from(&peer);
+            assert_eq!(stats.encryption, Some(encryption));
+            assert_eq!(serde_json::to_value(&stats).unwrap()["encryption"], json);
+        }
+        peer.destroy(&peers);
+    }
+
     #[test]
     fn an_outgoing_peer_has_no_v2_claim_when_it_goes_live_either() {
         let peers = peers();
@@ -860,6 +903,7 @@ mod v2_flags_tests {
                 peer.connecting_to_live(Id20::new([2; 20]), &peers, ConnectionKind::Tcp);
                 let stats = PeerStats::from(&*peer);
                 assert_eq!((stats.supports_v2, stats.protocol_v2), (None, None));
+                assert_eq!(stats.encryption, None);
             })
             .unwrap();
     }

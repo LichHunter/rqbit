@@ -18,8 +18,8 @@ use anyhow::{Context, Result, bail, ensure};
 use common::{DEADLINE, completed};
 use librqbit::{
     AddTorrent, AddTorrentOptions, ConnectionOptions, CreateTorrentOptions, ListenerMode,
-    ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
-    create_torrent, spawn_utils::BlockingSpawner,
+    ListenerOptions, ManagedTorrent, PeerConnectionOptions, PeerEncryption, Session,
+    SessionOptions, create_torrent, spawn_utils::BlockingSpawner,
 };
 use librqbit_core::{hash_id::Id20, info_hash::TorrentVersion};
 use librqbit_protocol_test_support::peer::wire_message;
@@ -184,8 +184,14 @@ impl Server {
 }
 
 fn plain_handshake(id: Id20, v2: bool) -> Vec<u8> {
+    return plain_handshake_as(id, v2, 0x77);
+}
+
+/// The handshake of the peer whose id is `peer` repeated: connections that are open at the same
+/// time need different ones, or the seed takes them for one peer and drops the others.
+fn plain_handshake_as(id: Id20, v2: bool, peer: u8) -> Vec<u8> {
     let mut bytes = [0u8; 68];
-    let length = Handshake::new(id, Id20::new([0x77; 20]))
+    let length = Handshake::new(id, Id20::new([peer; 20]))
         .with_v2(v2)
         .serialize_unchecked_len(&mut bytes);
     assert_eq!(length, 68);
@@ -198,18 +204,22 @@ struct Conn {
     reader: Box<dyn AsyncRead + Unpin + Send>,
     writer: Box<dyn AsyncWrite + Unpin + Send>,
     buffered: Vec<u8>,
+    /// The address the seed knows this connection by.
+    local: SocketAddr,
 }
 
 impl Conn {
     /// A plain connection, with the handshake sent.
     async fn plain(address: SocketAddr, handshake: &[u8]) -> Result<Self> {
         let stream = TcpStream::connect(address).await?;
+        let local = stream.local_addr()?;
         let (reader, mut writer) = stream.into_split();
         writer.write_all(handshake).await?;
         return Ok(Self {
             reader: Box::new(reader),
             writer: Box::new(writer),
             buffered: Vec::new(),
+            local,
         });
     }
 
@@ -221,6 +231,7 @@ impl Conn {
         level: EncryptionLevel,
     ) -> Result<(Self, Crypto), MseError> {
         let stream = TcpStream::connect(address).await?;
+        let local = stream.local_addr()?;
         let (mut reader, mut writer) = stream.into_split();
         let established = initiate(
             &mut reader,
@@ -239,6 +250,7 @@ impl Conn {
                 reader: Box::new(established.read.wrap(reader)),
                 writer: Box::new(established.write.wrap(writer)),
                 buffered: Vec::new(),
+                local,
             },
             crypto,
         ));
@@ -396,6 +408,66 @@ async fn rc4_and_plaintext_selects_carry_a_piece() -> Result<()> {
     // Offering only plain data after the handshake, the stream stays plain.
     ensure!(serves_over_mse(&server, 0, EncryptionLevel::Plaintext).await? == Crypto::Plaintext);
     ensure!(server.counters() == (3, 0), "{:?}", server.counters());
+    return server.finish().await;
+}
+
+/// The seed's stats say how each of the connections that are open at once is protected. A peer
+/// gets its encryption when its handshake is processed, before the seed sends it anything, so
+/// after a piece has come through each connection it is there, and the connections are still
+/// open: the test holds them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_peer_stats_say_how_each_connection_is_protected() -> Result<()> {
+    let server = Server::start(options(EncryptionPolicy::Enabled), &[TorrentVersion::V1]).await?;
+    let served = &server.served[0];
+    let id = served.ids()[0];
+    let address = server.address;
+    let mut plain = Conn::plain(address, &plain_handshake_as(id, false, 1)).await?;
+    let (mut rc4, rc4_chosen) = Conn::mse(
+        address,
+        id,
+        &plain_handshake_as(id, false, 2),
+        EncryptionLevel::Both,
+    )
+    .await?;
+    let (mut clear, clear_chosen) = Conn::mse(
+        address,
+        id,
+        &plain_handshake_as(id, false, 3),
+        EncryptionLevel::Plaintext,
+    )
+    .await?;
+    ensure!(rc4_chosen == Crypto::Rc4 && clear_chosen == Crypto::Plaintext);
+    for conn in [&mut plain, &mut rc4, &mut clear] {
+        conn.read_handshake().await?;
+        conn.fetch_and_check(served, 1, 0).await?;
+    }
+
+    let snapshot = served
+        .handle
+        .live()
+        .context("the torrent is not live")?
+        .per_peer_stats_snapshot(Default::default());
+    ensure!(
+        snapshot.peers.len() == 3,
+        "{} live peers",
+        snapshot.peers.len()
+    );
+    for (conn, expected) in [
+        (&plain, PeerEncryption::None),
+        (&rc4, PeerEncryption::Rc4),
+        (&clear, PeerEncryption::Plaintext),
+    ] {
+        let peer = snapshot
+            .peers
+            .get(&conn.local.to_string())
+            .with_context(|| format!("no peer {}", conn.local))?;
+        ensure!(
+            peer.encryption == Some(expected),
+            "{}: {:?}, expected {expected:?}",
+            conn.local,
+            peer.encryption
+        );
+    }
     return server.finish().await;
 }
 

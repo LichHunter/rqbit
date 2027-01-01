@@ -44,6 +44,11 @@ pub struct PeerStats {
     /// been processed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_v2: Option<bool>,
+    /// How the connection is protected: `none` (a plain connection), `plaintext` (an MSE
+    /// handshake, then plain data) or `rc4`. `None` unless the peer is live and its handshake
+    /// has been processed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<crate::PeerEncryption>,
 }
 
 impl From<&super::atomic::PeerCountersAtomic> for PeerCounters {
@@ -85,6 +90,7 @@ impl From<&Peer> for PeerStats {
                 .is_some_and(|l| l.choke.slot == Some(UnchokeSlot::Optimistic)),
             supports_v2: peer.get_live().and_then(|l| l.supports_v2),
             protocol_v2: peer.get_live().and_then(|l| l.protocol_v2),
+            encryption: peer.get_live().and_then(|l| l.encryption),
         }
     }
 }

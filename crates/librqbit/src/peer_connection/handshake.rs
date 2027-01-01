@@ -101,6 +101,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         let fast_negotiated = handshake.supports_fast() && incoming.handshake.supports_fast();
         let dht_port = dht_port.filter(|_| incoming.handshake.supports_dht());
 
+        self.handler.on_encryption_negotiated(incoming.encryption);
         self.handler.on_protocol_negotiated(protocol_v2);
         self.handler
             .on_handshake(incoming.handshake, incoming.kind)

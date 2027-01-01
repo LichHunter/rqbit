@@ -21,6 +21,9 @@ pub(super) struct PeerFlowControl {
     /// BEP 52: the connection is a v2 one, so the peer understands hash messages. See
     /// [`crate::peer_connection::PeerConnectionHandler::on_protocol_negotiated`].
     pub(super) protocol_v2: bool,
+    /// How the connection is protected. See
+    /// [`crate::peer_connection::PeerConnectionHandler::on_encryption_negotiated`].
+    pub(super) encryption: crate::PeerEncryption,
 }
 
 impl Default for PeerFlowControl {
@@ -36,6 +39,7 @@ impl Default for PeerFlowControl {
             rejected_pieces: Default::default(),
             last_upload_only: None,
             protocol_v2: false,
+            encryption: crate::PeerEncryption::None,
         }
     }
 }
