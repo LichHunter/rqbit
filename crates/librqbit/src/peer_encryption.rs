@@ -28,13 +28,6 @@ impl PeerEncryption {
             mse::Crypto::Rc4 => Self::Rc4,
         }
     }
-
-    /// Whether the connection started with an MSE handshake.
-    // Neither the listener nor the dialer uses it: it is for the peer stats.
-    #[allow(dead_code)]
-    pub fn is_mse(self) -> bool {
-        self != Self::None
-    }
 }
 
 /// A connection after a successful MSE handshake.
@@ -42,8 +35,6 @@ pub(crate) struct Encrypted {
     pub encryption: PeerEncryption,
     /// The torrent the handshake was about: what the peer asked for (incoming) or what we asked
     /// for (outgoing).
-    // The dialer knows it already; the incoming path reads it (it is what the peer asked for).
-    #[allow(dead_code)]
     pub skey: mse::Skey,
     /// Reads the connection decrypted, starting with the initial payload the peer sent with its
     /// handshake (incoming) or what came with the reply (outgoing).
@@ -159,8 +150,5 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_string(&value).unwrap(), name);
         }
-        assert!(!PeerEncryption::None.is_mse());
-        assert!(PeerEncryption::Plaintext.is_mse());
-        assert!(PeerEncryption::Rc4.is_mse());
     }
 }

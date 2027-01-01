@@ -313,7 +313,7 @@ async fn the_policy_decides_which_starts_are_accepted() -> Result<()> {
                 Ok((_, checked)) => {
                     assert!(accepted, "{policy:?} {kind:?} was accepted");
                     assert_eq!(
-                        checked.encryption.is_mse(),
+                        checked.encryption != PeerEncryption::None,
                         kind == Kind::Mse,
                         "{policy:?} {kind:?}"
                     );
