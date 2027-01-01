@@ -719,8 +719,8 @@ impl TorrentStateLive {
     /// side then sees an incoming connection from the endpoint it is dialing.
     /// As in libtorrent, the peer with the greater peer ID is the one allowed
     /// to initiate: if the remote ID is greater, its incoming connection
-    /// replaces our still-unconnected dial; otherwise the incoming connection
-    /// is dropped and our dial is kept.
+    /// replaces our dial, even if that dial already connected; otherwise the
+    /// incoming connection is dropped and our dial is kept.
     pub(super) fn holepunch_resolve_duplicate(
         &self,
         checked: CheckedIncomingConnection,
@@ -733,11 +733,10 @@ impl TorrentStateLive {
             return DuplicateResolution::Kept;
         }
         let priority = self.canonical_peer_priority(address);
-        return match self.admission.preempt_unconnected(
-            address,
-            priority,
-            PendingPeer::Incoming(checked),
-        ) {
+        return match self
+            .admission
+            .preempt_dial(address, priority, PendingPeer::Incoming(checked))
+        {
             Ok(displaced) => {
                 debug!(?address, "holepunch: incoming connection replaces our dial");
                 self.holepunch.lock().stats.dials_preempted += 1;

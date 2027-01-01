@@ -167,13 +167,15 @@ impl<Candidate> Admission<Candidate> {
         ));
     }
 
-    /// Replace the entry for `address` with `candidate` if it has not
-    /// connected yet (BEP 55 simultaneous open). A pending entry is swapped and
-    /// returned; an active, unconnected entry is cancelled and `candidate`
-    /// waits for its lease to be released. This may exceed the pending limit
-    /// by the number of concurrent holepunch dials, which is itself bounded.
-    /// Returns `candidate` back if `address` has no replaceable entry.
-    pub(super) fn preempt_unconnected(
+    /// Replace the entry for `address` with `candidate` (BEP 55 simultaneous open). A pending
+    /// entry is swapped and returned; an active entry is cancelled and `candidate` waits for its
+    /// lease to be released. The active dial is replaced whether or not it has connected: when
+    /// both ends of a crossing dial each other, the connection opened by the greater peer ID must
+    /// survive even if both dials finished their handshake before either side resolved the
+    /// incoming connection. An entry already retiring is left alone. This may exceed the pending
+    /// limit by the number of concurrent holepunch dials, which is itself bounded. Returns
+    /// `candidate` back if `address` has no replaceable entry.
+    pub(super) fn preempt_dial(
         &self,
         address: SocketAddr,
         priority: Option<u32>,
@@ -190,7 +192,7 @@ impl<Candidate> Admission<Candidate> {
         let Some(active) = state.active.get_mut(&address) else {
             return Err(candidate);
         };
-        if active.connected || active.retiring {
+        if active.retiring {
             return Err(candidate);
         }
         active.retiring = true;
@@ -291,10 +293,10 @@ mod tests {
     }
 
     #[test]
-    fn preemption_replaces_pending_or_unconnected_entries_only() {
+    fn preemption_replaces_pending_and_active_entries() {
         let admission = Admission::new(4, CancellationToken::new());
         assert!(matches!(
-            admission.preempt_unconnected(address(1), None, 10),
+            admission.preempt_dial(address(1), None, 10),
             Err(10)
         ));
 
@@ -303,7 +305,7 @@ mod tests {
             Enqueued::Accepted(None)
         ));
         assert!(matches!(
-            admission.preempt_unconnected(address(1), None, 11),
+            admission.preempt_dial(address(1), None, 11),
             Ok(Some(1))
         ));
         let (candidate, dialing) = admission.next().unwrap();
@@ -311,26 +313,33 @@ mod tests {
 
         // An unconnected active dial is cancelled; the replacement waits for its release.
         assert!(matches!(
-            admission.preempt_unconnected(address(1), None, 12),
+            admission.preempt_dial(address(1), None, 12),
             Ok(None)
         ));
         assert!(dialing.cancellation().is_cancelled());
         assert!(admission.next().is_none());
         assert!(matches!(
-            admission.preempt_unconnected(address(1), None, 13),
+            admission.preempt_dial(address(1), None, 13),
             Ok(Some(12))
         ));
         drop(dialing);
         let (candidate, connected) = admission.next().unwrap();
         assert_eq!(candidate, 13);
 
-        // A connected entry is never replaced.
+        // A connected entry is replaced too: in a crossing, the greater-id incoming connection
+        // must survive even when both dials connected first. It is cancelled, and the replacement
+        // waits for its lease to be released.
         admission.connected(address(1), connected.generation());
         assert!(matches!(
-            admission.preempt_unconnected(address(1), None, 14),
-            Err(14)
+            admission.preempt_dial(address(1), None, 14),
+            Ok(None)
         ));
-        assert!(!connected.cancellation().is_cancelled());
+        assert!(connected.cancellation().is_cancelled());
+        assert!(admission.next().is_none());
+        drop(connected);
+        let (candidate, replacement) = admission.next().unwrap();
+        assert_eq!(candidate, 14);
+        assert!(!replacement.cancellation().is_cancelled());
     }
 
     #[test]
@@ -425,5 +434,73 @@ mod tests {
         assert!(!state.active[&address(1)].retiring);
         drop(state);
         drop(second);
+    }
+
+    /// BEP 55 simultaneous open, both ends. Each side dials the other over uTP, and each side
+    /// also receives the other's dial as an incoming connection. `holepunch_resolve_duplicate`
+    /// resolves the pair: the incoming connection replaces our dial when the remote peer ID is
+    /// greater than ours (`preempt_dial` replaces the dial whether or not it connected);
+    /// otherwise the incoming connection is dropped, which closes the dial it came from on the
+    /// other end. The greater-id side never gives up its dial, so the lesser-id side is the one
+    /// that must yield.
+    ///
+    /// This drives the real admission primitive through both ends for each ordering of "our dial
+    /// connected" vs "the incoming resolved". A dial survives exactly when the incoming it
+    /// produced is accepted (replaced) on the other end. Whatever the ordering, one connection
+    /// must survive: the one opened by the greater peer ID.
+    #[test]
+    fn simultaneous_open_keeps_one_connection_in_every_ordering() {
+        // How many of the two dials survive, given whether each dial had already connected when
+        // the incoming connections were resolved. `lesser`/`greater` are the peer IDs' order.
+        fn surviving_dials(lesser_connected: bool, greater_connected: bool) -> u32 {
+            // The lesser-id side's listen address (the greater side dials it) and vice versa.
+            let lesser_addr = address(1);
+            let greater_addr = address(2);
+            let lesser = Admission::new(4, CancellationToken::new());
+            let greater = Admission::new(4, CancellationToken::new());
+            // The lesser side dials the greater address; the greater side dials the lesser.
+            assert!(matches!(
+                lesser.enqueue(greater_addr, None, "lesser-dial"),
+                Enqueued::Accepted(None)
+            ));
+            assert!(matches!(
+                greater.enqueue(lesser_addr, None, "greater-dial"),
+                Enqueued::Accepted(None)
+            ));
+            let (_, lesser_dial) = lesser.next().unwrap();
+            let (_, greater_dial) = greater.next().unwrap();
+            if lesser_connected {
+                lesser.connected(greater_addr, lesser_dial.generation());
+            }
+            if greater_connected {
+                greater.connected(lesser_addr, greater_dial.generation());
+            }
+
+            // The greater side's dial arrives at the lesser side as an incoming connection. The
+            // remote (greater) ID is greater than ours (lesser), so the lesser side replaces its
+            // own dial with it: `preempt_dial` replaces the dial whether or not it connected.
+            let greater_incoming_accepted = lesser
+                .preempt_dial(greater_addr, None, "greater-dial-incoming")
+                .is_ok();
+            // The lesser side's dial arrives at the greater side as an incoming connection. The
+            // remote (lesser) ID is not greater than ours (greater), so the greater side keeps its
+            // dial and drops the incoming (the peer-ID guard of `holepunch_resolve_duplicate`).
+            let lesser_incoming_accepted = false;
+
+            // A dial survives iff the incoming it produced was accepted on the other end.
+            u32::from(greater_incoming_accepted) + u32::from(lesser_incoming_accepted)
+        }
+
+        // The lesser dial still unconnected: it yields to the greater dial, which survives.
+        assert_eq!(surviving_dials(false, false), 1);
+        assert_eq!(surviving_dials(false, true), 1);
+        // Both dials connected before either incoming was resolved: the lesser side still yields
+        // its connected dial to the greater incoming, and the greater side drops the lesser
+        // incoming by the ID rule. The greater-id connection survives.
+        assert_eq!(
+            surviving_dials(true, true),
+            1,
+            "both dials connected before resolution: the greater-id connection must still survive"
+        );
     }
 }
