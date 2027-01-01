@@ -361,8 +361,13 @@ impl Drop for PeerWatch {
     }
 }
 
-/// A loopback session like `LocalSession`, with Json persistence and a listener.
-async fn persistent_session(root: &Path, persistence: &Path) -> Result<Arc<Session>> {
+/// A loopback session like `LocalSession`, with Json persistence and a listener. `peer_opts` is
+/// [`super::peer_opts_for`] the version it downloads.
+async fn persistent_session(
+    root: &Path,
+    persistence: &Path,
+    peer_opts: Option<librqbit::PeerConnectionOptions>,
+) -> Result<Arc<Session>> {
     return timeout(
         DEADLINE,
         Session::new_with_opts(
@@ -384,6 +389,7 @@ async fn persistent_session(root: &Path, persistence: &Path) -> Result<Arc<Sessi
                 }),
                 connect: Some(librqbit::ConnectionOptions {
                     enable_tcp: true,
+                    peer_opts,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1475,7 +1481,12 @@ async fn restart_from_persistence(version: TorrentVersion) -> Result<()> {
     let seed = Oracle::start(&made.file, &seed_root, "seed", "tcp", None).await?;
 
     {
-        let session = persistent_session(&download_root, persistence.path()).await?;
+        let session = persistent_session(
+            &download_root,
+            persistence.path(),
+            super::peer_opts_for(version),
+        )
+        .await?;
         let handle = add(
             &session,
             AddTorrent::from_url(format!(
@@ -1499,7 +1510,12 @@ async fn restart_from_persistence(version: TorrentVersion) -> Result<()> {
     seed.shutdown().await?;
 
     // libtorrent is gone: whatever completes now completes from disk and the saved metadata.
-    let session = persistent_session(&download_root, persistence.path()).await?;
+    let session = persistent_session(
+        &download_root,
+        persistence.path(),
+        super::peer_opts_for(version),
+    )
+    .await?;
     // The session restores its torrents before it is returned.
     let handle = session
         .with_torrents(|t| t.map(|(_, t)| t.clone()).next())
@@ -1563,6 +1579,86 @@ async fn v2_restart_keeps_the_piece_layers_and_serves_libtorrent() -> Result<()>
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hybrid_restart_keeps_the_piece_layers_and_serves_libtorrent() -> Result<()> {
     return restart_from_persistence(TorrentVersion::Hybrid).await;
+}
+
+/// What rqbit says after it has downloaded a hybrid torrent from a libtorrent seed, from a
+/// `btmh` magnet, with `peer_opts`: the MSE handshakes it completed as the dialer, the MSE
+/// attempts that fell back to plain, and `v2_verified`.
+///
+/// (The connection is not read: libtorrent closes it when the download is done, as both sides
+/// are seeds then.) The torrent has 10 pieces and is on loopback: a connection that was
+/// upgraded has the layers, and so `v2_verified`, by the time the last piece is, the way the
+/// restart test above relies on.
+async fn hybrid_download_seen_by_rqbit(
+    peer_opts: Option<librqbit::PeerConnectionOptions>,
+) -> Result<(u64, u64, Option<bool>)> {
+    let root = TempDir::new()?;
+    let seed_root = root.path().join("seed");
+    let download_root = root.path().join("download");
+    let persistence = TempDir::new()?;
+    let made = make(
+        &seed_root,
+        TorrentVersion::Hybrid,
+        Maker::Libtorrent,
+        Vec::new(),
+    )
+    .await?;
+    let hashes = hashes_of(&made)?;
+    let seed = Oracle::start(&made.file, &seed_root, "seed", "tcp", None).await?;
+    let session = persistent_session(&download_root, persistence.path(), peer_opts).await?;
+    let handle = add(
+        &session,
+        AddTorrent::from_url(format!(
+            "magnet:?xt=urn:btmh:1220{}",
+            hashes.v2().context("no v2 hash")?.as_string()
+        )),
+        AddTorrentOptions {
+            disable_trackers: true,
+            initial_peers: Some(vec![seed.address]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    completed(&handle).await?;
+    verify_dataset(&download_root, None)?;
+    let connections = session.stats_snapshot().connections.mse;
+    let seen = (
+        connections.outgoing,
+        connections.fallbacks,
+        handle.stats().v2_verified,
+    );
+    session.stop().await;
+    seed.shutdown().await?;
+    return Ok(seen);
+}
+
+/// rqbit dials a hybrid torrent with its v1 hash and the v2 bit, and libtorrent upgrades a plain
+/// connection by answering with the truncated v2 hash. The same dial inside an MSE handshake
+/// (libtorrent then picks plain data for the stream) is answered with the v1 hash: the
+/// connection is not upgraded, no hash is ever requested and the v2 hashes are not verified. The
+/// download itself is complete and verified with the v1 hashes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hybrid_over_mse_is_not_upgraded_by_libtorrent() -> Result<()> {
+    let (mse, fallbacks, v2_verified) = hybrid_download_seen_by_rqbit(None).await?;
+    // The metadata fetch and the torrent's own connection both go through MSE.
+    ensure!(
+        mse >= 1 && fallbacks == 0,
+        "MSE {mse}, fallbacks {fallbacks}"
+    );
+    ensure!(v2_verified == Some(false), "v2_verified {v2_verified:?}");
+    return Ok(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hybrid_over_a_plain_connection_is_upgraded_by_libtorrent() -> Result<()> {
+    let (mse, fallbacks, v2_verified) =
+        hybrid_download_seen_by_rqbit(super::peer_opts_for(TorrentVersion::Hybrid)).await?;
+    ensure!(
+        mse == 0 && fallbacks == 0,
+        "MSE {mse}, fallbacks {fallbacks}"
+    );
+    ensure!(v2_verified == Some(true), "v2_verified {v2_verified:?}");
+    return Ok(());
 }
 
 // -------------------------------------------------------------------------------------------

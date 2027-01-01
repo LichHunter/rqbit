@@ -32,10 +32,11 @@ use buffers::ByteBuf;
 use common::{DEADLINE, LocalSession, completed};
 use dht::{Dht, DhtBuilder, DhtConfig};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, ConnectionOptions, DhtNodeConfig, ListenerMode, ListenerOptions,
-    Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, ConnectionOptions, DhtNodeConfig, EncryptionOptions,
+    EncryptionPolicy, ListenerMode, ListenerOptions, PeerConnectionOptions, Session,
+    SessionOptions,
 };
-use librqbit_core::hash_id::Id20;
+use librqbit_core::{hash_id::Id20, info_hash::TorrentVersion};
 use librqbit_protocol_test_support::{
     fixtures::{MultiFileTorrentFixture, TorrentFixture},
     peer::{handshake, wire_message},
@@ -2670,15 +2671,37 @@ impl Drop for OracleDhtRoot {
     }
 }
 
+/// The peer options of an rqbit session that downloads a torrent of `version` from libtorrent
+/// and is meant to end up with a v2 connection (hash requests, piece layers, `v2_verified`).
+///
+/// rqbit dials a hybrid torrent with its v1 hash and the v2 bit, and libtorrent answers a plain
+/// connection with the truncated v2 hash, which upgrades it. It answers one that started with
+/// MSE with the v1 hash: the connection stays v1 (`hybrid_over_mse_is_not_upgraded_by_libtorrent`
+/// pins that), so for a hybrid the session does not use MSE. A v2-only torrent is dialed with its
+/// v2 hash and is v2 with or without MSE.
+fn peer_opts_for(version: TorrentVersion) -> Option<PeerConnectionOptions> {
+    return (version == TorrentVersion::Hybrid).then(|| PeerConnectionOptions {
+        encryption: Some(EncryptionOptions {
+            policy: EncryptionPolicy::Disabled,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+}
+
 struct DhtOnlyOracleSession(Arc<Session>);
 
 impl DhtOnlyOracleSession {
     /// The port of the listener is reserved by binding and releasing it, so another process may
     /// take it in between (the jobs run concurrently): try again a few times.
-    async fn new(root: &Path, bootstrap: SocketAddr) -> Result<Self> {
+    async fn new(
+        root: &Path,
+        bootstrap: SocketAddr,
+        peer_opts: Option<PeerConnectionOptions>,
+    ) -> Result<Self> {
         let mut attempt = 1;
         loop {
-            match Self::try_new(root, bootstrap).await {
+            match Self::try_new(root, bootstrap, peer_opts).await {
                 Err(error) if attempt < 5 => {
                     eprintln!("DHT-only session, attempt {attempt}: {error:#}");
                     attempt += 1;
@@ -2688,7 +2711,11 @@ impl DhtOnlyOracleSession {
         }
     }
 
-    async fn try_new(root: &Path, bootstrap: SocketAddr) -> Result<Self> {
+    async fn try_new(
+        root: &Path,
+        bootstrap: SocketAddr,
+        peer_opts: Option<PeerConnectionOptions>,
+    ) -> Result<Self> {
         let reservation = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let listen_addr = reservation.local_addr()?;
         drop(reservation);
@@ -2716,6 +2743,7 @@ impl DhtOnlyOracleSession {
                 }),
                 connect: Some(ConnectionOptions {
                     enable_tcp: true,
+                    peer_opts,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -2764,7 +2792,7 @@ async fn rqbit_dht_only_magnet_downloads_metadata_and_bytes_from_libtorrent() ->
     )
     .await?;
     root.wait_for_stored_peer(hash, oracle.address).await?;
-    let downloader = DhtOnlyOracleSession::new(&download_root, root.0.listen_addr()).await?;
+    let downloader = DhtOnlyOracleSession::new(&download_root, root.0.listen_addr(), None).await?;
     let handle = timeout(
         DEADLINE,
         downloader.0.add_torrent(
@@ -2803,7 +2831,7 @@ async fn libtorrent_dht_only_downloads_verified_bytes_from_rqbit() -> Result<()>
     fixture.write_seed(&seed_root)?;
     let torrent_file = directory.path().join("dht.torrent");
     tokio::fs::write(&torrent_file, &fixture.metainfo).await?;
-    let seeder = DhtOnlyOracleSession::new(&seed_root, root.0.listen_addr()).await?;
+    let seeder = DhtOnlyOracleSession::new(&seed_root, root.0.listen_addr(), None).await?;
     let seed = seeder
         .0
         .add_torrent(

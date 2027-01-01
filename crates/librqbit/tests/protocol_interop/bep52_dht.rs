@@ -97,7 +97,12 @@ async fn rqbit_downloads_over_dht(version: TorrentVersion, magnet: Magnet) -> Re
         ensure!(root.peers_of(*id).contains(&oracle.address));
     }
 
-    let downloader = DhtOnlyOracleSession::new(&download_root, root.address()).await?;
+    let downloader = DhtOnlyOracleSession::new(
+        &download_root,
+        root.address(),
+        crate::peer_opts_for(version),
+    )
+    .await?;
     let rqbit_dht = downloader.0.get_dht_nodes()[0].listen_addr();
     let handle = timeout(
         DEADLINE,
@@ -175,7 +180,7 @@ async fn libtorrent_downloads_over_dht(version: TorrentVersion) -> Result<()> {
     let made = make(&seed_root, version, Maker::Rqbit, Vec::new()).await?;
     let hashes = hashes_of(&made)?;
     let ids = dht_ids(&hashes);
-    let seeder = DhtOnlyOracleSession::new(&seed_root, root.address()).await?;
+    let seeder = DhtOnlyOracleSession::new(&seed_root, root.address(), None).await?;
     let rqbit_dht = seeder.0.get_dht_nodes()[0].listen_addr();
     let seed = add(
         &seeder.0,

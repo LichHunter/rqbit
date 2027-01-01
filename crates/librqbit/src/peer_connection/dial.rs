@@ -334,6 +334,8 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             peer_id=?h.peer_id,
             decoded_id=?try_decode_peer_id(h.peer_id),
             ?encryption,
+            dialed_with=?self.info_hash,
+            answered_with=?h.info_hash,
             "connected",
         );
         let protocol_v2 = self.accept_outgoing_reply(&h).ok_or(Error::WrongInfoHash)?;
