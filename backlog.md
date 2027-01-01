@@ -101,12 +101,18 @@
     > No IPv6 holepunch scenarios, and no independent-client transfer through a holepunched connection (interop stops at the uTP SYN).
   - [x] [P1] No duplicate-connection resolution by peer ID *(tags: peers bug, progress: 100, id: i-ku8mpiba, created: 2026-12-30T17:11:44Z, updated: 2026-12-30T21:35:56Z)*
     > Fixed in 466d0598. The remote peer ID and the direction are stored on the live peer state. When a handshake completes and a live connection to the same peer ID exists in the opposite direction, the connection opened by the greater peer ID survives and the other gets a clean Disconnect (no retry). Same-direction duplicates are deliberately left alone, since the older one may be dead. Tests use a raw remote that accepts our dial and also dials us, for the remote ID greater and lower than ours; without the fix neither socket is closed. The full librqbit suite passed (534). Not covered: a handshake race between the two directions on both ends at once, which the symmetric rule should settle but is not tested.
-  - [ ] [P1] BEP 55: intermittent simultaneous-open loss *(tags: bep55 flake, id: i-cn0vzwbz, created: 2026-12-30T17:11:44Z, updated: 2026-12-30T21:52:40Z)*
-    > `simultaneous_open_keeps_one_connection_for_both_peer_id_orders` failed once in ~35 runs (about 1 in 200 dial crossings; seed ID 0x20 vs downloader 0x30): both holepunch dials were lost and the transfer completed only through a later TCP retry (so the `TCP dial made` assertion).
+  - [x] [P1] BEP 55: intermittent simultaneous-open loss *(tags: bep55 flake, progress: 100, id: i-cn0vzwbz, created: 2026-12-30T17:11:44Z, updated: 2027-01-01T11:35:05Z)*
+    > Fixed in 9d6f3553. Root cause: the BEP 55 crossing resolution (`holepunch_resolve_duplicate`) let the greater-peer-ID incoming connection replace our dial only while that dial was still unconnected (`Admission::preempt_unconnected` refused a connected entry). When both dials finished their handshake before either side resolved the incoming, the lesser-ID side could not replace its connected dial and dropped the greater incoming, while the greater side dropped the lesser incoming by the ID rule (`remote_id <= our_id` -> Kept). Both dials were then closed by the peer: zero connections, transfer stalled. A uTP crossing has the same remote address on both connections, so the opposite-direction rule in `duplicate.rs` (which skips `peer.addr == addr`) never applied; only this path resolves it.
     > 
-    > Two attempts to reproduce, neither succeeded: 20 traced repetitions (`RQBIT_HOLEPUNCH_TRACE=1`), then 24 concurrent traced runs pinned to two cores (144 more crossings, all passed). Ruled out: the shared-ephemeral-port bug fixed in f7935308 (see i-r46bx78f). The listener binds UDP on the TCP port it was given, so uTP sockets of different nodes never share a port, and nothing else here binds UDP on a random port. Also not the duplicate-connection resolution added in 466d0598: it only compares connections with different addresses, and a uTP crossing has the same address on both.
+    > Fix: `preempt_unconnected` -> `preempt_dial`, which replaces the active dial whether or not it connected (an entry already retiring is left alone). The greater-ID-opened connection now survives every ordering. It is called only from the crossing resolution (guarded by `is_punching`), so established non-crossing connections are untouched.
     > 
-    > What changed: the assertions in `simultaneous_open` now print the dial counts and holepunch stats of both sides and the payload suppliers, so the next natural failure shows which dial was lost and on which side without a rerun. Next step when it recurs: keep that message, then run with `RQBIT_HOLEPUNCH_TRACE=1` around the failing round. Left open.
+    > Proven deterministically, not by repetition: a new admission test (`simultaneous_open_keeps_one_connection_in_every_ordering`) drives the real primitive through both ends for each ordering of "dial connected" vs "incoming resolved" and asserts one survivor. It failed before the fix (both-connected -> 0 survivors) and passes after. The existing admission test now asserts connected entries are replaced (cancelled, replacement waits for release).
+    > 
+    > Verification: lib unit suite 647 passed / 5 ignored; holepunch integration target 9/9; duplicate-connections integration 3/3; the simultaneous-open integration test passed 60 untraced runs (2 of 60 failed before the fix), crossings still exercised (2-6 preempted dials per run). fmt and clippy clean.
+    > 
+    > Context: under the MSE-first default the symptom had shifted from "rescued by a later TCP retry" (which still failed the `TCP dial made` assertion) to a hard 30 s transfer timeout; 0/60 with encryption Disabled vs 2/60 under the default pointed at the changed dial timing, but the gap itself predates MSE. Tracing (`RQBIT_HOLEPUNCH_TRACE=1`) masks the race, so the earlier traced reproduction campaigns could not catch it. Ruled out earlier: the shared-ephemeral-port bug (f7935308, i-r46bx78f) and the opposite-direction duplicate resolution (466d0598).
+    > 
+    > Not covered: the libtorrent interop suite was not re-run (its holepunch interop stops at the uTP SYN, so it does not exercise this resolution); the deterministic test models the peer-ID guard and links the two ends at the admission level rather than driving a full `TorrentStateLive`.
   - [ ] [P3] BEP 47: symlinks and `h` attribute not applied on Windows *(tags: bep47 windows, priority: P3, id: i-86fe04qv, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > Untested platform; both are logged no-ops.
   - [ ] [P3] BEP 47: `sha1` hint is unused *(tags: bep47, priority: P3, id: i-l32753ac, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
@@ -240,6 +246,8 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2027-01-01T11:35:05.712Z | i-cn0vzwbz | item_edited | body |
+| 2027-01-01T11:35:05.712Z | i-cn0vzwbz | status_changed | open → done |
 | 2027-01-01T01:21:27.770Z | i-s60akqsx | item_created | MSE: no memory of peers that do not speak it; DH cost and RC4 read path unmeasured |
 | 2027-01-01T01:21:27.703Z | i-ttd9hcfw | item_created | MSE: a hybrid torrent dialed over MSE stays a v1 connection to libtorrent |
 | 2027-01-01T01:21:27.672Z | i-mcol5sl3 | status_changed | open → done |
@@ -384,4 +392,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2027-01-01T01:21:27Z | checksum: sha256:58db67314f3ad0776f0f4510939d40eed4e6e7c5f1ad9ae5a7dad8fc82c3c707 | entries: 82 | history: 141 -->
+<!-- saved: 2027-01-01T11:35:05Z | checksum: sha256:6e3d21af0613cb0d3e8b473ab0d6d04cc2660eb22c8665512752c8832637ad47 | entries: 82 | history: 143 -->
