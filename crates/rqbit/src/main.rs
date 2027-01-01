@@ -13,9 +13,10 @@ use clap::{CommandFactory, Parser, ValueEnum};
 use clap_complete::Shell;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ConnectionOptions,
-    CreateTorrentOptions, DhtSessionConfig, ListOnlyResponse, ListenerMode, ListenerOptions,
-    ManagedTorrent, PeerConnectionOptions, Session, SessionOptions, SessionPersistenceConfig,
-    TorrentStatsState, TorrentVersion,
+    CreateTorrentOptions, DhtSessionConfig, EncryptionLevel, EncryptionOptions, EncryptionPolicy,
+    ListOnlyResponse, ListenerMode, ListenerOptions, ManagedTorrent, OutgoingFirst,
+    PeerConnectionOptions, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
+    TorrentVersion,
     dht::DhtPersistenceConfig,
     http_api::{HttpApi, HttpApiOptions},
     librqbit_spawn,
@@ -37,6 +38,37 @@ enum LogLevel {
     Info,
     Warn,
     Error,
+}
+
+/// `--encryption`: what connections do about message stream encryption (MSE/PE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EncryptionArg {
+    /// No MSE: plain connections only, and a peer that starts MSE is refused.
+    Disabled,
+    /// Accept plain and MSE; dial MSE first and a plain connection when that fails.
+    Enabled,
+    /// MSE only: plain connections are refused and never made.
+    Required,
+}
+
+/// `--encryption-level`: how the stream is protected after the MSE handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EncryptionLevelArg {
+    /// Plain data after an obfuscated handshake.
+    Plaintext,
+    /// RC4 only.
+    Rc4,
+    /// Offer and accept both.
+    Both,
+}
+
+/// `--encryption-first`: which connection is tried first when dialing with `--encryption enabled`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EncryptionFirstArg {
+    /// MSE first, a plain connection if that fails.
+    Mse,
+    /// A plain connection first, MSE if that fails.
+    Plain,
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -145,6 +177,47 @@ struct Opts {
     /// twice the keep-alive interval. Defaults to 5 minutes.
     #[arg(long = "peer-idle-timeout", value_parser = parse_duration::parse, env="RQBIT_PEER_IDLE_TIMEOUT")]
     peer_idle_timeout: Option<Duration>,
+
+    /// Message stream encryption (MSE/PE), the obfuscation of the BitTorrent protocol: `enabled`
+    /// accepts plain and MSE connections and dials MSE first, plain if that fails; `required`
+    /// only speaks MSE (peers that do not are not connected to); `disabled` never does. MSE hides
+    /// the protocol from filters that look for it, it is not secure: see --encryption-level.
+    #[arg(
+        long = "encryption",
+        value_enum,
+        default_value = "enabled",
+        env = "RQBIT_ENCRYPTION"
+    )]
+    encryption: EncryptionArg,
+
+    /// How the stream is protected after the MSE handshake. `both` offers plain data and RC4 (the
+    /// peer we dial chooses: libtorrent by default picks plain data; use `rc4` to insist on RC4)
+    /// and accepts either (we choose RC4 unless --no-prefer-rc4).
+    #[arg(
+        long = "encryption-level",
+        value_enum,
+        default_value = "both",
+        env = "RQBIT_ENCRYPTION_LEVEL"
+    )]
+    encryption_level: EncryptionLevelArg,
+
+    /// When an MSE peer offers both plain data and RC4 and we choose, choose plain data.
+    #[arg(long = "no-prefer-rc4", env = "RQBIT_NO_PREFER_RC4")]
+    no_prefer_rc4: bool,
+
+    /// Which connection to try first when dialing a peer with --encryption enabled.
+    #[arg(
+        long = "encryption-first",
+        value_enum,
+        default_value = "mse",
+        env = "RQBIT_ENCRYPTION_FIRST"
+    )]
+    encryption_first: EncryptionFirstArg,
+
+    /// The longest an MSE handshake may take, e.g. 5s, 500ms. A peer that ignores it and waits
+    /// for a plain handshake costs this much before the plain connection is tried.
+    #[arg(long = "mse-timeout", value_parser = parse_duration::parse, default_value = "5s", env = "RQBIT_MSE_TIMEOUT")]
+    mse_timeout: Duration,
 
     /// The maximum number of connected peers per torrent.
     #[arg(long = "peer-limit", env = "RQBIT_PEER_LIMIT")]
@@ -648,6 +721,28 @@ fn rust_log_value(level: LogLevel) -> &'static str {
     }
 }
 
+/// The MSE options the command line asks for.
+fn encryption_options(opts: &Opts) -> EncryptionOptions {
+    EncryptionOptions {
+        policy: match opts.encryption {
+            EncryptionArg::Disabled => EncryptionPolicy::Disabled,
+            EncryptionArg::Enabled => EncryptionPolicy::Enabled,
+            EncryptionArg::Required => EncryptionPolicy::Required,
+        },
+        level: match opts.encryption_level {
+            EncryptionLevelArg::Plaintext => EncryptionLevel::Plaintext,
+            EncryptionLevelArg::Rc4 => EncryptionLevel::Rc4,
+            EncryptionLevelArg::Both => EncryptionLevel::Both,
+        },
+        prefer_rc4: !opts.no_prefer_rc4,
+        outgoing_first: match opts.encryption_first {
+            EncryptionFirstArg::Mse => OutgoingFirst::Mse,
+            EncryptionFirstArg::Plain => OutgoingFirst::Plain,
+        },
+        handshake_timeout: opts.mse_timeout,
+    }
+}
+
 fn listener_options(opts: &Opts) -> Option<ListenerOptions> {
     let listen_mode = match (!opts.disable_tcp_listen, opts.enable_utp_listen) {
         (true, false) => Some(ListenerMode::TcpOnly),
@@ -722,7 +817,7 @@ fn session_options(
                 read_write_timeout: Some(opts.peer_read_write_timeout),
                 keep_alive_interval: opts.peer_keep_alive_interval,
                 idle_timeout: opts.peer_idle_timeout,
-                encryption: None,
+                encryption: Some(encryption_options(opts)),
             }),
         }),
         bind_device_name: opts.bind_device_name.take(),
@@ -1299,6 +1394,66 @@ mod tests {
             SubCommand::Share(share) => Ok(share),
             _ => unreachable!("not the share subcommand"),
         }
+    }
+
+    fn encryption(arguments: &[&str]) -> Result<librqbit::EncryptionOptions, clap::Error> {
+        let mut argv = vec!["rqbit"];
+        argv.extend_from_slice(arguments);
+        argv.extend_from_slice(&["share", "/data"]);
+        Ok(crate::encryption_options(&Opts::try_parse_from(argv)?))
+    }
+
+    /// With no flag, the command line asks for exactly the library's defaults.
+    #[test]
+    fn encryption_defaults_are_the_librarys() {
+        assert_eq!(
+            encryption(&[]).unwrap(),
+            librqbit::EncryptionOptions::default()
+        );
+    }
+
+    #[test]
+    fn every_encryption_flag_reaches_the_options() {
+        use librqbit::{EncryptionLevel, EncryptionPolicy, OutgoingFirst};
+        let options = encryption(&[
+            "--encryption",
+            "required",
+            "--encryption-level",
+            "rc4",
+            "--no-prefer-rc4",
+            "--encryption-first=plain",
+            "--mse-timeout",
+            "750ms",
+        ])
+        .unwrap();
+        assert_eq!(options.policy, EncryptionPolicy::Required);
+        assert_eq!(options.level, EncryptionLevel::Rc4);
+        assert!(!options.prefer_rc4);
+        assert_eq!(options.outgoing_first, OutgoingFirst::Plain);
+        assert_eq!(
+            options.handshake_timeout,
+            std::time::Duration::from_millis(750)
+        );
+        assert_eq!(
+            encryption(&[
+                "--encryption",
+                "disabled",
+                "--encryption-level",
+                "plaintext"
+            ])
+            .unwrap()
+            .policy,
+            EncryptionPolicy::Disabled
+        );
+    }
+
+    #[test]
+    fn a_wrong_encryption_value_is_refused() {
+        for flag in ["--encryption", "--encryption-level", "--encryption-first"] {
+            let error = encryption(&[flag, "sometimes"]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue, "{flag}");
+        }
+        assert!(encryption(&["--mse-timeout", "soon"]).is_err());
     }
 
     #[test]

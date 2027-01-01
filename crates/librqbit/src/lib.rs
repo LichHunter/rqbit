@@ -106,7 +106,9 @@ pub use dht::{DhtCoordinator, DhtNodeConfig};
 pub use librqbit_core::info_hash::TorrentVersion;
 pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 pub use listen::{ListenerMode, ListenerOptions};
+pub use mse::{EncryptionLevel, EncryptionOptions, EncryptionPolicy, OutgoingFirst};
 pub use peer_connection::PeerConnectionOptions;
+pub use peer_encryption::PeerEncryption;
 pub use session::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,
     SUPPORTED_SCHEMES, Session, SessionOptions, SessionPersistenceConfig,
