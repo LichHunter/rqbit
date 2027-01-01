@@ -610,13 +610,24 @@ async fn wait_for_initial_stats(
     mut stats: TrackerCommsStats,
     control: &TrackerControl,
 ) -> Option<TrackerCommsStats> {
+    // The initial snapshot can be stale: unpause() builds the announcer before
+    // handle.start() flips the torrent Paused->Live. A Paused initial snapshot
+    // therefore gets one poll to refresh; a Paused observed after that is a real
+    // pause and ends the announcer.
+    let mut initial_snapshot = true;
     loop {
-        if control.stop.is_cancelled() || stats.torrent_state == TrackerCommsStatsState::Paused {
+        if control.stop.is_cancelled() {
             return None;
         }
-        if stats.torrent_state != TrackerCommsStatsState::Initializing {
+        if stats.torrent_state == TrackerCommsStatsState::Paused && !initial_snapshot {
+            return None;
+        }
+        if stats.torrent_state != TrackerCommsStatsState::Initializing
+            && stats.torrent_state != TrackerCommsStatsState::Paused
+        {
             return Some(stats);
         }
+        initial_snapshot = false;
         tokio::select! {
             biased;
             _ = control.stop.cancelled() => return None,

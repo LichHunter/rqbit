@@ -130,6 +130,22 @@ async fn initializing_wait_exits_when_paused() {
     );
 }
 
+#[tokio::test]
+async fn unpause_announcer_must_survive_the_stale_paused_snapshot() {
+    // Session::unpause builds the tracker announcer BEFORE handle.start() flips
+    // the torrent Paused->Live, so the announcer's captured initial snapshot is
+    // Paused even though the torrent is going Live. It must wait for Live, not
+    // exit on the stale snapshot — exiting leaves the unpaused peer silent (it
+    // never announces, so it never discovers anyone to download from).
+    let mut initial = live_stats(0, 98_317);
+    initial.torrent_state = TrackerCommsStatsState::Paused;
+    let provider = FixedStats(live_stats(0, 98_317)); // handle.start made it Live
+    let stats = wait_for_initial_stats(&provider, initial, &control())
+        .await
+        .expect("unpaused torrent's announcer died on the stale paused snapshot");
+    assert_eq!(stats.torrent_state, TrackerCommsStatsState::Live);
+}
+
 #[test]
 fn tracker_set_preserves_tier_order_and_policy() {
     let trackers = tracker_urls();
