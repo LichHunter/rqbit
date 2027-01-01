@@ -123,10 +123,24 @@ gen_stats!(PerFamilyAtomic PerFamilySnapshot, [], [
     v4 SingleStatAtomic SingleStatSnapshot,
     v6 SingleStatAtomic SingleStatSnapshot
 ]);
+// What happened to the encryption (MSE) handshakes of the connections we dialed. It is counted
+// here because every dial goes through the connector, whichever torrent or metadata fetch it is
+// for.
+// - outgoing: handshakes that completed.
+// - fallbacks: an MSE handshake failed, and the plain connection that followed it is the one we
+//   have.
+// - outgoing_failed: an MSE handshake failed, and the peer was not connected at all (the policy
+//   is `Required`, or the plain connection failed as well).
+gen_stats!(MseStatsAtomic MseStatsSnapshot, [
+    outgoing u64,
+    fallbacks u64,
+    outgoing_failed u64
+], []);
 gen_stats!(ConnectStatsAtomic ConnectStatsSnapshot, [], [
     socks PerFamilyAtomic PerFamilySnapshot,
     tcp PerFamilyAtomic PerFamilySnapshot,
-    utp PerFamilyAtomic PerFamilySnapshot
+    utp PerFamilyAtomic PerFamilySnapshot,
+    mse MseStatsAtomic MseStatsSnapshot
 ]);
 
 #[derive(Debug)]

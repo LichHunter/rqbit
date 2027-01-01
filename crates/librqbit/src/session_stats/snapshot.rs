@@ -66,6 +66,13 @@ impl SessionStatsSnapshot {
             rqbit_mse_incoming_failed,
             self.counters.mse_incoming_failed
         );
+        m!(counter, rqbit_mse_outgoing, self.connections.mse.outgoing);
+        m!(counter, rqbit_mse_fallbacks, self.connections.mse.fallbacks);
+        m!(
+            counter,
+            rqbit_mse_outgoing_failed,
+            self.connections.mse.outgoing_failed
+        );
         m!(
             gauge,
             rqbit_download_speed_bytes,
