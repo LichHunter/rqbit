@@ -60,6 +60,12 @@ impl SessionStatsSnapshot {
             rqbit_blocked_outgoing,
             self.counters.blocked_outgoing
         );
+        m!(counter, rqbit_mse_incoming, self.counters.mse_incoming);
+        m!(
+            counter,
+            rqbit_mse_incoming_failed,
+            self.counters.mse_incoming_failed
+        );
         m!(
             gauge,
             rqbit_download_speed_bytes,

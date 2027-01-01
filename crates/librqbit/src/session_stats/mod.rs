@@ -16,7 +16,9 @@ gen_stats!(SessionCountersAtomic SessionCountersSnapshot, [
     fetched_bytes u64,
     uploaded_bytes u64,
     blocked_incoming u64,
-    blocked_outgoing u64
+    blocked_outgoing u64,
+    mse_incoming u64,
+    mse_incoming_failed u64
 ], []);
 
 pub struct SessionStats {

@@ -84,8 +84,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         }
 
         trace!(
-            "incoming connection: id={:?}",
-            try_decode_peer_id(incoming.handshake.peer_id)
+            "incoming connection: id={:?} encryption={:?}",
+            try_decode_peer_id(incoming.handshake.peer_id),
+            incoming.encryption
         );
 
         let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);

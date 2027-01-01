@@ -1,10 +1,6 @@
 //! What a peer connection is protected with (message stream encryption), and how a finished MSE
 //! handshake is put on the connection's halves. The handshake itself is the `mse` crate's.
 
-// Nothing in the session uses these yet: the listener and the dialer will. Remove this when
-// they do.
-#![allow(dead_code)]
-
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -34,6 +30,8 @@ impl PeerEncryption {
     }
 
     /// Whether the connection started with an MSE handshake.
+    // Not used by the incoming path; the outgoing path (dial fallback, stats) may need it.
+    #[allow(dead_code)]
     pub fn is_mse(self) -> bool {
         self != Self::None
     }

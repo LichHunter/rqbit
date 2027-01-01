@@ -368,6 +368,7 @@ async fn incoming_reply(hashes: InfoHashes, id: Id20, bit: bool) -> (Id20, Optio
                     writer: Box::new(writer),
                     read_buf,
                     handshake,
+                    encryption: crate::peer_encryption::PeerEncryption::None,
                 },
                 have_receiver,
             ),

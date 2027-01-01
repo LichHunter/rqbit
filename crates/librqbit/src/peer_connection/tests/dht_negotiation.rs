@@ -128,6 +128,7 @@ async fn connection_transcript(
                     writer: Box::new(writer),
                     read_buf,
                     handshake,
+                    encryption: crate::peer_encryption::PeerEncryption::None,
                 },
                 have_receiver,
             )
