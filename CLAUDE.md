@@ -4,7 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-rqbit is a BitTorrent client written in Rust with an HTTP API. The library (`librqbit`) can also be used standalone.
+librqbit is a BitTorrent engine library written in Rust, meant to be embedded in other clients.
+There is no client binary and no HTTP server; `Session` is the entry point.
 
 ## Build Commands
 
@@ -29,36 +30,28 @@ cargo fmt --all -- --check
 cargo clippy --all-targets
 ```
 
-## Development Server
+## Tests
 
+The protocol and interop test suites live under `crates/librqbit/tests`; see `PROTOCOL-TESTING.md`
+and `DEV-GUIDE.md` for the features and environment they need (`protocol-linux-tests`,
+`protocol-interop-tests`, the oracle Python, Postgres). `make test` runs the default suite.
+
+**IMPORTANT:** NEVER read large log files directly - they can grow to many gigabytes. ALWAYS filter
+with `rg` and limit output:
 ```bash
-# Run test server that simulates traffic. Points to http://localhost:3030 for the main session's API.
-# If you make changes to Rust this needs to be restarted.
-make testserver
-```
-
-### Log Files
-
-Both devserver and testserver write DEBUG-level logs to files:
-- **devserver**: `/tmp/rqbit-log` (env: `RQBIT_LOG_FILE`, `RQBIT_LOG_FILE_RUST_LOG`)
-- **testserver**: `/tmp/rqbit-simulate-traffic/testserver.log` (env: `TESTSERVER_LOG_FILE`, `TESTSERVER_LOG_FILE_RUST_LOG`)
-
-**IMPORTANT:** NEVER read log files directly - they can grow to many gigabytes. ALWAYS filter with `rg` and limit output:
-```bash
-rg "192.168.1.100" /tmp/rqbit-log | head -50      # search for peer address
-rg "ERROR" /tmp/rqbit-log | tail -100             # recent errors
-rg "abc123" /tmp/rqbit-log | head -20             # search for torrent hash
+rg "192.168.1.100" some.log | head -50      # search for peer address
+rg "ERROR" some.log | tail -100             # recent errors
+rg "abc123" some.log | head -20             # search for torrent hash
 ```
 
 ## Architecture
 
 ### Core Library (`crates/librqbit`)
-The main library - the binary is just a thin CLI wrapper. Key components:
+The engine library. Key components:
 
 - **Session** (`session.rs`): Central coordinator managing torrents, DHT, peer connections, and persistence. Entry point for the library.
 - **TorrentState** (`torrent_state/`): State machine for torrent lifecycle - initializing, live (downloading/seeding), paused
 - **Storage** (`storage/`): Pluggable storage backends (filesystem, mmap) with middleware support (caching, timing)
-- **HTTP API** (`http_api/`): REST API handlers for torrent management, streaming, DHT stats
 
 ### Supporting Crates
 - `bencode` - Bencode serialization/deserialization
@@ -66,7 +59,7 @@ The main library - the binary is just a thin CLI wrapper. Key components:
 - `peer_binary_protocol` - BitTorrent peer wire protocol
 - `tracker_comms` - HTTP/UDP tracker communication
 - `upnp` - Port forwarding
-- `upnp-serve` - UPnP Media Server
+- `librqbit_mse` - Message stream encryption (MSE/PE)
 - `librqbit_core` - Shared types (magnet links, torrent metainfo, peer IDs)
 - `buffers` - Binary buffer utilities, small wrappers around bytes::Bytes and &[u8].
 - `sha1w` - SHA1 wrapper (supports crypto-hash or openssl backends)

@@ -1159,11 +1159,10 @@ The storage layer checks the joined path again.
 - A proxy that resolves names itself (`socks5h`, an HTTP proxy from the environment) cannot be
   pinned to the address that was judged. rqbit's own proxy option accepts `socks5://` only.
 - Host names in a tracker's response (peers) are not filtered; at most 50 are used.
-- The HTTP API returns the full URLs of web seeds (a client needs them to remove one); stats,
-  errors and logs have the redacted form.
 - If a peer takes the first piece of a batch before the request is sent, the request still asks
   for that piece and drops it: one wasted piece in a narrow window.
-- There is no CLI subcommand to add or remove a web seed of a running torrent; the API has it.
+- Web seeds of a running torrent are managed through the library (`ManagedTorrent::add_web_seed`
+  / `remove_web_seed`); there is no CLI or HTTP surface. Stats, errors and logs redact URL secrets.
 - Hybrid LSD downloads time out once in a while under extreme load (about 40 busy tasks): not
   explained. `protocol_phase5_nat` has fixed sleeps of 12 s and 22 s and failed once in a run
   while the disk was full: not explained. `tests::e2e::test_e2e_download_tcp` times out when two

@@ -1,141 +1,53 @@
-[![crates.io](https://img.shields.io/crates/v/rqbit.svg)](https://crates.io/crates/rqbit)
 [![crates.io](https://img.shields.io/crates/v/librqbit.svg)](https://crates.io/crates/librqbit)
 [![docs.rs](https://img.shields.io/docsrs/librqbit.svg)](https://docs.rs/librqbit/latest/librqbit/)
 
-# rqbit - bittorrent client in Rust
+# librqbit — a BitTorrent engine library in Rust
 
-**rqbit** is a bittorrent client written in Rust. Has an HTTP API, and can be used as a library.
+**librqbit** is a BitTorrent engine written in Rust, meant to be embedded in other programs. It
+provides the session, peer protocol, DHT, trackers, storage, web seeds and message stream
+encryption as a library; there is no bundled client binary or HTTP server. Build your own client
+on top of [`Session`](https://docs.rs/librqbit/latest/librqbit/struct.Session.html).
 
-## Usage quick start
+## Usage
 
-### Optional - start the server
+Add a torrent to a session and drive it through its handle:
 
-Assuming you are downloading to ~/Downloads.
+```rust
+use librqbit::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
 
-    rqbit server start ~/Downloads
+let session = Session::new_with_opts(
+    "~/Downloads".into(),
+    SessionOptions::default(),
+).await?;
 
-### Download torrents
+let handle = session
+    .add_torrent(
+        AddTorrent::from_url("magnet:?xt=urn:btih:..."),
+        Some(AddTorrentOptions::default()),
+    )
+    .await?
+    .into_handle()
+    .expect("the torrent was added");
 
-Assuming you are downloading to ~/Downloads. By default it'll download to current directory.
-
-    rqbit download [-o ~/Downloads] 'magnet:?....' [https?://url/to/.torrent] [/path/to/local/file.torrent]
-
-## Streaming support
-
-rqbit can stream torrent files and smartly block the stream until the pieces are available. The pieces getting streamed are prioritized. All of this allows you to seek and live stream videos for example.
-
-You can also stream to e.g. VLC or other players with HTTP URLs. Supports seeking too (through various range headers).
-The streaming URLs look like http://IP:3030/torrents/<torrent_id>/stream/<file_id>
-
-## Integrated UPnP Media Server
-
-rqbit can advertise managed torrents to LAN, e.g. your TVs and stream torrents there (without transcoding). Seeking to arbitrary points in the videos is supported too.
-
-Usage from CLI
-
-```
-rqbit --enable-upnp-server server start ...
+handle.wait_until_completed().await?;
 ```
 
-## IPv6
+A handle exposes pause/resume, file selection, stats, web seeds and the torrent's identity
+(`version()`, `info_hashes()`). See the [API docs](https://docs.rs/librqbit) and the integration
+tests under `crates/librqbit/tests` for end-to-end examples.
 
-rqbit supports IPv6. By default it listens on all interfaces in dualstack mode. It can work even if there's no IPv6 enabled.
+## Features
 
-## Shell completions
-
-Assuming bash, add this to your `~/.bashrc`. Modify for your shell of choice.
-
-```
-eval "$(rqbit completions bash)"
-```
-
-## Socks proxy support
-
-```
-rqbit --socks-url socks5://[username:password]@host:port ...
-```
-
-## Watching a directory for .torrents
-
-```
-rqbit server start --watch-folder [path] /download/path
-```
-
-## Systemd socket activation
-
-rqbit can be started on-demand via [systemd socket activation](https://0pointer.de/blog/projects/socket-activation.html) by installing the [service and socket systemd units](systemd) into `$XDG_CONFIG_HOME/systemd/user/` (`~/.config/systemd/user`) and customizing them to your needs. If the associated [`rqbit.conf`](systemd/rqbit.conf) file is installed in `$XDG_CONFIG_HOME/rqbit/rqbit.conf` (`~/.config/rqbit/rqbit.conf`), it will be used to configure `rqbit` when started via the provided systemd unit.
-
-## Performance
-
-Anecdotally from a few reports, rqbit is faster than other clients they've tried, at least with their default settings.
-
-Memory usage for the server is usually within a few tens of megabytes, which makes it great for e.g. RaspberryPI.
-
-I've got a report that rqbit can saturate a 20Gbps link, although I don't have the hardware to confirm.
-
-## Installation
-
-There are pre-built binaries in [Releases](https://github.com/ikatson/rqbit/releases).
-
-[![](https://repology.org/badge/vertical-allrepos/rqbit.svg)](https://repology.org/project/rqbit/versions)
-
-### Homebrew
-
-**rqbit** can be installed using Homebrew.
-```sh
-brew install rqbit
-```
-
-### Cargo
-
-If you have the Rust toolchain installed then you can use the following.
-```sh
-cargo install rqbit
-```
-
-## Docker
-
-Docker images are published at [ikatson/rqbit](https://hub.docker.com/r/ikatson/rqbit)
-
-## Build
-
-Just a regular Rust binary build process.
-
-    cargo build --release
-
-## Some useful options
-
-Run ```rqbit --help``` to see all available CLI options.
-
-### -v <log-level>
-
-Increase verbosity. Possible values: trace, debug, info, warn, error.
-
-### --list
-
-Will print the contents of the torrent file or the magnet link.
-
-### --overwrite
-
-If you want to resume downloading a file that already exists, you'll need to add this option.
-
-### -r / --filename-re
-
-Use a regex here to select files by their names.
-
-### --encryption <disabled|enabled|required>
-
-Message stream encryption (MSE/PE, the protocol obfuscation that most clients have; also env `RQBIT_ENCRYPTION`).
-
-- `enabled` (default): accepts plain and MSE connections. Dials MSE first and, if that fails, connects again plain (`--encryption-first plain` reverses the order).
-- `required`: only MSE. Plain connections are refused, and peers that do not speak MSE are not connected to.
-- `disabled`: no MSE. A peer that starts MSE is closed.
-
-`--encryption-level <plaintext|rc4|both>` says how the stream is protected after the handshake (default `both`). The side that receives chooses: rqbit picks RC4 unless `--no-prefer-rc4`; a peer that rqbit dials picks by its own setting (libtorrent picks plain data by default; to insist on RC4 use `--encryption required --encryption-level rc4`, because with `enabled` a peer that cannot take an RC4-only offer is dialed again plain). `--mse-timeout` (default 5s) bounds the handshake, and is what a peer that ignores MSE and waits for a plain handshake costs before the plain connection is tried.
-
-MSE hides BitTorrent from filters that look for its handshake. It is obfuscation, not security: the key exchange is not authenticated (a man in the middle is not stopped), the keys are 768 bits and the cipher is RC4. `GET /torrents/{id_or_infohash}/peer_stats` shows `encryption` (`none`, `plaintext` or `rc4`) for each live peer.
-
-## Features (not exhaustive)
+- Sequential downloading, resume of files already on disk, and selective downloading.
+- DHT (BEP 5/32), PEX (BEP 11), local service discovery (BEP 14) and HTTP/UDP trackers.
+- Magnet links, including `btmh` (BEP 53) and file selection via `so`.
+- uTP (BEP 29) alongside TCP, with IPv6/dualstack listeners (BEP 7).
+- Message stream encryption (MSE/PE), see below.
+- BEP 19 web seeds, BEP 47 padding files and extended attributes, BEP 52 (v2/hybrid) identity.
+- UPnP port forwarding to your router.
+- Fastresume (no rehashing), download/upload rate limiting.
+- Session persistence (JSON on disk, or Postgres with the `postgres` feature).
+- Streaming reads that block until the pieces are available, with seeking.
 
 ### Supported BEPs
 
@@ -148,127 +60,68 @@ MSE hides BitTorrent from filters that look for its handshake. It is obfuscation
 - [BEP-12: Multitracker Metadata Extension](https://www.bittorrent.org/beps/bep_0012.html)
 - [BEP-14: Local service discovery](https://www.bittorrent.org/beps/bep_0014.html)
 - [BEP-15: UDP Tracker Protocol](https://www.bittorrent.org/beps/bep_0015.html)
+- [BEP-19: Web seeds](https://www.bittorrent.org/beps/bep_0019.html)
 - [BEP-20: Peer ID Conventions](https://www.bittorrent.org/beps/bep_0020.html)
 - [BEP-23: Tracker Returns Compact Peer Lists](https://www.bittorrent.org/beps/bep_0023.html)
 - [BEP-27: Private Torrents](https://www.bittorrent.org/beps/bep_0027.html)
 - [BEP-29: uTorrent Transport Protocol](https://www.bittorrent.org/beps/bep_0029.html)
 - [BEP-32: IPv6 extension for DHT](https://www.bittorrent.org/beps/bep_0032.html)
 - [BEP-47: Padding files and extended file attributes](https://www.bittorrent.org/beps/bep_0047.html)
+- [BEP-52: BitTorrent v2](https://www.bittorrent.org/beps/bep_0052.html)
 - [BEP-53: Magnet URI extension - Select specific file indices for download](https://www.bittorrent.org/beps/bep_0053.html)
+- [BEP-55: Holepunch](https://www.bittorrent.org/beps/bep_0055.html)
 
-### Some supported features
+## Message stream encryption (MSE/PE)
 
-- Sequential downloading (the default and only option)
-- Resume downloading file(s) if they already exist on disk
-- Selective downloading using a regular expression for filename
-- DHT support. Allows magnet links to work, and makes more peers available.
-- HTTP API
-- Pausing / unpausing / deleting (with files or not) APIs
-- Stateful server
-- Streaming, with seeking
-- UPNP port forwarding to your router
-- UPNP Media Server
-- Fastresume (no rehashing)
-- Download / upload rate limiting
-- Prometheus metrics at ```/metrics``` and ```/torrents/<id_or_infohash>/peer_stats/prometheus```
+MSE is the protocol obfuscation most clients support. It is configured per connection through
+`PeerConnectionOptions::encryption` (`EncryptionOptions`):
 
-## HTTP API
+- `Enabled` (default): accepts plain and MSE connections. Dials MSE first and, if that fails,
+  connects again plain (`OutgoingFirst` reverses the order).
+- `Required`: only MSE. Plain connections are refused, and peers that do not speak MSE are not
+  connected to.
+- `Disabled`: no MSE. A peer that starts MSE is closed.
 
-By default it listens on http://127.0.0.1:3030.
+`EncryptionLevel` (`Plaintext`, `Rc4`, `Both`) says how the stream is protected after the
+handshake. The receiving side chooses; `prefer_rc4` picks RC4 unless turned off.
 
-```
-curl -s 'http://127.0.0.1:3030/'
+MSE hides BitTorrent from filters that look for its handshake. It is obfuscation, not security:
+the key exchange is not authenticated (a man in the middle is not stopped), the keys are 768 bits
+and the cipher is RC4. Per-peer stats report the negotiated `encryption` (`none`, `plaintext` or
+`rc4`).
 
-{
-  "apis": {
-    "GET /": "list all available APIs",
-    "GET /dht/stats": "DHT stats",
-    "GET /dht/table": "DHT routing table",
-    "GET /metrics": "Prometheus metrics",
-    "GET /stats": "Global session stats",
-    "GET /stream_logs": "Continuously stream logs",
-    "GET /torrents": "List torrents",
-    "GET /torrents/playlist": "Playlist for supported players",
-    "GET /torrents/{id_or_infohash}": "Torrent details",
-    "GET /torrents/{id_or_infohash}/haves": "The bitfield of have pieces",
-    "GET /torrents/{id_or_infohash}/metadata": "Download the corresponding torrent file",
-    "GET /torrents/{id_or_infohash}/peer_stats": "Per peer stats",
-    "GET /torrents/{id_or_infohash}/peer_stats/prometheus": "Per peer stats in prometheus format",
-    "GET /torrents/{id_or_infohash}/playlist": "Playlist for supported players",
-    "GET /torrents/{id_or_infohash}/stats/v1": "Torrent stats",
-    "GET /torrents/{id_or_infohash}/stream/{file_idx}": "Stream a file. Accepts Range header to seek.",
-    "GET /torrents/{id_or_infohash}/web_seeds": "The BEP 19 web seeds of the torrent: {\"web_seeds\": [{\"id\": 0, \"url\": \"http://...\"}]}. The URL is redacted (a query string is ?[redacted], no fragment); remove by id",
-    "DELETE /torrents/{id_or_infohash}/web_seeds": "Remove a web seed by its stable id, which stops being used at once and does not come back after a restart. JSON body {\"id\": 0}. 200 {\"removed\": bool, \"web_seeds\": [...]} (removed is false if it was not there), 400 if the body is not {\"id\": <number>}",
-    "POST /rust_log": "Set RUST_LOG to this post launch (for debugging)",
-    "POST /torrents": "Add a torrent here. magnet: or http:// or a local file.",
-    "POST /torrents/create": "Create a torrent and start seeding. Body should be a local folder",
-    "POST /torrents/resolve_magnet": "Resolve a magnet to torrent file bytes",
-    "POST /torrents/{id_or_infohash}/add_peers": "Add peers (newline-delimited)",
-    "POST /torrents/{id_or_infohash}/delete": "Forget about the torrent, remove the files",
-    "POST /torrents/{id_or_infohash}/forget": "Forget about the torrent, keep the files",
-    "POST /torrents/{id_or_infohash}/pause": "Pause torrent",
-    "POST /torrents/{id_or_infohash}/start": "Resume torrent",
-    "POST /torrents/{id_or_infohash}/web_seeds": "Add a web seed, used at once if the torrent is live. JSON body {\"url\": \"http://...\"}. 200 {\"added\": bool, \"id\": 0, \"web_seeds\": [...]} (added is false if it was there; id is the web seed's stable id), 400 if the URL is not a web seed, 409 if the torrent has 32 already",
-    "POST /torrents/{id_or_infohash}/update_only_files": "Change the selection of files to download. You need to POST json of the following form {\"only_files\": [0, 1, 2]}"
-  },
-  "server": "rqbit",
-  "version": "9.0.0-beta.1"
-}
+## Building and testing
+
+A regular Rust library build:
+
+```sh
+cargo build --workspace
+cargo test --workspace
 ```
 
-### Basic auth
-
-For HTTP API basic authentication set RQBIT_HTTP_BASIC_AUTH_USERPASS environment variable.
-
-```
-RQBIT_HTTP_BASIC_AUTH_USERPASS=username:password rqbit server start ...
-```
-
-### Add torrent through HTTP API
-
-`curl -d 'magnet:?...' http://127.0.0.1:3030/torrents`
-
-OR
-
-`curl -d 'http://.../file.torrent' http://127.0.0.1:3030/torrents`
-
-OR
-
-`curl --data-binary @/tmp/xubuntu-23.04-minimal-amd64.iso.torrent http://127.0.0.1:3030/torrents`
-
-Supported query parameters, all optional:
-
-- overwrite=true|false
-- only_files_regex - the regular expression string to match filenames
-- output_folder - the folder to download to. If not specified, defaults to the one that rqbit server started with
-- list_only=true|false - if you want to just list the files in the torrent instead of downloading
+`make build`, `make test`, `make lint` and `make fmt` wrap the same commands. The development
+shell is managed by [devenv](https://devenv.sh) (`devenv shell`); see `DEV-GUIDE.md` and
+`PROTOCOL-TESTING.md` for the protocol and interop test suites and the features they need.
 
 ## Code organization
 
-- crates/rqbit - main binary
-- crates/librqbit - main library
-- crates/librqbit-core - torrent utils
-- crates/bencode - bencode serializing/deserializing
-- crates/buffers - wrappers around binary buffers
-- crates/clone_to_owned - a trait to make something owned
-- crates/sha1w - wrappers around sha1 libraries
-- crates/peer_binary_protocol - the protocol to talk to peers
-- crates/dht - Distributed Hash Table implementation
-- crates/upnp - upnp port forwarding
-- crates/upnp_serve - upnp MediaServer
-- [librqbit-utp](https://github.com/ikatson/librqbit-utp/) - uTP protocol
-- [librqbit-dualstack-sockets](https://github.com/ikatson/librqbit-dualstack-sockets) - cross-platform IPv6+IPv4 listeners with canonical IPs
+- crates/librqbit — the engine library (session, storage, web seeds, persistence)
+- crates/librqbit_core — torrent metainfo, magnets, hash ids
+- crates/bencode — bencode serializing/deserializing
+- crates/buffers — wrappers around binary buffers
+- crates/clone_to_owned — a trait to make something owned
+- crates/sha1w — wrappers around sha1 libraries
+- crates/librqbit_mse — message stream encryption
+- crates/peer_binary_protocol — the protocol to talk to peers
+- crates/dht — Distributed Hash Table implementation
+- crates/upnp — UPnP port forwarding
+- crates/tracker_comms — HTTP/UDP tracker communication
+- crates/librqbit_lsd — local service discovery
+- [librqbit-utp](https://github.com/ikatson/librqbit-utp/) — uTP protocol
+- [librqbit-dualstack-sockets](https://github.com/ikatson/librqbit-dualstack-sockets) — cross-platform IPv6+IPv4 listeners with canonical IPs
 
 ## Motivation
 
-This project began purely out of my enjoyment of writing code in Rust. I wasn’t satisfied with my regular BitTorrent client and wanted to see how much effort it would take to build one from scratch. Starting with the bencode protocol, then the peer protocol, it gradually evolved into what it is today.
-
-## Donations and sponsorship
-
-If you love rqbit, please consider donating through one of these methods. With enough support, I might be able to make this my full-time job one day — which would be amazing!
-
-- [Github Sponsors](https://github.com/sponsors/ikatson)
-- Crypto
-  - ETH (Ethereum) 0x68c54b26b5372d5f091b6c08cc62883686c63527
-  - XMR (Monero) 49LcgFreJuedrP8FgnUVB8GkAyoPX7A9PjWfKZA1hNYz5vPCEcYQ9HzKr3pccGR6Lc3V3hn52bukwZShLDhZsk57V41c2ea
-  - XNO (Nano) nano_1ghid3z6x41x8cuoffb6bbrt4e14wsqdbyqwp5d8rk166meo3h77q7mkjusr
+This project began purely out of the enjoyment of writing code in Rust — starting with the bencode
+protocol, then the peer protocol, and gradually evolving into a full engine. This fork keeps the
+engine as a library for embedding in other clients.
