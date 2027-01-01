@@ -181,6 +181,11 @@ fn persistent_options(persistence: &Path) -> SessionOptions {
         disable_local_service_discovery: true,
         ipv4_only: true,
         listen: None,
+        // The peers are scripted: no MSE key exchange before their handshake.
+        connect: Some(librqbit::ConnectionOptions {
+            peer_opts: Some(common::plain_peer_opts()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 }

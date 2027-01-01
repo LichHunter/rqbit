@@ -2,8 +2,9 @@ use std::{ops::Deref, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, ConnectionOptions, ListenerMode, ListenerOptions,
-    ManagedTorrent, Session, SessionOptions, WebSeedOptions,
+    AddTorrent, AddTorrentOptions, ConnectionOptions, EncryptionOptions, EncryptionPolicy,
+    ListenerMode, ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
+    WebSeedOptions,
 };
 use librqbit_protocol_test_support::fixtures::TorrentFixture;
 use tokio::time::timeout;
@@ -12,6 +13,24 @@ use tokio::time::timeout;
 pub mod dht_root;
 
 pub const DEADLINE: Duration = Duration::from_secs(30);
+
+/// Peer options for a session that connects to, or is connected to by, a peer that a test
+/// scripts byte by byte: no message stream encryption.
+///
+/// Dialing MSE first is the default, and a scripted peer that reads the BitTorrent handshake
+/// (or a transcript of the wire) sees the key exchange instead. The tests that use this are
+/// about the BitTorrent protocol, not about encryption: MSE has tests of its own
+/// (`protocol_mse_*`, and the `librqbit-mse` crate), and there the peer speaks it.
+#[allow(dead_code)]
+pub fn plain_peer_opts() -> PeerConnectionOptions {
+    return PeerConnectionOptions {
+        encryption: Some(EncryptionOptions {
+            policy: EncryptionPolicy::Disabled,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+}
 
 pub struct LocalSession(Arc<Session>);
 
@@ -65,6 +84,7 @@ impl LocalSession {
                     }),
                     connect: Some(ConnectionOptions {
                         enable_tcp: mode.tcp_enabled(),
+                        peer_opts: Some(plain_peer_opts()),
                         ..Default::default()
                     }),
                     ..Default::default()

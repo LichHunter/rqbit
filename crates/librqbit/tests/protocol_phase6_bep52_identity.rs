@@ -8,6 +8,9 @@
 //! The hybrids built here have a valid v2 half (slice 2 validates it): a `file tree` with the
 //! real `pieces root`, and the matching `piece layers`.
 
+#[allow(dead_code)]
+mod common;
+
 use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -221,7 +224,8 @@ impl TestSession {
                             read_write_timeout: Some(Duration::from_secs(5)),
                             keep_alive_interval: Some(Duration::from_secs(60)),
                             idle_timeout: None,
-                            encryption: None,
+                            // The peers are scripted: no MSE key exchange before their handshake.
+                            encryption: common::plain_peer_opts().encryption,
                         }),
                         ..Default::default()
                     }),

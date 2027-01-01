@@ -422,6 +422,8 @@ async fn private_tracker_fallback_retires_peers_and_forbids_external_discovery_a
                     ipv4_only: true,
                     connect: Some(ConnectionOptions {
                         enable_tcp: true,
+                        // The peers are scripted: no MSE key exchange before their handshake.
+                        peer_opts: Some(common::plain_peer_opts()),
                         ..Default::default()
                     }),
                     trackers: [global.url().parse()?].into_iter().collect(),

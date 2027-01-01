@@ -102,6 +102,7 @@ async fn connection_transcript(
         Some(PeerConnectionOptions {
             connect_timeout: Some(Duration::from_secs(5)),
             read_write_timeout: Some(Duration::from_secs(5)),
+            encryption: super::no_encryption(),
             ..Default::default()
         }),
         BlockingSpawner::new(1),

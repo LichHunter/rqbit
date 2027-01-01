@@ -237,6 +237,7 @@ async fn outgoing_transcript(
         Some(PeerConnectionOptions {
             connect_timeout: Some(Duration::from_secs(5)),
             read_write_timeout: Some(Duration::from_millis(500)),
+            encryption: super::no_encryption(),
             ..Default::default()
         }),
         BlockingSpawner::new(1),
@@ -327,6 +328,7 @@ async fn incoming_reply(hashes: InfoHashes, id: Id20, bit: bool) -> (Id20, Optio
         NoHandler::default(),
         Some(PeerConnectionOptions {
             read_write_timeout: Some(Duration::from_millis(500)),
+            encryption: super::no_encryption(),
             ..Default::default()
         }),
         BlockingSpawner::new(1),

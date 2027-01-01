@@ -1,5 +1,8 @@
 #![allow(clippy::needless_return)]
 
+#[allow(dead_code)]
+mod common;
+
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -39,7 +42,11 @@ async fn session(root: &TempDir) -> Result<Arc<Session>> {
                     enable_upnp_port_forwarding: false,
                     ..Default::default()
                 }),
-                connect: Some(ConnectionOptions::default()),
+                // The peers are scripted: no MSE key exchange in front of their handshake.
+                connect: Some(ConnectionOptions {
+                    peer_opts: Some(common::plain_peer_opts()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         ),

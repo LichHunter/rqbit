@@ -1,5 +1,8 @@
 #![allow(clippy::needless_return)]
 
+#[allow(dead_code)]
+mod common;
+
 use std::{
     collections::HashSet, io::ErrorKind, net::SocketAddr, num::NonZeroU32, path::Path, sync::Arc,
     time::Duration,
@@ -54,7 +57,11 @@ impl FastSession {
                         enable_upnp_port_forwarding: false,
                         ..Default::default()
                     }),
-                    connect: Some(ConnectionOptions::default()),
+                    // The peers are scripted: no MSE key exchange in front of their handshake.
+                    connect: Some(ConnectionOptions {
+                        peer_opts: Some(common::plain_peer_opts()),
+                        ..Default::default()
+                    }),
                     ratelimits: LimitsConfig {
                         upload_bps,
                         download_bps: None,

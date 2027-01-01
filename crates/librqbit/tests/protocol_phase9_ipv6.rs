@@ -248,6 +248,8 @@ impl V6Session {
                     }),
                     connect: Some(ConnectionOptions {
                         enable_tcp: true,
+                        // The peers are scripted: no MSE key exchange before their handshake.
+                        peer_opts: Some(common::plain_peer_opts()),
                         ..Default::default()
                     }),
                     ..Default::default()

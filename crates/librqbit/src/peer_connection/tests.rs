@@ -33,6 +33,17 @@ use super::{
     PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     reader::map_handshake_buffer, writer::writer_extension_enabled,
 };
+
+/// What a test that scripts the peer's side of the BitTorrent handshake byte by byte sets as
+/// `PeerConnectionOptions::encryption`: no message stream encryption, whose key exchange such a
+/// peer would see in front of the handshake it reads. The tests that do speak MSE are in
+/// `mse_outgoing`.
+fn no_encryption() -> Option<mse::EncryptionOptions> {
+    return Some(mse::EncryptionOptions {
+        policy: mse::EncryptionPolicy::Disabled,
+        ..Default::default()
+    });
+}
 use crate::{
     Error, Result,
     read_buf::ReadBuf,

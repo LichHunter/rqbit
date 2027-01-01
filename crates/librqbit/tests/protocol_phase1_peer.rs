@@ -1,5 +1,8 @@
 #![allow(clippy::needless_return)]
 
+#[allow(dead_code)]
+mod common;
+
 use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -42,7 +45,11 @@ impl LocalSession {
                         enable_upnp_port_forwarding: false,
                         ..Default::default()
                     }),
-                    connect: Some(ConnectionOptions::default()),
+                    // The peers are scripted: no MSE key exchange in front of their handshake.
+                    connect: Some(ConnectionOptions {
+                        peer_opts: Some(common::plain_peer_opts()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
             )

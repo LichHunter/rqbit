@@ -123,6 +123,18 @@ If you want to resume downloading a file that already exists, you'll need to add
 
 Use a regex here to select files by their names.
 
+### --encryption <disabled|enabled|required>
+
+Message stream encryption (MSE/PE, the protocol obfuscation that most clients have; also env `RQBIT_ENCRYPTION`).
+
+- `enabled` (default): accepts plain and MSE connections. Dials MSE first and, if that fails, connects again plain (`--encryption-first plain` reverses the order).
+- `required`: only MSE. Plain connections are refused, and peers that do not speak MSE are not connected to.
+- `disabled`: no MSE. A peer that starts MSE is closed.
+
+`--encryption-level <plaintext|rc4|both>` says how the stream is protected after the handshake (default `both`). The side that receives chooses: rqbit picks RC4 unless `--no-prefer-rc4`; a peer that rqbit dials picks by its own setting (libtorrent picks plain data by default, so use `rc4` to insist on RC4). `--mse-timeout` (default 5s) bounds the handshake, and is what a peer that ignores MSE and waits for a plain handshake costs before the plain connection is tried.
+
+MSE hides BitTorrent from filters that look for its handshake. It is obfuscation, not security: the key exchange is not authenticated (a man in the middle is not stopped), the keys are 768 bits and the cipher is RC4. `GET /torrents/{id_or_infohash}/peer_stats` shows `encryption` (`none`, `plaintext` or `rc4`) for each live peer.
+
 ## Features (not exhaustive)
 
 ### Supported BEPs

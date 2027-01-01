@@ -1058,6 +1058,8 @@ async fn dht_session(root: &Path, root_node: &LocalDht) -> Result<Arc<Session>> 
                 }),
                 connect: Some(ConnectionOptions {
                     enable_tcp: true,
+                    // The peers are scripted: no MSE key exchange before their handshake.
+                    peer_opts: Some(common::plain_peer_opts()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1359,6 +1361,8 @@ async fn try_tracker_and_dht_session(root: &Path, bootstrap: SocketAddr) -> Resu
                 }),
                 connect: Some(ConnectionOptions {
                     enable_tcp: true,
+                    // The peers are scripted: no MSE key exchange before their handshake.
+                    peer_opts: Some(common::plain_peer_opts()),
                     ..Default::default()
                 }),
                 ..Default::default()
