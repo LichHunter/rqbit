@@ -44,6 +44,11 @@ pub enum Error {
     #[error("timeout {0}")]
     Timeout(&'static str),
 
+    /// The encryption (MSE) handshake of a connection we dialed did not complete. The connection
+    /// is closed; when the policy allows, a plain one is tried before this reaches a caller.
+    #[error("encryption handshake with the peer failed: {0}")]
+    MseHandshake(#[source] mse::MseError),
+
     #[error("peer disconnected while reading handshake")]
     PeerDisconnectedReadingHandshake,
     #[error("peer disconnected")]

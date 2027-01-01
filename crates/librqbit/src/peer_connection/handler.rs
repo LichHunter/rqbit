@@ -14,7 +14,7 @@ use peer_binary_protocol::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::stream_connect::ConnectionKind;
+use crate::{peer_encryption::PeerEncryption, stream_connect::ConnectionKind};
 
 pub trait PeerConnectionHandler {
     fn dht_port(&self) -> Option<u16> {
@@ -28,7 +28,16 @@ pub trait PeerConnectionHandler {
     fn send_initial_unchoke(&self) -> bool {
         return true;
     }
+    /// The transport is connected (TCP, uTP or SOCKS), before any handshake. Called once per
+    /// dialed peer: when the first connection succeeds, even if a second one is made afterwards
+    /// to retry without (or with) encryption.
     fn on_connected(&self, _connection_time: Duration) {}
+    /// How a dialed connection is protected: called once, with the peer's handshake accepted and
+    /// right before [`Self::on_protocol_negotiated`]. `PeerEncryption::None` is a plain
+    /// connection (policy `Disabled`, or the fallback after a failed MSE attempt). Only
+    /// `manage_peer_outgoing` calls it; what an incoming connection has is known to whoever
+    /// accepted it.
+    fn on_encryption_negotiated(&self, _encryption: PeerEncryption) {}
     /// Whether we are currently waiting for the peer to send us data (e.g. we have
     /// outstanding requests to it). While true, a silent peer is dropped after
     /// `read_write_timeout`; otherwise it may stay idle up to `idle_timeout`, as it is only

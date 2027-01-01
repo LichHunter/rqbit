@@ -30,7 +30,7 @@ impl PeerEncryption {
     }
 
     /// Whether the connection started with an MSE handshake.
-    // Not used by the incoming path; the outgoing path (dial fallback, stats) may need it.
+    // Neither the listener nor the dialer uses it: it is for the peer stats.
     #[allow(dead_code)]
     pub fn is_mse(self) -> bool {
         self != Self::None
@@ -42,6 +42,8 @@ pub(crate) struct Encrypted {
     pub encryption: PeerEncryption,
     /// The torrent the handshake was about: what the peer asked for (incoming) or what we asked
     /// for (outgoing).
+    // The dialer knows it already; the incoming path reads it (it is what the peer asked for).
+    #[allow(dead_code)]
     pub skey: mse::Skey,
     /// Reads the connection decrypted, starting with the initial payload the peer sent with its
     /// handshake (incoming) or what came with the reply (outgoing).

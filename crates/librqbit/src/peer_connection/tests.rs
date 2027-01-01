@@ -2,6 +2,7 @@ mod bep52_handshake;
 mod dht_negotiation;
 mod extension_runtime;
 mod idle_timeout;
+mod mse_outgoing;
 
 use std::{
     sync::{

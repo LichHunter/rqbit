@@ -1,5 +1,6 @@
 #![allow(clippy::needless_return)]
 
+mod dial;
 mod handler;
 mod handshake;
 mod options;

@@ -1,19 +1,11 @@
-use std::time::{Duration, Instant};
-
 use futures::TryFutureExt;
 use librqbit_core::{hash_id::Id20, lengths::ValidPieceIndex, peer_id::try_decode_peer_id};
 use peer_binary_protocol::{Handshake, MAX_MSG_LEN};
 use tokio::io::AsyncWriteExt;
-use tracing::{Instrument, trace, trace_span};
+use tracing::trace;
 
 use super::{ManagePeerArgs, PeerConnection, PeerConnectionHandler, WriterRequest, with_timeout};
-use crate::{
-    Error, Result,
-    read_buf::ReadBuf,
-    session::CheckedIncomingConnection,
-    stream_connect::ConnectionKind,
-    type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite},
-};
+use crate::{Error, Result, session::CheckedIncomingConnection};
 
 impl<H: PeerConnectionHandler> PeerConnection<H> {
     /// Whether `id` is the truncated v2 hash of the torrent.
@@ -123,92 +115,6 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             write_buf,
             read: incoming.reader,
             write: incoming.writer,
-            outgoing_chan,
-            have_broadcast,
-        })
-        .await
-    }
-
-    pub async fn manage_peer_outgoing(
-        &self,
-        outgoing_chan: tokio::sync::mpsc::UnboundedReceiver<WriterRequest>,
-        have_broadcast: tokio::sync::broadcast::Receiver<ValidPieceIndex>,
-    ) -> Result<()> {
-        let connect_timeout = self
-            .options
-            .connect_timeout
-            .unwrap_or_else(|| Duration::from_secs(10));
-
-        let now = Instant::now();
-        let (ckind, read, write) = with_timeout("connecting", connect_timeout, async {
-            if self.utp_only {
-                return self.connector.connect_utp(self.addr).await;
-            }
-            return self.connector.connect(self.addr).await;
-        })
-        .await?;
-
-        self.outgoing_handshake_and_manage(now, ckind, read, write, outgoing_chan, have_broadcast)
-            .instrument(trace_span!("", kind=%ckind))
-            .await
-    }
-
-    async fn outgoing_handshake_and_manage(
-        &self,
-        connect_started: Instant,
-        ckind: ConnectionKind,
-        mut read: BoxAsyncReadVectored,
-        mut write: BoxAsyncWrite,
-        outgoing_chan: tokio::sync::mpsc::UnboundedReceiver<WriterRequest>,
-        have_broadcast: tokio::sync::broadcast::Receiver<ValidPieceIndex>,
-    ) -> Result<()> {
-        self.handler.on_connected(connect_started.elapsed());
-        let rwtimeout = self.read_write_timeout();
-
-        let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
-        let dht_port = self.handler.dht_port().filter(|port| *port != 0);
-        let handshake = Handshake::new(self.info_hash, self.peer_id)
-            .with_fast(self.handler.fast_extension_enabled())
-            .with_dht(dht_port.is_some())
-            .with_v2(self.offers_upgrade());
-        let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
-        with_timeout(
-            "writing",
-            rwtimeout,
-            write
-                .write_all(&write_buf[..hsz])
-                .map_err(Error::WriteHandshake),
-        )
-        .await?;
-
-        let mut read_buf = ReadBuf::new();
-        let h = read_buf.read_handshake(&mut read, rwtimeout).await?;
-        let handshake_supports_extended = h.supports_extended();
-        let fast_negotiated = handshake.supports_fast() && h.supports_fast();
-        let dht_port = dht_port.filter(|_| h.supports_dht());
-        trace!(
-            peer_id=?h.peer_id,
-            decoded_id=?try_decode_peer_id(h.peer_id),
-            "connected",
-        );
-        let protocol_v2 = self.accept_outgoing_reply(&h).ok_or(Error::WrongInfoHash)?;
-
-        if h.peer_id == self.peer_id {
-            return Err(Error::ConnectingToOurselves);
-        }
-
-        self.handler.on_protocol_negotiated(protocol_v2);
-        self.handler.on_handshake(h, ckind).map_err(Error::Anyhow)?;
-        self.handler.on_dht_negotiated(dht_port.is_some());
-
-        self.manage_peer(ManagePeerArgs {
-            handshake_supports_extended,
-            fast_negotiated,
-            dht_port,
-            read_buf,
-            write_buf,
-            read,
-            write,
             outgoing_chan,
             have_broadcast,
         })
