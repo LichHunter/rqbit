@@ -316,6 +316,9 @@ async fn oracle_reports_an_rc4_connection_from_both_sides() -> Result<()> {
         receiver.selected_by_libtorrent()? == [mse::Crypto::Rc4],
         "{receiver:#?}"
     );
+    // What libtorrent sends as the initial payload of its MSE handshake is its BitTorrent
+    // handshake, 68 bytes: the handshake costs no round trip of its own.
+    ensure!(receiver.initial_payload_lengths()? == [68], "{receiver:#?}");
     ensure!(
         receiver.views.iter().all(|view| !view.outgoing),
         "{receiver:#?}"

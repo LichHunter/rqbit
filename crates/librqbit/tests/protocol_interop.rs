@@ -3,8 +3,12 @@
 #[path = "protocol_interop/bep52.rs"]
 mod bep52;
 mod common;
+#[path = "protocol_interop/mse_behaviour.rs"]
+mod mse_behaviour;
 #[path = "protocol_interop/mse_libtorrent.rs"]
 mod mse_libtorrent;
+#[path = "protocol_interop/mse_peer.rs"]
+mod mse_peer;
 #[path = "protocol_interop/raw_tap.rs"]
 mod raw_tap;
 #[path = "protocol_interop/utp_proxy.rs"]
@@ -553,7 +557,7 @@ fn parse_crypto(name: &str) -> Result<mse::Crypto> {
 }
 
 /// All the peer reports of an oracle started with `report_peers`, in the order they came.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct PeerReport {
     events: Vec<PeerEvent>,
     /// Each time a connection's flags changed: the new state.
@@ -625,6 +629,30 @@ impl PeerReport {
         return self.count_steps("attempting encrypted connection");
     }
 
+    /// The policy libtorrent logged for each connection it dialed (`outgoing encryption policy:
+    /// enabled`): `forced`, `enabled` or `disabled`.
+    fn outgoing_policies(&self) -> Vec<&str> {
+        return self
+            .steps()
+            .filter_map(|step| step.strip_prefix("outgoing encryption policy:"))
+            .map(str::trim)
+            .collect();
+    }
+
+    /// What libtorrent offered as the initiator of each MSE handshake (its log says `plaintext
+    /// rc4`, `rc4` or `plaintext` when it writes the crypto provide field), as a bit set.
+    fn offered_by_libtorrent(&self) -> Vec<u32> {
+        return self
+            .steps()
+            .filter_map(|step| match step {
+                "plaintext rc4" => Some(mse::CRYPTO_PLAINTEXT | mse::CRYPTO_RC4),
+                "rc4" => Some(mse::CRYPTO_RC4),
+                "plaintext" => Some(mse::CRYPTO_PLAINTEXT),
+                _ => None,
+            })
+            .collect();
+    }
+
     /// The `crypto_provide` of each MSE peer that dialed libtorrent, in the order they came.
     fn received_offers(&self) -> Result<Vec<Vec<mse::Crypto>>> {
         return self
@@ -637,6 +665,20 @@ impl PeerReport {
                     .split_whitespace()
                     .map(parse_crypto)
                     .collect()
+            })
+            .collect();
+    }
+
+    /// The length of the initial payload of each MSE peer that dialed libtorrent (`len(IA) : 68`).
+    fn initial_payload_lengths(&self) -> Result<Vec<usize>> {
+        return self
+            .steps()
+            .filter_map(|step| step.strip_prefix("len(IA) :"))
+            .map(|length| {
+                length
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("len(IA) {length:?}"))
             })
             .collect();
     }
@@ -664,6 +706,30 @@ impl PeerReport {
                 )
             })
             .collect();
+    }
+
+    /// What libtorrent said about the connection of the peer at `endpoint`.
+    fn events_of<'a>(&'a self, endpoint: &'a str) -> impl Iterator<Item = &'a PeerEvent> + 'a {
+        return self
+            .events
+            .iter()
+            .filter(move |event| event.endpoint == endpoint);
+    }
+
+    /// libtorrent took the stream key of the MSE handshake of `endpoint` for one of its torrents
+    /// (`stream key found, torrent located`).
+    fn located(&self, endpoint: &str) -> bool {
+        return self
+            .events_of(endpoint)
+            .filter_map(PeerEvent::encryption_step)
+            .any(|step| step == "stream key found, torrent located");
+    }
+
+    /// libtorrent ended the connection of `endpoint` (a disconnect or error alert).
+    fn ended(&self, endpoint: &str) -> bool {
+        return self
+            .events_of(endpoint)
+            .any(|event| event.kind == "disconnected" || event.kind == "error");
     }
 
     /// The disconnect and error alerts, in order.

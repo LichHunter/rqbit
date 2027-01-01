@@ -39,7 +39,7 @@ use super::{
     utp_proxy::UtpProxy,
 };
 
-const NAME: &str = "bep52set";
+pub(super) const NAME: &str = "bep52set";
 const PIECE_LENGTH: u32 = 32768;
 const LOCALHOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
@@ -49,7 +49,7 @@ const ID_HASHES: u8 = 22;
 
 /// (path, length, seed). `multi.bin` has 5 pieces and `sub/inner.bin` 2, so those two have piece
 /// layers. The others fit in a piece. The single-piece files have no layer.
-const FILES: [(&str, usize, u32); 5] = [
+pub(super) const FILES: [(&str, usize, u32); 5] = [
     ("a.bin", 1000, 1),
     ("exact.bin", 32768, 2),
     ("multi.bin", 151072, 3),
@@ -57,7 +57,7 @@ const FILES: [(&str, usize, u32); 5] = [
     ("tail.bin", 777, 6),
 ];
 
-fn content(len: usize, seed: u32) -> Vec<u8> {
+pub(super) fn content(len: usize, seed: u32) -> Vec<u8> {
     return (0..len as u32)
         .map(|i| (i.wrapping_mul(7).wrapping_add(seed) % 251) as u8)
         .collect();
@@ -73,7 +73,7 @@ fn write_dataset(root: &Path) -> Result<()> {
 }
 
 /// Every file of the dataset (or only `selected` ones) is byte-identical to what was written.
-fn verify_dataset(root: &Path, selected: Option<&[&str]>) -> Result<()> {
+pub(super) fn verify_dataset(root: &Path, selected: Option<&[&str]>) -> Result<()> {
     for (name, len, seed) in FILES {
         if selected.is_some_and(|selected| !selected.contains(&name)) {
             continue;
@@ -99,7 +99,7 @@ async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) -> Result<(
 // Identity
 // -------------------------------------------------------------------------------------------
 
-type Hex = (Option<String>, Option<String>);
+pub(super) type Hex = (Option<String>, Option<String>);
 
 fn hex_of(hashes: &InfoHashes) -> Hex {
     return (
@@ -121,16 +121,16 @@ fn v2_id(hashes: &InfoHashes) -> Result<[u8; 20]> {
 // -------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
-enum Maker {
+pub(super) enum Maker {
     Rqbit,
     Libtorrent,
 }
 
-struct Made {
-    bytes: bytes::Bytes,
-    file: std::path::PathBuf,
+pub(super) struct Made {
+    pub(super) bytes: bytes::Bytes,
+    pub(super) file: std::path::PathBuf,
     /// The identity as the maker reports it (libtorrent) or as rqbit computed it.
-    hex: Hex,
+    pub(super) hex: Hex,
     /// libtorrent's own list of files, padding entries included (for libtorrent-made torrents).
     lt_files: Vec<Value>,
 }
@@ -184,7 +184,7 @@ async fn oracle_make(
     return Ok(made);
 }
 
-async fn make(
+pub(super) async fn make(
     root: &Path,
     version: TorrentVersion,
     maker: Maker,
