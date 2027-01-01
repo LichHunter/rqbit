@@ -68,13 +68,13 @@
     > - `crates/dht/src/lib.rs:28`: not sure whether we should re-query
     > - `crates/dht/src/dht.rs:96`: move hard-coded value to configuration
     > - `crates/dht/src/persistence.rs:1`: persistence stores only the routing table; also needs at least the same socket address
-  - [ ] [P3] UPnP: IPv6 support (untested, no hardware) *(tags: code-todo upnp, priority: P3, id: i-fpoltnvb, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
-    > `crates/upnp/src/lib.rs:342`. Also `crates/upnp-serve/examples/upnp-stub-server.rs:26`: remove the vec provider from core code.
-  - [ ] [P3] Small leftovers: lengths test, create_torrent heuristic, api_error boxing, playlist EXTINF *(tags: code-todo, priority: P3, id: i-czki5x9m, created: 2026-12-30T17:08:28Z, updated: 2026-12-30T17:08:28Z)*
+  - [ ] [P3] UPnP: IPv6 support (untested, no hardware) *(tags: code-todo upnp, priority: P3, id: i-fpoltnvb, created: 2026-12-30T17:08:28Z, updated: 2027-01-01T13:13:06Z)*
+    > `crates/upnp/src/lib.rs:342`. (The upnp-serve stub-server vec-provider note was dropped with the UPnP media server crate.)
+  - [ ] [P3] Small leftovers: lengths test, create_torrent heuristic *(tags: code-todo, priority: P3, id: i-czki5x9m, created: 2026-12-30T17:08:28Z, updated: 2027-01-01T13:13:06Z)*
     > - `crates/librqbit_core/src/lengths.rs:162`: add a test
     > - `crates/librqbit/src/create_torrent_file.rs:190`: "make this smarter or smth"
-    > - `crates/librqbit/src/api_error.rs:105`: consider boxing all other errors into anyhow (CLAUDE.md prefers typed errors, so reconsider)
-    > - `crates/librqbit/src/http_api/handlers/playlist.rs:61`: add `#EXTINF:{duration}` and maybe codecs
+    > 
+    > (The api_error boxing and playlist EXTINF leftovers were dropped with the HTTP API.)
 - [ ] [P2] BEP and protocol follow-ups *(tags: protocol, priority: P2, id: i-88tw28uj, created: 2026-12-30T17:11:20Z, updated: 2026-12-30T17:20:01Z)*
   > Open follow-ups found while implementing the BEP phases (details in `PROTOCOL-TESTING.md`). Completed entries were not imported.
   - [x] [P1] BEP 16: superseed stalls on late availability *(tags: bep16 bug, progress: 100, id: i-7cwxarw7, created: 2026-12-30T17:11:43Z, updated: 2026-12-30T21:35:56Z)*
@@ -119,7 +119,7 @@
     > Untested platform; both are logged no-ops.
   - [ ] [P3] BEP 47: `sha1` hint is unused *(tags: bep47, priority: P3, id: i-l32753ac, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > Exposed as `FileInfo::sha1_hint` for BEP 38 local reuse; never used for integrity.
-  - [ ] [P2] BEP 47: `rqbit share` info hash depends on filesystem order *(tags: bep47 create, priority: P2, id: i-0yft11qv, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
+  - [ ] [P2] BEP 47: create_torrent info hash depends on filesystem order *(tags: bep47 create, priority: P2, id: i-0yft11qv, created: 2026-12-30T17:12:05Z, updated: 2027-01-01T13:13:06Z)*
     > Creation keeps walkdir order, so a multi-file info hash depends on filesystem directory order. Sorting would change existing hashes.
   - [ ] [P2] BEP 47: independent-client interop for padded/symlinked torrents *(tags: bep47 interop, priority: P2, id: i-a2vocnyx, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
     > Tested against our own fixtures only; add a libtorrent-created padded torrent to the interop suite.
@@ -135,8 +135,8 @@
     > Even right after serving a chunk; a narrow deviation from the spec's MUST NOT.
   - [x] [P1] `http-api` + `upnp-serve-adapter` without `tracing-subscriber-utils` does not compile *(tags: build bug, progress: 100, id: i-8kwr17p2, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T21:35:56Z)*
     > Fixed in 0715975f: the `/stream_logs` handler and its route are now gated on `tracing-subscriber-utils`. Checked with clippy (warnings denied) for `http-api,upnp-serve-adapter` and for `http-api,tracing-subscriber-utils`. The route is simply absent (404) when the feature is off; the `GET /stream_logs` line in the API root listing still mentions it.
-  - [ ] [P2] BEP 52 v2-only: magnet `so` indices differ from API file indices *(tags: bep52 api, priority: P2, id: i-wl530cwb, created: 2026-12-30T17:12:05Z, updated: 2026-12-30T17:12:05Z)*
-    > Magnet `so` counts only data files, but API `only_files` and file lists for v2-only torrents include the virtual gap pads. Consider hiding virtual pads from the API's user-facing indices. libtorrent's file indexes also include pads; interop selection resolves files by path.
+  - [ ] [P2] BEP 52 v2-only: magnet `so` indices differ from library file indices *(tags: bep52, priority: P2, id: i-wl530cwb, created: 2026-12-30T17:12:05Z, updated: 2027-01-01T13:13:06Z)*
+    > Magnet `so` counts only data files, but the library's `only_files` and file lists (`file_infos`) for v2-only torrents include the virtual gap pads. Consider hiding virtual pads from the library's user-facing indices. libtorrent's file indexes also include pads; interop selection resolves files by path.
   - [x] [P3] BEP 52: live peer transiently reports `protocol_v2=false` *(tags: bep52, priority: P3, progress: 100, id: i-sgec6ot3, created: 2026-12-30T17:12:05Z, updated: 2026-12-31T10:10:39Z)*
     > Fixed in 90ef08e1: LivePeerState::{supports_v2, protocol_v2} are None until on_handshake sets them, so a snapshot never claims "not v2" for a connection that settles on v2.
     > 
@@ -207,8 +207,10 @@
     > Explained and fixed: `dns_preferences_order_...` failing with "Address already in use" (the DNS test server bound UDP to a system-chosen port and then TCP to the same number; it now retries with another port; 1 failure in 30 runs before, 0 in 60 after).
   - [ ] [P3] File names from torrents: Windows is untested, and two gaps *(tags: windows security, priority: P3, id: i-m0q1h2f0, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T22:57:03Z)*
     > The Windows rewrite rules (`librqbit_core::path_safety`) are tested through a platform flag, never on Windows. Not handled: component length and MAX_PATH. A v2 symlink target is not remapped after `make_unique` renamed a path (predates the web seed work). A UTF-8 BOM in a name is kept.
-  - [ ] [P3] Address policy: proxies that resolve names, tracker peer hosts, no CLI for runtime web seeds *(tags: bep19 security, priority: P3, id: i-g137laf8, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T22:57:03Z)*
-    > A proxy that resolves names itself (`socks5h`, an HTTP proxy from the environment) cannot be pinned to the address that was judged; rqbit's own proxy option accepts `socks5://` only. Host names in a tracker's response are not filtered (at most 50 are used). There is no CLI subcommand to add or remove a web seed of a running torrent (the API has it). Failed-restore torrents answer `NotResolved` to add/remove; a failed persist of the web seed list only warns.
+  - [ ] [P3] Address policy: proxies that resolve names, tracker peer hosts *(tags: bep19 security, priority: P3, id: i-g137laf8, created: 2026-12-31T22:57:03Z, updated: 2027-01-01T13:13:06Z)*
+    > A proxy that resolves names itself (`socks5h`, an HTTP proxy from the environment) cannot be pinned to the address that was judged; rqbit's own proxy option accepts `socks5://` only. Host names in a tracker's response are not filtered (at most 50 are used). Failed-restore torrents answer `NotResolved` to add/remove; a failed persist of the web seed list only warns.
+    > 
+    > (Web seeds of a running torrent are managed through the library; there is no CLI or HTTP surface.)
   - [ ] [P2] MSE: a hybrid torrent dialed over MSE stays a v1 connection to libtorrent *(tags: mse bep52 interop, priority: P2, id: i-ttd9hcfw, created: 2027-01-01T01:21:27Z, updated: 2027-01-01T01:21:27Z)*
     > libtorrent 2.1.2 answers a plain hybrid dial (v1 hash + v2 bit) with the truncated v2 hash (upgrade) but answers the same dial inside MSE with the v1 hash: no hash requests, no piece layers, v2_verified false. Pinned by `hybrid_over_mse_is_not_upgraded_by_libtorrent`. Options: dial hybrids over MSE with the v2 id (libtorrent accepts it as SKEY and handshake id), at the cost that a client that knows only the v1 id of a hybrid refuses the MSE attempt (then plain fallback, two connects). Decide with measurements against other clients.
   - [ ] [P3] MSE: no memory of peers that do not speak it; DH cost and RC4 read path unmeasured *(tags: mse perf, priority: P3, id: i-s60akqsx, created: 2027-01-01T01:21:27Z, updated: 2027-01-01T01:21:27Z)*
@@ -239,7 +241,7 @@
     > The 6 tests in `session_persistence/postgres.rs` do nothing unless `RQBIT_TEST_POSTGRES_URL` is set, so nothing runs them automatically and the `$1` placeholder bug (fixed in b49e7008) went unnoticed. Add a CI job or devenv service with a Postgres server. `update_metadata` has no test yet because it needs a live torrent handle. The clippy hooks also do not enable the `postgres` feature, so that code is not linted on commit.
   - [ ] [P3] Split the files still over 1,500 lines *(tags: refactor, priority: P3, id: i-dbdz1b44, created: 2026-12-30T22:03:10Z, updated: 2026-12-30T22:03:20Z)*
     > `tracker_comms_udp.rs` (1775 lines), `dns.rs` (1641), `dht.rs` (1648) and `torrent_metainfo.rs` (1606) were left out of the five-file split. Inline tests are about 55% of `tracker_comms_udp.rs` (from line 807), 60% of `dns.rs` (from 655) and 43% of `torrent_metainfo.rs` (from 912), so moving tests out is the cheap first step for those three. `dht.rs` has no inline tests; it needs a real split of the worker, bootstrap and routing code.
-  - [ ] [P3] API root listing mentions /stream_logs when the feature is off *(tags: http-api nit, priority: P3, id: i-m6l3cwxe, created: 2026-12-30T22:03:11Z, updated: 2026-12-30T22:03:11Z)*
+  - [-] [P3] API root listing mentions /stream_logs when the feature is off *(reason: The HTTP API was removed in the engine-only refactor; the root listing no longer exists., tags: http-api nit, priority: P3, id: i-m6l3cwxe, created: 2026-12-30T22:03:11Z, updated: 2027-01-01T13:13:06Z)*
     > `crates/librqbit/src/http_api/handlers/mod.rs` (the root listing text, near line 48) still lists `GET /stream_logs` when `tracing-subscriber-utils` is off, although the route is gated out (0715975f) and returns 404.
   - [ ] [P2] Interop suite at 12 concurrent runs: superseed and uTP rendezvous failures still untraced *(tags: flake tests, priority: P2, id: i-qm3dujns, created: 2026-12-30T22:33:47Z, updated: 2026-12-31T10:36:25Z)*
     > With 12 full protocol_interop runs at once (each takes 55-65 s instead of ~15 s) some runs fail. Status 2026-12-31, by group:
@@ -256,6 +258,13 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2027-01-01T13:13:06.728Z | i-0yft11qv | item_edited | title |
+| 2027-01-01T13:13:06.650Z | i-fpoltnvb | item_edited | body |
+| 2027-01-01T13:13:06.572Z | i-g137laf8 | item_edited | title, body |
+| 2027-01-01T13:13:06.492Z | i-wl530cwb | item_edited | title, tags, body |
+| 2027-01-01T13:13:06.414Z | i-czki5x9m | item_edited | title, body |
+| 2027-01-01T13:13:06.332Z | i-m6l3cwxe | item_edited | reason |
+| 2027-01-01T13:13:06.332Z | i-m6l3cwxe | status_changed | open → cancelled |
 | 2027-01-01T12:12:42.302Z | i-nqyubm6e | item_edited | body |
 | 2027-01-01T12:12:42.302Z | i-nqyubm6e | status_changed | open → done |
 | 2027-01-01T11:41:42.241Z | i-32v5m20v | item_edited | body |
@@ -406,4 +415,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2027-01-01T12:12:42Z | checksum: sha256:95180cf5d2ac53083f5512901f1812d7f48bbd5707e67d65e0435b8c5c0e4961 | entries: 82 | history: 147 -->
+<!-- saved: 2027-01-01T13:13:06Z | checksum: sha256:2b5a45d0f5b123f66668e6ae8e9889d2439a73d37cd12a74bdaab3d5b3a8de2f | entries: 82 | history: 154 -->
