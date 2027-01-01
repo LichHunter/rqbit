@@ -99,50 +99,6 @@ impl TestPeerMetadata {
     }
 }
 
-#[cfg(feature = "http-api")]
-async fn debug_server() -> anyhow::Result<()> {
-    use anyhow::Context;
-    use axum::{Router, response::IntoResponse, routing::get};
-    async fn backtraces() -> impl IntoResponse {
-        #[cfg(feature = "async-bt")]
-        {
-            async_backtrace::taskdump_tree(true)
-        }
-        #[cfg(not(feature = "async-bt"))]
-        {
-            use crate::ApiError;
-            ApiError::from(anyhow::anyhow!(
-                "backtraces not enabled, enable async-bt feature"
-            ))
-        }
-    }
-
-    let app = Router::new().route("/backtrace", get(backtraces));
-    let app = app.into_make_service();
-
-    let addr = "127.0.0.1:3032";
-
-    info!(%addr, "starting HTTP server");
-
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("error binding to {addr}"))?;
-    axum::serve(listener, app).await?;
-    Ok(())
-}
-
-#[cfg(not(feature = "http-api"))]
-async fn debug_server() -> anyhow::Result<()> {
-    Ok(())
-}
-
-#[allow(dead_code)]
-pub fn spawn_debug_server() -> tokio::task::JoinHandle<anyhow::Result<()>> {
-    tokio::spawn(debug_server())
-}
-
 pub trait DropPlaceholder: Send + Sync {}
 impl<T: Send + Sync> DropPlaceholder for T {}
 

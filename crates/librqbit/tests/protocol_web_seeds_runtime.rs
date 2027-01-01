@@ -16,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use common::{DEADLINE, LocalSession, completed};
 use librqbit::{
     AddTorrent, AddTorrentOptions, ListenerMode, ManagedTorrent, Session, SessionOptions,
-    SessionPersistenceConfig, WebSeedError, api::TorrentIdOrHash,
+    SessionPersistenceConfig, TorrentIdOrHash, WebSeedError,
 };
 use librqbit_protocol_test_support::{fixtures::TorrentFixture, web_seed::WebSeedServer};
 use tempfile::TempDir;

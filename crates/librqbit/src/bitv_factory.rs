@@ -1,4 +1,4 @@
-use crate::{api::TorrentIdOrHash, bitv::BitV, type_aliases::BF};
+use crate::{bitv::BitV, session::TorrentIdOrHash, type_aliases::BF};
 
 // `async_trait` adds `#[must_use]` to a return type that is already must_use.
 #[allow(clippy::double_must_use)]

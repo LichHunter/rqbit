@@ -14,11 +14,11 @@ use size_format::SizeFormatterBinary as SF;
 use tracing::{info, trace, warn};
 
 use crate::{
-    api::TorrentIdOrHash,
     bitv::BitV,
     bitv_factory::BitVFactory,
     chunk_tracker::{ChunkTracker, compute_selected_pieces},
     file_ops::FileOps,
+    session::TorrentIdOrHash,
     type_aliases::{BF, FileStorage},
 };
 

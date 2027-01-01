@@ -7,17 +7,13 @@ use itertools::Itertools;
 use librqbit_core::{info_hash::InfoHashes, magnet::Magnet};
 use tracing::{Instrument, debug_span};
 
-use http::StatusCode;
-
 use super::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Session,
     magnet::resolve_magnet_peers,
     torrent_file::{ParsedTorrentFile, torrent_from_bytes, torrent_from_url},
 };
 use crate::{
-    ApiError, CreateTorrentOptions,
-    api_error::WithStatus,
-    create_torrent,
+    CreateTorrentOptions, create_torrent,
     create_torrent_file::CreateTorrentResult,
     torrent_state::{ManagedTorrentHandle, TorrentMetadata},
 };
@@ -275,17 +271,14 @@ impl Session {
         self: &Arc<Self>,
         path: &std::path::Path,
         opts: CreateTorrentOptions<'_>,
-    ) -> Result<(CreateTorrentResult, ManagedTorrentHandle), ApiError> {
+    ) -> anyhow::Result<(CreateTorrentResult, ManagedTorrentHandle)> {
         if !path.exists() {
-            return Err(ApiError::from((
-                StatusCode::BAD_REQUEST,
-                "path doesn't exist",
-            )));
+            bail!("path doesn't exist");
         }
 
         let torrent = create_torrent(path, opts, &self.spawner)
             .await
-            .with_status(StatusCode::BAD_REQUEST)?;
+            .context("error creating torrent")?;
 
         let bytes: Bytes = torrent.as_bytes()?;
 

@@ -34,10 +34,10 @@ use peer_binary_protocol::{HashRequest, Hashes, MAX_HASH_REQUEST_LENGTH, Message
 use tracing::{debug, error, info, trace, warn};
 
 use crate::{
-    api::TorrentIdOrHash,
     peer_connection::WriterRequest,
     piece_layers::PieceLayerStore,
     piece_verifier::{PieceVerifier, V2DataFile, V2Verifier, VerifyError},
+    session::TorrentIdOrHash,
 };
 
 use super::{PeerHandler, TorrentStateLive};

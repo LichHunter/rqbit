@@ -23,10 +23,9 @@ use tokio::{sync::oneshot, time::timeout};
 use crate::{
     AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions,
     SessionPersistenceConfig, TorrentStatsState,
-    api::TorrentIdOrHash,
     bitv::BitV,
     bitv_factory::BitVFactory,
-    session::TorrentId,
+    session::{TorrentId, TorrentIdOrHash},
     session_persistence::{SerializedTorrent, SessionPersistenceStore},
     torrent_state::{ManagedTorrentHandle, ManagedTorrentState},
     type_aliases::BF,
@@ -610,6 +609,8 @@ async fn the_flags_follow_who_paused() -> Result<()> {
 }
 
 /// What every store has to do, one fresh store for each of them.
+// Only the Postgres store test calls this so far, and that test is feature-gated.
+#[allow(dead_code)]
 pub(crate) async fn all_scenarios<F, Fut>(mut fresh: F) -> Result<()>
 where
     F: FnMut() -> Fut,

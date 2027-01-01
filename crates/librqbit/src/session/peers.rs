@@ -15,9 +15,9 @@ use tracker_comms::{
 
 use super::Session;
 use crate::{
-    api::TorrentIdOrHash,
     local_address::LocalAddressSources,
     merge_streams::merge_streams,
+    session::TorrentIdOrHash,
     torrent_state::ManagedTorrent,
     type_aliases::{PeerStream, SwarmPeer},
 };

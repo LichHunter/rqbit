@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use common::LocalSession;
 use librqbit::{
     AddTorrent, AddTorrentOptions, ListenerMode, ManagedTorrent, Session, SessionOptions,
-    SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash,
+    SessionPersistenceConfig, TorrentIdOrHash, TorrentStatsState,
 };
 use librqbit_protocol_test_support::{fixtures::TorrentFixture, tracker_phase3::Phase3HttpTracker};
 use tempfile::TempDir;

@@ -15,8 +15,8 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ConnectionOptions,
-    PeerConnectionOptions, Session, SessionOptions, SessionPersistenceConfig, api::TorrentIdOrHash,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, PeerConnectionOptions,
+    Session, SessionOptions, SessionPersistenceConfig, TorrentIdOrHash,
 };
 use librqbit_core::{
     hash_id::{Id20, Id32},
@@ -239,15 +239,6 @@ impl TestSession {
         return Ok(Self { session, root });
     }
 
-    fn api(&self) -> Api {
-        return Api::new(
-            self.session.clone(),
-            None,
-            #[cfg(feature = "tracing-subscriber-utils")]
-            None,
-        );
-    }
-
     async fn add(&self, add: AddTorrent<'_>) -> Result<AddTorrentResponse> {
         return self
             .session
@@ -286,12 +277,11 @@ fn error_text(error: &anyhow::Error) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hybrid_torrent_reports_both_hashes_in_session_and_api() -> Result<()> {
+async fn hybrid_torrent_reports_both_hashes_in_session() -> Result<()> {
     let session = TestSession::new().await?;
     let torrent = IdentityTorrent::new("hybrid-a.bin", 1, Kind::Hybrid);
-    let api = session.api();
 
-    let AddTorrentResponse::Added(id, handle) = session.add_torrent(&torrent).await? else {
+    let AddTorrentResponse::Added(_id, handle) = session.add_torrent(&torrent).await? else {
         anyhow::bail!("expected the torrent to be added");
     };
     assert_eq!(handle.version(), TorrentVersion::Hybrid);
@@ -302,45 +292,20 @@ async fn hybrid_torrent_reports_both_hashes_in_session_and_api() -> Result<()> {
     // The session key is still the v1 hash.
     assert_eq!(handle.info_hash(), torrent.v1());
 
-    // Details API.
-    let details = api.api_torrent_details(TorrentIdOrHash::Id(id))?;
-    assert_eq!(details.info_hash, torrent.v1_hex());
-    assert_eq!(details.info_hash_v2, Some(torrent.v2_hex()));
-    assert_eq!(details.version, TorrentVersion::Hybrid);
-    let json = serde_json::to_value(&details)?;
-    assert_eq!(json["version"], "hybrid");
-    assert_eq!(json["info_hash"], torrent.v1_hex());
-    assert_eq!(json["info_hash_v2"], torrent.v2_hex());
-
-    // List API.
-    let list = api.api_torrent_list();
-    assert_eq!(list.torrents.len(), 1);
-    assert_eq!(list.torrents[0].info_hash, torrent.v1_hex());
-    assert_eq!(list.torrents[0].info_hash_v2, Some(torrent.v2_hex()));
-    assert_eq!(list.torrents[0].version, TorrentVersion::Hybrid);
-
-    // The API takes either hash.
-    for key in [torrent.v1_hex(), torrent.v2_hex(), id.to_string()] {
-        let by_key = api.api_torrent_details(TorrentIdOrHash::parse(&key)?)?;
-        assert_eq!(by_key.id, Some(id), "{key}");
-    }
-
-    // Listing a hybrid reports it too.
+    // Listing a hybrid reports both hashes too, and list-only didn't add anything.
     let other = IdentityTorrent::new("hybrid-b.bin", 2, Kind::Hybrid);
-    let response = api
-        .api_add_torrent(
-            AddTorrent::from_bytes(other.torrent.clone()),
-            Some(AddTorrentOptions {
-                list_only: true,
-                ..Default::default()
-            }),
-        )
+    let response = session
+        .session
+        .add_torrent(AddTorrent::from_bytes(other.torrent.clone()), list_only())
         .await?;
-    assert_eq!(response.id, None);
-    assert_eq!(response.details.info_hash, other.v1_hex());
-    assert_eq!(response.details.info_hash_v2, Some(other.v2_hex()));
-    assert_eq!(response.details.version, TorrentVersion::Hybrid);
-    // list-only didn't add anything.
+    let AddTorrentResponse::ListOnly(listed) = response else {
+        anyhow::bail!("expected a list-only response");
+    };
+    assert_eq!(
+        listed.info_hashes,
+        InfoHashes::hybrid(other.v1(), other.v2())
+    );
+    assert_eq!(listed.info_hashes.version(), TorrentVersion::Hybrid);
     assert_eq!(session.torrent_count(), 1);
     return Ok(());
 }
@@ -349,7 +314,7 @@ async fn hybrid_torrent_reports_both_hashes_in_session_and_api() -> Result<()> {
 async fn v1_torrent_is_v1_with_no_v2_hash() -> Result<()> {
     let session = TestSession::new().await?;
     let fixture = TorrentFixture::single_file("plain-v1.bin", 3, 40000, PIECE_LENGTH)?;
-    let AddTorrentResponse::Added(id, handle) = session
+    let AddTorrentResponse::Added(_id, handle) = session
         .add(AddTorrent::from_bytes(fixture.metainfo.clone()))
         .await?
     else {
@@ -360,21 +325,11 @@ async fn v1_torrent_is_v1_with_no_v2_hash() -> Result<()> {
         handle.info_hashes(),
         InfoHashes::from_v1(Id20::new(fixture.info_hash))
     );
-
-    let details = session.api().api_torrent_details(TorrentIdOrHash::Id(id))?;
-    assert_eq!(details.info_hash, hex::encode(fixture.info_hash));
-    assert_eq!(details.info_hash_v2, None);
-    assert_eq!(details.version, TorrentVersion::V1);
-    let json = serde_json::to_value(&details)?;
-    assert_eq!(json["version"], "v1");
-    assert!(json.get("info_hash_v2").is_none(), "{json}");
-
-    // An older server's response (no `version`, no `info_hash_v2`) still deserializes.
-    let mut old = json.clone();
-    old.as_object_mut().unwrap().remove("version");
-    let parsed: librqbit::api::TorrentDetailsResponse = serde_json::from_value(old)?;
-    assert_eq!(parsed.version, TorrentVersion::V1);
-    assert_eq!(parsed.info_hash_v2, None);
+    assert_eq!(handle.info_hashes().v2(), None);
+    assert_eq!(
+        handle.info_hash().as_string(),
+        hex::encode(fixture.info_hash)
+    );
     return Ok(());
 }
 
@@ -736,16 +691,10 @@ fn list_only() -> Option<AddTorrentOptions> {
     });
 }
 
-fn is_hex_root(root: &Option<String>) -> bool {
-    return root
-        .as_deref()
-        .is_some_and(|r| r.len() == 64 && r.bytes().all(|b| b.is_ascii_hexdigit()));
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn libtorrent_v2_torrent_is_added_as_a_hybrid_with_its_pieces_root() -> Result<()> {
     let session = TestSession::new().await?;
-    let AddTorrentResponse::Added(id, handle) = session
+    let AddTorrentResponse::Added(_id, handle) = session
         .add(AddTorrent::from_bytes(corpus!("v2.torrent").to_vec()))
         .await?
     else {
@@ -761,22 +710,18 @@ async fn libtorrent_v2_torrent_is_added_as_a_hybrid_with_its_pieces_root() -> Re
         "597b180c1a170a585dfc5e85d834d69013ceda174b8f357d5bb1a0ca509faf0a"
     );
 
-    let details = session.api().api_torrent_details(TorrentIdOrHash::Id(id))?;
-    let files = details.files.context("files")?;
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].name, "test64K");
-    assert_eq!(files[0].length, 65536);
-    assert_eq!(
-        files[0].pieces_root.as_deref(),
-        Some("60aae9c7b428f87e0713e88229e18f0adf12cd7b22a0dd8a92bb2485eb7af242")
-    );
-    assert_eq!(details.v2_piece_layers_complete, Some(true));
-    let json = serde_json::to_value(session.api().api_torrent_details(TorrentIdOrHash::Id(id))?)?;
-    assert_eq!(
-        json["files"][0]["pieces_root"],
-        "60aae9c7b428f87e0713e88229e18f0adf12cd7b22a0dd8a92bb2485eb7af242"
-    );
-    assert_eq!(json["v2_piece_layers_complete"], true);
+    handle.with_metadata(|m| {
+        let files: Vec<_> = m.file_infos.iter().collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_filename.to_str().unwrap(), "test64K");
+        assert_eq!(files[0].len, 65536);
+        let v2 = m.v2.as_ref().expect("a hybrid has v2 info");
+        assert_eq!(
+            v2.files[0].pieces_root.map(hex::encode),
+            Some("60aae9c7b428f87e0713e88229e18f0adf12cd7b22a0dd8a92bb2485eb7af242".to_owned())
+        );
+        assert_eq!(m.piece_layers().map(|l| l.is_complete()), Some(true));
+    })?;
     return Ok(());
 }
 
@@ -784,29 +729,34 @@ async fn libtorrent_v2_torrent_is_added_as_a_hybrid_with_its_pieces_root() -> Re
 async fn libtorrent_hybrid_with_padding_lists_roots_for_real_files_only() -> Result<()> {
     let session = TestSession::new().await?;
     let response = session
-        .api()
-        .api_add_torrent(
+        .session
+        .add_torrent(
             AddTorrent::from_bytes(corpus!("v2_hybrid.torrent").to_vec()),
             list_only(),
         )
         .await?;
-    assert_eq!(response.details.version, TorrentVersion::Hybrid);
-    assert_eq!(response.details.v2_piece_layers_complete, Some(true));
-    let files = response.details.files.context("files")?;
+    let AddTorrentResponse::ListOnly(listed) = response else {
+        anyhow::bail!("expected a list-only response");
+    };
+    assert_eq!(listed.info_hashes.version(), TorrentVersion::Hybrid);
+    let m = &listed.metadata;
+    assert_eq!(m.piece_layers().map(|l| l.is_complete()), Some(true));
     // 9 files, each followed by its pad.
-    assert_eq!(files.len(), 18);
-    let (pads, real): (Vec<_>, Vec<_>) = files.iter().partition(|f| f.attributes.padding);
+    let (pads, real): (Vec<_>, Vec<_>) = m.file_infos.iter().partition(|f| f.attrs.padding);
+    assert_eq!(pads.len() + real.len(), 18);
     assert_eq!(pads.len(), 9);
-    assert!(pads.iter().all(|f| f.pieces_root.is_none()));
     assert_eq!(real.len(), 9);
-    assert!(real.iter().all(|f| is_hex_root(&f.pieces_root)));
+    // The v2 file tree carries a pieces root for each real file, and none for the pads.
+    let v2 = m.v2.as_ref().context("a hybrid has v2 info")?;
+    assert_eq!(v2.files.len(), 9);
+    assert!(v2.files.iter().all(|f| f.pieces_root.is_some()));
     assert_eq!(
-        real[0].pieces_root.as_deref(),
-        Some("8e31d30f9e25c6336768e978261219c8a9ee8ba81f1bf8a07d8b84664428ccc6")
+        v2.files[0].pieces_root.map(hex::encode),
+        Some("8e31d30f9e25c6336768e978261219c8a9ee8ba81f1bf8a07d8b84664428ccc6".to_owned())
     );
     assert_eq!(
-        real[8].pieces_root.as_deref(),
-        Some("77e9b83c9428ccfaf2423de0e8e4f7ae5ad52fdbc65a29af3d5dc3abb2fc420a")
+        v2.files[8].pieces_root.map(hex::encode),
+        Some("77e9b83c9428ccfaf2423de0e8e4f7ae5ad52fdbc65a29af3d5dc3abb2fc420a".to_owned())
     );
     assert_eq!(session.torrent_count(), 0);
     return Ok(());
@@ -827,15 +777,19 @@ async fn libtorrent_hybrids_with_empty_files_are_accepted() -> Result<()> {
         ("v2_multipiece_file", corpus!("v2_multipiece_file.torrent")),
     ] {
         let response = session
-            .api()
-            .api_add_torrent(AddTorrent::from_bytes(bytes.to_vec()), list_only())
+            .session
+            .add_torrent(AddTorrent::from_bytes(bytes.to_vec()), list_only())
             .await
             .with_context(|| name.to_owned())?;
-        assert_eq!(response.details.version, TorrentVersion::Hybrid, "{name}");
-        assert!(
-            response.details.v2_piece_layers_complete.is_some(),
+        let AddTorrentResponse::ListOnly(listed) = response else {
+            anyhow::bail!("expected a list-only response: {name}");
+        };
+        assert_eq!(
+            listed.info_hashes.version(),
+            TorrentVersion::Hybrid,
             "{name}"
         );
+        assert!(listed.metadata.piece_layers().is_some(), "{name}");
     }
     return Ok(());
 }

@@ -24,7 +24,7 @@ use anyhow::{Context, Result, ensure};
 use common::{DEADLINE, LocalSession, completed};
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, CreateTorrentOptions, ListenerMode,
-    ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, api::TorrentIdOrHash,
+    ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentIdOrHash,
     create_torrent, spawn_utils::BlockingSpawner,
 };
 use librqbit_core::{

@@ -40,8 +40,6 @@ macro_rules! aframe {
 #[macro_use]
 mod stat_gen;
 
-pub mod api;
-mod api_error;
 mod bitv;
 mod bitv_factory;
 mod chunk_tracker;
@@ -50,12 +48,6 @@ mod dht_utils;
 mod error;
 pub mod file_info;
 mod file_ops;
-#[cfg(feature = "http-api")]
-pub mod http_api;
-#[cfg(feature = "http-api-client")]
-pub mod http_api_client;
-#[cfg(any(feature = "http-api", feature = "http-api-client"))]
-pub mod http_api_types;
 mod ip_ranges;
 pub mod layout;
 pub mod limits;
@@ -82,11 +74,7 @@ mod url_redact;
 pub mod storage;
 mod stream_connect;
 mod torrent_state;
-#[cfg(feature = "tracing-subscriber-utils")]
-pub mod tracing_subscriber_config_utils;
 mod type_aliases;
-#[cfg(all(feature = "http-api", feature = "upnp-serve-adapter"))]
-pub mod upnp_server_adapter;
 mod vectored_traits;
 #[cfg(feature = "watch")]
 pub mod watch;
@@ -96,8 +84,6 @@ mod web_seed_status;
 
 pub use error::{Error, Result};
 
-pub use api::Api;
-pub use api_error::{ApiError, WithStatus, WithStatusError};
 pub use create_torrent_file::{
     CreateTorrentError, CreateTorrentOptions, CreateTorrentResult, WebSeedRule, create_torrent,
 };
@@ -117,8 +103,8 @@ pub use session::{
 pub use stream_connect::ConnectionOptions;
 pub use torrent_state::live::choker::ChokeConfig;
 pub use torrent_state::{
-    ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata, TorrentStats,
-    TorrentStatsState, WebSeedError, WebSeeds, live::holepunch::HolepunchStats,
+    FileStream, ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata,
+    TorrentStats, TorrentStatsState, WebSeedError, WebSeeds, live::holepunch::HolepunchStats,
 };
 pub use type_aliases::{FileInfos, SwarmPeer};
 pub use web_seed_options::WebSeedOptions;

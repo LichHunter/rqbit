@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, ListenerMode,
     ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
-    api::TorrentIdOrHash,
+    TorrentIdOrHash,
 };
 use librqbit_protocol_test_support::fixtures::MultiFileTorrentFixture;
 use tempfile::TempDir;

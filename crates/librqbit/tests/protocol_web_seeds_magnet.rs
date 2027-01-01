@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use common::{DEADLINE, LocalSession, completed, settled_requests};
 use librqbit::{
     AddTorrent, AddTorrentOptions, ListenerMode, ManagedTorrent, Session, SessionOptions,
-    SessionPersistenceConfig, api::TorrentIdOrHash,
+    SessionPersistenceConfig, TorrentIdOrHash,
 };
 use librqbit_core::magnet::Magnet;
 use librqbit_protocol_test_support::{

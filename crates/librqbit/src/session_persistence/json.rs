@@ -5,10 +5,9 @@ use std::{
 };
 
 use crate::{
-    api::TorrentIdOrHash,
     bitv::{BitV, DiskBackedBitV},
     bitv_factory::BitVFactory,
-    session::TorrentId,
+    session::{TorrentId, TorrentIdOrHash},
     spawn_utils::BlockingSpawner,
     storage::filesystem::FilesystemStorageFactory,
     torrent_state::ManagedTorrentHandle,

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::{
-    api::TorrentIdOrHash, bitv::BitV, bitv_factory::BitVFactory, session::TorrentId,
+    bitv::BitV, bitv_factory::BitVFactory, session::TorrentId, session::TorrentIdOrHash,
     torrent_state::ManagedTorrentHandle, type_aliases::BF,
 };
 use anyhow::Context;
@@ -673,7 +673,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_changed_web_seed_list_survives_a_restart() {
         use crate::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
-        use crate::{SessionPersistenceConfig, api::TorrentIdOrHash};
+        use crate::{SessionPersistenceConfig, session::TorrentIdOrHash};
         use librqbit_protocol_test_support::fixtures::TorrentFixture;
 
         let db = TestDb::create().await;

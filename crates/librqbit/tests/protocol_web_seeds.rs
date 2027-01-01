@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use common::{LocalSession, completed, settled_requests};
 use librqbit::{
     AddTorrent, AddTorrentOptions, ListenerMode, ManagedTorrent, Session, SessionOptions,
-    SessionPersistenceConfig, api::TorrentIdOrHash,
+    SessionPersistenceConfig, TorrentIdOrHash,
 };
 use librqbit_protocol_test_support::{
     content::deterministic_bytes,

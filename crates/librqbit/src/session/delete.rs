@@ -6,7 +6,7 @@ use tracing::{debug, error, info, warn};
 use super::{Session, TorrentId};
 use crate::{
     FileInfos,
-    api::TorrentIdOrHash,
+    session::TorrentIdOrHash,
     storage::TorrentStorage,
     torrent_state::{ManagedTorrentHandle, ManagedTorrentState},
 };
