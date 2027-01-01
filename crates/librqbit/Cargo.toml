@@ -22,12 +22,13 @@ timed_existence = []
 default-tls = [
     "reqwest/default-tls",
     "sha1w/sha1-crypto-hash",
+    "mse/sha1-crypto-hash",
     "librqbit-core/sha1-crypto-hash",
     "peer_binary_protocol/sha1-crypto-hash",
 ]
 miri = []
 prometheus = ["metrics-exporter-prometheus"]
-rust-tls = ["reqwest/rustls-tls", "sha1w/sha1-ring", "librqbit-core/sha1-ring", "peer_binary_protocol/sha1-ring"]
+rust-tls = ["reqwest/rustls-tls", "sha1w/sha1-ring", "mse/sha1-ring", "librqbit-core/sha1-ring", "peer_binary_protocol/sha1-ring"]
 storage_middleware = ["lru"]
 storage_examples = []
 tracing-subscriber-utils = ["tracing-subscriber"]
@@ -55,6 +56,7 @@ librqbit-lsd.workspace = true
 clone_to_owned.workspace = true
 peer_binary_protocol.workspace = true
 sha1w.workspace = true
+mse.workspace = true
 dht.workspace = true
 librqbit-upnp.workspace = true
 upnp-serve = { workspace = true, optional = true }

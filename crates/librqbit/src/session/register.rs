@@ -513,6 +513,7 @@ impl Session {
             peer_read_write_timeout: peer_opts.read_write_timeout,
             peer_keep_alive_interval: peer_opts.keep_alive_interval,
             peer_idle_timeout: peer_opts.idle_timeout,
+            peer_encryption: peer_opts.encryption,
             allow_overwrite: opts.overwrite,
             output_folder,
             ratelimits: opts.ratelimits,

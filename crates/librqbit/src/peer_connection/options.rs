@@ -24,6 +24,11 @@ pub struct PeerConnectionOptions {
     /// while data is expected.
     #[serde_as(as = "Option<serde_with::DurationSeconds>")]
     pub idle_timeout: Option<Duration>,
+
+    /// Message stream encryption (MSE/PE): what is accepted and what is dialed with. `None` is
+    /// the default: encryption enabled, RC4 preferred, MSE first and a plain connection when
+    /// that fails (see [`mse::EncryptionOptions`]).
+    pub encryption: Option<mse::EncryptionOptions>,
 }
 
 pub const DEFAULT_READ_WRITE_TIMEOUT: Duration = Duration::from_secs(10);

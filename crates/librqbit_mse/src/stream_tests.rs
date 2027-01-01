@@ -234,6 +234,42 @@ async fn the_reader_decrypts_whatever_the_cuts_and_gives_the_prefix_first() {
     }
 }
 
+/// A half is transparent exactly when wrapping it would do nothing.
+#[test]
+fn halves_say_whether_they_do_anything() {
+    let rc4 = || Some(Rc4::for_mse(&key()));
+    assert!(
+        ReadHalf {
+            prefix: vec![],
+            rc4: None
+        }
+        .is_transparent()
+    );
+    assert!(
+        !ReadHalf {
+            prefix: vec![1],
+            rc4: None
+        }
+        .is_transparent()
+    );
+    assert!(
+        !ReadHalf {
+            prefix: vec![],
+            rc4: rc4()
+        }
+        .is_transparent()
+    );
+    assert!(
+        !ReadHalf {
+            prefix: vec![1],
+            rc4: rc4()
+        }
+        .is_transparent()
+    );
+    assert!(WriteHalf { rc4: None }.is_transparent());
+    assert!(!WriteHalf { rc4: rc4() }.is_transparent());
+}
+
 /// The end of the connection is the end of the reader, after the prefix.
 #[tokio::test]
 async fn the_reader_ends_where_the_connection_ends() {

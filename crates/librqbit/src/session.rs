@@ -183,6 +183,7 @@ impl Session {
                 .keep_alive_interval
                 .or(self.peer_opts.keep_alive_interval),
             idle_timeout: other.idle_timeout.or(self.peer_opts.idle_timeout),
+            encryption: other.encryption.or(self.peer_opts.encryption),
         }
     }
 

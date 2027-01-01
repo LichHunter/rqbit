@@ -64,6 +64,7 @@ mod local_address;
 mod merge_streams;
 mod padding;
 mod peer_connection;
+mod peer_encryption;
 mod peer_info_reader;
 pub mod piece_layers;
 mod piece_tracker;

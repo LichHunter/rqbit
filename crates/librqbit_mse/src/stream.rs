@@ -23,6 +23,12 @@ pub struct ReadHalf {
 }
 
 impl ReadHalf {
+    /// Whether wrapping would change nothing: no bytes to give first and nothing to decrypt. The
+    /// connection can then be used as it is, with whatever it can do that a wrapper cannot.
+    pub fn is_transparent(&self) -> bool {
+        self.prefix.is_empty() && self.rc4.is_none()
+    }
+
     /// Wrap the connection's read half.
     pub fn wrap<R: AsyncRead + Unpin>(self, inner: R) -> MseReader<R> {
         MseReader {
@@ -42,6 +48,11 @@ pub struct WriteHalf {
 }
 
 impl WriteHalf {
+    /// Whether wrapping would change nothing: the payload is plain.
+    pub fn is_transparent(&self) -> bool {
+        self.rc4.is_none()
+    }
+
     /// Wrap the connection's write half.
     pub fn wrap<W: AsyncWrite + Unpin>(self, inner: W) -> MseWriter<W> {
         MseWriter {

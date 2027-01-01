@@ -132,6 +132,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub peer_read_write_timeout: Option<Duration>,
     pub peer_keep_alive_interval: Option<Duration>,
     pub peer_idle_timeout: Option<Duration>,
+    pub peer_encryption: Option<mse::EncryptionOptions>,
     pub allow_overwrite: bool,
     pub output_folder: PathBuf,
     pub ratelimits: LimitsConfig,
@@ -149,6 +150,7 @@ impl ManagedTorrentOptions {
             read_write_timeout: self.peer_read_write_timeout,
             keep_alive_interval: self.peer_keep_alive_interval,
             idle_timeout: self.peer_idle_timeout,
+            encryption: self.peer_encryption,
         };
     }
 

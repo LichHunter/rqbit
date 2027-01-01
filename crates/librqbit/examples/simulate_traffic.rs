@@ -187,6 +187,7 @@ impl TestHarness {
                         read_write_timeout: Some(Duration::from_secs(32)),
                         keep_alive_interval: None,
                         idle_timeout: None,
+                        encryption: None,
                     }),
                 }),
                 ..Default::default()
@@ -276,6 +277,7 @@ impl TestHarness {
                         read_write_timeout: Some(Duration::from_secs(32)),
                         keep_alive_interval: None,
                         idle_timeout: None,
+                        encryption: None,
                     }),
                 }),
                 ..Default::default()

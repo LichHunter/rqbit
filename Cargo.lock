@@ -1999,6 +1999,7 @@ dependencies = [
  "librqbit-dht",
  "librqbit-dualstack-sockets",
  "librqbit-lsd",
+ "librqbit-mse",
  "librqbit-peer-protocol",
  "librqbit-protocol-test-support",
  "librqbit-sha1-wrapper",

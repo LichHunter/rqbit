@@ -722,6 +722,7 @@ fn session_options(
                 read_write_timeout: Some(opts.peer_read_write_timeout),
                 keep_alive_interval: opts.peer_keep_alive_interval,
                 idle_timeout: opts.peer_idle_timeout,
+                encryption: None,
             }),
         }),
         bind_device_name: opts.bind_device_name.take(),

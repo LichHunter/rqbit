@@ -145,6 +145,7 @@ fn options() -> PeerConnectionOptions {
         read_write_timeout: Some(Duration::from_millis(200)),
         keep_alive_interval: Some(Duration::from_secs(1)),
         idle_timeout: Some(Duration::from_secs(3)),
+        encryption: None,
     };
 }
 
