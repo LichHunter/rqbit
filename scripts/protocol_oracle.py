@@ -4,6 +4,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import select
 import sys
 import threading
@@ -15,7 +16,19 @@ from urllib.parse import urlsplit
 EXPECTED_VERSION = "2.1.2"
 CONTROL_LIMIT = 4096
 POLL_INTERVAL = 0.05
+# With --report-peers the loop looks at the peers' flags this often: a connection that carries a
+# small torrent is over in a few tens of milliseconds.
+REPORT_POLL_INTERVAL = 0.005
 IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
+# libtorrent's `enc_policy` (pe_forced, pe_enabled, pe_disabled) and `enc_level` (pe_plaintext,
+# pe_rc4, pe_both); checked against the binding at startup.
+ENCRYPTION_POLICIES = {"forced": 0, "enabled": 1, "disabled": 2}
+ENCRYPTION_LEVELS = {"plaintext": 1, "rc4": 2, "both": 3}
+# The lines of libtorrent's peer log that tell how a connection was set up: the MSE steps
+# (`*** ENCRYPTION [ crypto provide : [ plaintext rc4 ] ]`) and the plain handshake.
+PEER_LOG_SETUP = re.compile(r"(?<![A-Z_])(ENCRYPTION|HANDSHAKE) \[")
+# The alert queue is large in --report-peers mode: the peer log says a line per message.
+REPORT_ALERT_QUEUE_SIZE = 1_000_000
 
 
 class OracleError(Exception):
@@ -219,6 +232,83 @@ def identity(hashes):
     )
 
 
+def policy_name(value):
+    return next(name for name, number in ENCRYPTION_POLICIES.items() if number == int(value))
+
+
+def level_name(value):
+    return next(name for name, number in ENCRYPTION_LEVELS.items() if number == int(value))
+
+
+def endpoint_text(endpoint):
+    host, port = endpoint
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def peer_event(lt, alert):
+    """One {"peer_event": ...} message for the alerts that say how a peer connection went.
+
+    Used with --report-peers. `log` carries a line of libtorrent's peer log about the
+    encryption handshake (`crypto provide`, `crypto select`, the policy) or the plain handshake;
+    `connect`, `disconnected` and `error` carry libtorrent's own text, error code included (an
+    MSE failure is in there: "incoming encrypted connections disabled", ...).
+    """
+    if isinstance(alert, lt.peer_log_alert):
+        # `message()` is "<pid> peer <endpoint> *** ENCRYPTION [ crypto select: rc4 ]"; the
+        # log line's own `log_message()` has only the part in brackets.
+        text = alert.message()
+        if not PEER_LOG_SETUP.search(text) or "block s =" in text:
+            return None
+        event = {"kind": "log", "text": text.strip()}
+    elif isinstance(alert, lt.peer_connect_alert):
+        event = {"kind": "connect", "text": alert.message()}
+    elif isinstance(alert, lt.peer_disconnected_alert):
+        event = {
+            "kind": "disconnected",
+            "text": alert.message(),
+            "error_code": alert.error.value(),
+            "error": alert.error.message(),
+            "operation": str(alert.op),
+        }
+    elif isinstance(alert, lt.peer_error_alert):
+        event = {
+            "kind": "error",
+            "text": alert.message(),
+            "error_code": alert.error.value(),
+            "error": alert.error.message(),
+            "operation": str(alert.op),
+        }
+    else:
+        return None
+    event["endpoint"] = endpoint_text(alert.endpoint)
+    return {"peer_event": event}
+
+
+def peer_view(lt, info):
+    """libtorrent's own view of one peer connection (`peer_info`), as it is at this moment.
+
+    `encryption` is `rc4` or `plaintext` for an MSE connection (the stream after the handshake
+    is RC4 or plain) and `none` for a connection without MSE, or one whose handshake is still
+    going on (`handshaking`).
+    """
+    flags = info.flags
+    if flags & lt.peer_info.rc4_encrypted:
+        encryption = "rc4"
+    elif flags & lt.peer_info.plaintext_encrypted:
+        encryption = "plaintext"
+    else:
+        encryption = "none"
+    return {
+        "endpoint": endpoint_text(info.ip),
+        "outgoing": bool(flags & lt.peer_info.local_connection),
+        "connecting": bool(flags & lt.peer_info.connecting),
+        "handshaking": bool(flags & lt.peer_info.handshake),
+        "encryption": encryption,
+        "rc4_encrypted": bool(flags & lt.peer_info.rc4_encrypted),
+        "plaintext_encrypted": bool(flags & lt.peer_info.plaintext_encrypted),
+    }
+
+
 def file_list(lt, info):
     """libtorrent's own view of the file layout, padding entries included."""
     layout = info.layout()
@@ -244,6 +334,10 @@ def run_make(lt, arguments):
         or arguments.defer_completion_recheck
         or arguments.superseed_leecher
         or arguments.plaintext
+        or arguments.encryption is not None
+        or arguments.encryption_level is not None
+        or arguments.prefer_rc4
+        or arguments.report_peers
         or arguments.allow_local_trackers
         or arguments.scrape_only
         or arguments.dht_bootstrap
@@ -570,6 +664,31 @@ def run(arguments, deadline):
     if arguments.scrape_only:
         parameters.flags |= lt.torrent_flags.paused
 
+    if arguments.plaintext and (
+        arguments.encryption is not None or arguments.encryption_level is not None
+    ):
+        raise OracleError(
+            "--plaintext sets the encryption policy to disabled and cannot be combined with "
+            "--encryption or --encryption-level"
+        )
+    if arguments.report_peers and arguments.scrape_only:
+        raise OracleError("--report-peers cannot be combined with --scrape-only")
+    if (
+        ENCRYPTION_POLICIES
+        != {
+            "forced": int(lt.enc_policy.pe_forced),
+            "enabled": int(lt.enc_policy.pe_enabled),
+            "disabled": int(lt.enc_policy.pe_disabled),
+        }
+        or ENCRYPTION_LEVELS
+        != {
+            "plaintext": int(lt.enc_level.pe_plaintext),
+            "rc4": int(lt.enc_level.pe_rc4),
+            "both": int(lt.enc_level.pe_both),
+        }
+    ):
+        raise OracleError("libtorrent's encryption enums differ from the oracle's tables")
+
     peers = arguments.peer
 
     trace_trackers = bool(os.environ.get("RQBIT_ORACLE_TRACKER_TRACE"))
@@ -600,6 +719,18 @@ def run(arguments, deadline):
     if arguments.plaintext:
         settings["in_enc_policy"] = 2
         settings["out_enc_policy"] = 2
+    if arguments.encryption is not None:
+        # Both directions: the oracle dials with `out_enc_policy` and listens with `in_enc_policy`.
+        settings["in_enc_policy"] = ENCRYPTION_POLICIES[arguments.encryption]
+        settings["out_enc_policy"] = ENCRYPTION_POLICIES[arguments.encryption]
+    if arguments.encryption_level is not None:
+        settings["allowed_enc_level"] = ENCRYPTION_LEVELS[arguments.encryption_level]
+    if arguments.prefer_rc4:
+        settings["prefer_rc4"] = True
+    if arguments.report_peers:
+        categories_for_peers = categories.peer_log_notification | categories.connect_notification
+        settings["alert_mask"] |= categories_for_peers
+        settings["alert_queue_size"] = REPORT_ALERT_QUEUE_SIZE
     if arguments.superseed_leecher:
         settings["close_redundant_connections"] = False
     if arguments.scrape_only:
@@ -622,6 +753,11 @@ def run(arguments, deadline):
         lt.peer_error_alert,
         lt.alerts_dropped_alert,
     )
+    if arguments.report_peers:
+        # A peer that fails its handshake is what --report-peers is for: it is reported, not fatal.
+        fatal_alerts = tuple(
+            alert for alert in fatal_alerts if alert is not lt.peer_error_alert
+        )
     checking_states = (
         lt.torrent_status.checking_files,
         lt.torrent_status.checking_resume_data,
@@ -649,6 +785,7 @@ def run(arguments, deadline):
         finished_reported = False
         dht_bootstrapped = False
         metadata_reported = not metadata_mode
+        peer_views = {}
         port = 0
         while True:
             remaining = deadline - time.monotonic()
@@ -672,8 +809,18 @@ def run(arguments, deadline):
                     print(f"protocol oracle: {alert.message()}", file=sys.stderr, flush=True)
                 if trace_trackers:
                     trace_tracker_alert(lt, alert)
+                if arguments.report_peers:
+                    event = peer_event(lt, alert)
+                    if event is not None:
+                        emit(event)
             if not handle.is_valid():
                 raise OracleError("torrent handle became invalid")
+            if arguments.report_peers:
+                for info in handle.get_peer_info():
+                    view = peer_view(lt, info)
+                    if peer_views.get(view["endpoint"]) != view:
+                        peer_views[view["endpoint"]] = view
+                        emit({"peer_info": view})
             status = handle.status()
             if status.errc.value():
                 raise OracleError(f"torrent error: {status.errc.message()}")
@@ -722,6 +869,14 @@ def run(arguments, deadline):
                         "total_wanted": status.total_wanted,
                         "superseed_leecher": arguments.superseed_leecher,
                         "close_redundant_connections": bool(session.get_settings()["close_redundant_connections"]),
+                        # What the session really runs with, as libtorrent reports it.
+                        "encryption": {
+                            "in_policy": policy_name(session.get_settings()["in_enc_policy"]),
+                            "out_policy": policy_name(session.get_settings()["out_enc_policy"]),
+                            "level": level_name(session.get_settings()["allowed_enc_level"]),
+                            "prefer_rc4": bool(session.get_settings()["prefer_rc4"]),
+                        },
+                        "report_peers": arguments.report_peers,
                 }
                 if arguments.dht_bootstrap:
                     actual_settings = session.get_settings()
@@ -793,7 +948,13 @@ def run(arguments, deadline):
                 else:
                     emit({"completed": True, **completion})
                     completed = True
-            if control.poll_stop(min(POLL_INTERVAL, max(0, deadline - time.monotonic()))):
+            if arguments.report_peers:
+                # Wake up as soon as libtorrent has an alert (a peer's handshake is one) and look
+                # at the peers at once; the stdin command is looked at on every round.
+                session.wait_for_alert(int(REPORT_POLL_INTERVAL * 1000))
+                if control.poll_stop(0):
+                    return
+            elif control.poll_stop(min(POLL_INTERVAL, max(0, deadline - time.monotonic()))):
                 return
     finally:
         try:
@@ -895,6 +1056,26 @@ def main():
         "--plaintext",
         action="store_true",
         help="use plaintext peer handshakes for transparent loopback wire recording",
+    )
+    parser.add_argument(
+        "--encryption",
+        choices=tuple(ENCRYPTION_POLICIES),
+        help="protocol encryption policy for incoming and outgoing connections: forced (pe_forced: MSE only), enabled (pe_enabled: MSE first, plain too) or disabled (pe_disabled: plain only); default is libtorrent's own (enabled); cannot be combined with --plaintext",
+    )
+    parser.add_argument(
+        "--encryption-level",
+        choices=tuple(ENCRYPTION_LEVELS),
+        help="allowed_enc_level: which stream protections MSE may use after its handshake (plaintext, rc4 or both); default is libtorrent's own (both)",
+    )
+    parser.add_argument(
+        "--prefer-rc4",
+        action="store_true",
+        help="prefer_rc4: choose RC4 over plain data when both are on offer (libtorrent's default is false)",
+    )
+    parser.add_argument(
+        "--report-peers",
+        action="store_true",
+        help="emit {\"peer_event\":{...}} (libtorrent's peer log lines about the encryption and plain handshakes, connects, disconnects and peer errors) and {\"peer_info\":{...}} (its flags for each peer connection: rc4_encrypted, plaintext_encrypted, ...) messages; a peer error is then reported and not fatal",
     )
     parser.add_argument(
         "--allow-local-trackers",

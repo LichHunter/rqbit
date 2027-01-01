@@ -3,13 +3,15 @@
 #[path = "protocol_interop/bep52.rs"]
 mod bep52;
 mod common;
+#[path = "protocol_interop/mse_libtorrent.rs"]
+mod mse_libtorrent;
 #[path = "protocol_interop/utp_proxy.rs"]
 mod utp_proxy;
 #[path = "protocol_interop/web_seeds.rs"]
 mod web_seeds;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     net::SocketAddr,
     path::Path,
     process::Stdio,
@@ -55,10 +57,68 @@ struct Oracle {
     info_hashes: (Option<String>, Option<String>),
     /// The whole readiness message, for the fields only some modes have (`files`).
     ready: Value,
+    /// What the oracle said about its peer connections (`OracleOptions::report_peers`).
+    report: PeerReport,
+    /// Messages that were read while waiting for something else, in the order they came.
+    queued: VecDeque<Value>,
+}
+
+/// libtorrent's `enc_policy` (`--encryption`), for both the connections it dials and the ones it
+/// accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OracleEncryption {
+    /// `pe_disabled`: plain connections only; an MSE handshake is refused.
+    Disabled,
+    /// `pe_enabled` (libtorrent's default): dials MSE first and falls back to plain, accepts both.
+    Enabled,
+    /// `pe_forced`: MSE only, in both directions.
+    Forced,
+}
+
+impl OracleEncryption {
+    fn arg(self) -> &'static str {
+        return match self {
+            Self::Disabled => "disabled",
+            Self::Enabled => "enabled",
+            Self::Forced => "forced",
+        };
+    }
+}
+
+/// libtorrent's `allowed_enc_level` (`--encryption-level`): what the stream may be after the MSE
+/// handshake.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OracleLevel {
+    /// `pe_plaintext`.
+    Plaintext,
+    /// `pe_rc4`.
+    Rc4,
+    /// `pe_both` (libtorrent's default).
+    Both,
+}
+
+impl OracleLevel {
+    fn arg(self) -> &'static str {
+        return match self {
+            Self::Plaintext => "plaintext",
+            Self::Rc4 => "rc4",
+            Self::Both => "both",
+        };
+    }
 }
 
 #[derive(Default)]
 struct OracleOptions {
+    /// `--encryption`; `None` leaves libtorrent's default (`Enabled`). `plaintext: true` is
+    /// `Disabled` and cannot be combined with this.
+    encryption: Option<OracleEncryption>,
+    /// `--encryption-level`; `None` leaves libtorrent's default (`Both`).
+    encryption_level: Option<OracleLevel>,
+    /// `--prefer-rc4`: libtorrent chooses RC4 over plain data when both are offered (its default
+    /// is the opposite).
+    prefer_rc4: bool,
+    /// `--report-peers`: the oracle says how it sees each peer connection ([`PeerReport`]).
+    report_peers: bool,
     info_hash_v1: Option<String>,
     info_hash_v2: Option<String>,
     allow_local_trackers: bool,
@@ -203,6 +263,18 @@ impl Oracle {
         if options.plaintext {
             command.arg("--plaintext");
         }
+        if let Some(encryption) = options.encryption {
+            command.args(["--encryption", encryption.arg()]);
+        }
+        if let Some(level) = options.encryption_level {
+            command.args(["--encryption-level", level.arg()]);
+        }
+        if options.prefer_rc4 {
+            command.arg("--prefer-rc4");
+        }
+        if options.report_peers {
+            command.arg("--report-peers");
+        }
         if options.report_deferred_recheck {
             command.arg("--report-deferred-recheck");
         }
@@ -240,12 +312,36 @@ impl Oracle {
             trackers: Vec::new(),
             info_hashes: (None, None),
             ready: Value::Null,
+            report: PeerReport::default(),
+            queued: VecDeque::new(),
         };
         let ready = oracle.message().await?;
         oracle.ready = ready.clone();
         ensure!(
             ready["ready"] == true,
             "oracle did not become ready: {ready}"
+        );
+        // What libtorrent says it runs with: what was asked for, and its own defaults otherwise.
+        let (policy, level) = if options.plaintext {
+            ("disabled", "both")
+        } else {
+            (
+                options.encryption.map_or("enabled", OracleEncryption::arg),
+                options.encryption_level.map_or("both", OracleLevel::arg),
+            )
+        };
+        // (A scrape-only oracle has no peers and says nothing about them.)
+        ensure!(
+            options.scrape_only
+                || ready["encryption"]
+                    == serde_json::json!({
+                        "in_policy": policy,
+                        "out_policy": policy,
+                        "level": level,
+                        "prefer_rc4": options.prefer_rc4,
+                    })
+                    && ready["report_peers"] == options.report_peers,
+            "oracle encryption settings differ from the request: {ready}"
         );
         ensure!(
             ready["version"] == "2.1.2",
@@ -326,12 +422,48 @@ impl Oracle {
         return Ok(oracle);
     }
 
-    async fn message(&mut self) -> Result<Value> {
+    /// The next message the oracle sends, whatever it is.
+    async fn read_message(&mut self) -> Result<Value> {
         let line = timeout(DEADLINE, self.output.next_line())
             .await
             .context("oracle response timed out")??
             .context("oracle exited without its required response")?;
         return serde_json::from_str(&line).context("oracle emitted invalid JSON");
+    }
+
+    /// The next message that is not a peer report (`peer_event`, `peer_info`); those are kept in
+    /// [`Oracle::report`] as they come.
+    async fn message(&mut self) -> Result<Value> {
+        if let Some(message) = self.queued.pop_front() {
+            return Ok(message);
+        }
+        loop {
+            let message = self.read_message().await?;
+            if !self.report.absorb(&message)? {
+                return Ok(message);
+            }
+        }
+    }
+
+    /// Read until `done` says the report has what the caller waits for. Messages that are not
+    /// peer reports that come meanwhile are kept for [`Oracle::message`].
+    async fn wait_report(&mut self, what: &str, done: impl Fn(&PeerReport) -> bool) -> Result<()> {
+        return async {
+            while !done(&self.report) {
+                let message = self.read_message().await?;
+                if !self.report.absorb(&message)? {
+                    self.queued.push_back(message);
+                }
+            }
+            return anyhow::Ok(());
+        }
+        .await
+        .with_context(|| {
+            format!(
+                "waiting for the oracle to report {what}; it reported {:#?}",
+                self.report
+            )
+        });
     }
 
     async fn request_completion_recheck(&mut self) -> Result<()> {
@@ -360,6 +492,211 @@ impl Oracle {
             .context("oracle shutdown timed out")??;
         ensure!(status.success(), "oracle failed: {status}");
         return Ok(());
+    }
+}
+
+/// What libtorrent says about one of its peer connections ([`OracleOptions::report_peers`]):
+/// a line of its peer log, or a connect, disconnect or error alert.
+#[derive(Clone, Debug)]
+struct PeerEvent {
+    /// `log`, `connect`, `disconnected` or `error`.
+    kind: String,
+    /// The peer's address: the one it is dialed on, or the one it dialed from.
+    endpoint: String,
+    /// libtorrent's own text.
+    text: String,
+    /// For `disconnected` and `error`: libtorrent's error code and its message.
+    error_code: Option<i64>,
+    error: Option<String>,
+}
+
+impl PeerEvent {
+    /// For a `log` event about the MSE handshake: what is in the brackets of its
+    /// `ENCRYPTION [ ... ]` line, as `crypto provide : [ plaintext rc4 ]`.
+    fn encryption_step(&self) -> Option<&str> {
+        if self.kind != "log" {
+            return None;
+        }
+        let (_, rest) = self.text.split_once("ENCRYPTION [")?;
+        return Some(rest.trim().strip_suffix(']')?.trim());
+    }
+}
+
+/// libtorrent's `peer_info` of one connection, as it was when the oracle looked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PeerView {
+    endpoint: String,
+    /// libtorrent dialed it (`local_connection`).
+    outgoing: bool,
+    connecting: bool,
+    handshaking: bool,
+    /// `rc4_encrypted` / `plaintext_encrypted`: what an MSE connection's stream is; `None` for
+    /// a connection without MSE (and for one whose handshake is not done).
+    encryption: Option<mse::Crypto>,
+}
+
+impl PeerView {
+    /// The handshake is over.
+    fn established(&self) -> bool {
+        return !self.connecting && !self.handshaking;
+    }
+}
+
+fn parse_crypto(name: &str) -> Result<mse::Crypto> {
+    return match name {
+        "plaintext" => Ok(mse::Crypto::Plaintext),
+        "rc4" => Ok(mse::Crypto::Rc4),
+        other => anyhow::bail!("unknown libtorrent crypto method {other:?}"),
+    };
+}
+
+/// All the peer reports of an oracle started with `report_peers`, in the order they came.
+#[derive(Debug, Default)]
+struct PeerReport {
+    events: Vec<PeerEvent>,
+    /// Each time a connection's flags changed: the new state.
+    views: Vec<PeerView>,
+}
+
+impl PeerReport {
+    /// Keep `message` if it is a `peer_event` or `peer_info`; false if it is anything else.
+    fn absorb(&mut self, message: &Value) -> Result<bool> {
+        if let Some(event) = message.get("peer_event") {
+            let text = |key: &str| event[key].as_str().map(str::to_owned);
+            self.events.push(PeerEvent {
+                kind: text("kind").context("peer event without a kind")?,
+                endpoint: text("endpoint").context("peer event without an endpoint")?,
+                text: text("text").context("peer event without a text")?,
+                error_code: event["error_code"].as_i64(),
+                error: text("error"),
+            });
+            return Ok(true);
+        }
+        if let Some(view) = message.get("peer_info") {
+            let flag = |key: &str| {
+                view[key]
+                    .as_bool()
+                    .with_context(|| format!("peer info without {key}"))
+            };
+            let encryption = match view["encryption"].as_str() {
+                Some("none") => None,
+                Some(name) => Some(parse_crypto(name)?),
+                None => anyhow::bail!("peer info without encryption: {view}"),
+            };
+            ensure!(
+                flag("rc4_encrypted")? == (encryption == Some(mse::Crypto::Rc4))
+                    && flag("plaintext_encrypted")? == (encryption == Some(mse::Crypto::Plaintext)),
+                "peer info flags disagree with its encryption: {view}"
+            );
+            self.views.push(PeerView {
+                endpoint: view["endpoint"]
+                    .as_str()
+                    .context("peer info without an endpoint")?
+                    .to_owned(),
+                outgoing: flag("outgoing")?,
+                connecting: flag("connecting")?,
+                handshaking: flag("handshaking")?,
+                encryption,
+            });
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    /// The MSE handshake steps libtorrent logged, in order.
+    fn steps(&self) -> impl Iterator<Item = &str> {
+        return self.events.iter().filter_map(PeerEvent::encryption_step);
+    }
+
+    fn count_steps(&self, start: &str) -> usize {
+        return self.steps().filter(|step| step.starts_with(start)).count();
+    }
+
+    /// How many times libtorrent started an MSE handshake as the initiator.
+    fn mse_dials(&self) -> usize {
+        return self.count_steps("initiating encrypted handshake");
+    }
+
+    /// How many connections libtorrent took for MSE ones as the receiver (the key exchange
+    /// began; it may have failed later).
+    fn mse_accepts(&self) -> usize {
+        return self.count_steps("attempting encrypted connection");
+    }
+
+    /// The `crypto_provide` of each MSE peer that dialed libtorrent, in the order they came.
+    fn received_offers(&self) -> Result<Vec<Vec<mse::Crypto>>> {
+        return self
+            .steps()
+            .filter_map(|step| step.strip_prefix("crypto provide : ["))
+            .map(|list| {
+                list.trim()
+                    .strip_suffix(']')
+                    .context("unterminated crypto provide line")?
+                    .split_whitespace()
+                    .map(parse_crypto)
+                    .collect()
+            })
+            .collect();
+    }
+
+    /// What libtorrent chose as the receiver (`crypto select: rc4`), for each MSE peer.
+    fn selected_by_libtorrent(&self) -> Result<Vec<mse::Crypto>> {
+        return self
+            .steps()
+            .filter_map(|step| step.strip_prefix("crypto select:"))
+            .map(|name| parse_crypto(name.trim()))
+            .collect();
+    }
+
+    /// What the peer chose when libtorrent was the initiator (`crypto select : [ rc4 ]`).
+    fn selected_by_peer(&self) -> Result<Vec<mse::Crypto>> {
+        return self
+            .steps()
+            .filter_map(|step| step.strip_prefix("crypto select : ["))
+            .map(|name| {
+                parse_crypto(
+                    name.trim()
+                        .strip_suffix(']')
+                        .context("unterminated crypto select line")?
+                        .trim(),
+                )
+            })
+            .collect();
+    }
+
+    /// The disconnect and error alerts, in order.
+    fn disconnects(&self) -> impl Iterator<Item = &PeerEvent> {
+        return self
+            .events
+            .iter()
+            .filter(|event| event.kind == "disconnected" || event.kind == "error");
+    }
+
+    /// Whether libtorrent's own error text for a disconnect contains `needle`.
+    fn disconnected_with(&self, needle: &str) -> bool {
+        return self.disconnects().any(|event| {
+            event.text.contains(needle)
+                || event.error.as_deref().is_some_and(|e| e.contains(needle))
+        });
+    }
+
+    /// How many connections libtorrent took to the end of the BitTorrent handshake (it logs
+    /// `connection ready`), over MSE or not. Unlike [`PeerReport::views`], this is a line of
+    /// its log that cannot be missed: the views are what the oracle saw when it looked, and a
+    /// short connection can be gone between two looks.
+    fn ready_connections(&self) -> usize {
+        return self
+            .events
+            .iter()
+            .filter(|event| {
+                event.kind == "log" && event.text.contains("HANDSHAKE [ connection ready ]")
+            })
+            .count();
+    }
+
+    /// The states in which libtorrent saw a connection complete its handshake.
+    fn established(&self) -> impl Iterator<Item = &PeerView> {
+        return self.views.iter().filter(|view| view.established());
     }
 }
 
