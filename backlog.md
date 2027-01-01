@@ -25,10 +25,12 @@
   - [-] [P1] Desktop: write logs to files, set RUST_LOG through API *(reason: The desktop app was removed (fa7c16a0); this fork is used as a library., tags: desktop, id: i-eqtt1lgd, created: 2026-12-30T17:08:10Z, updated: 2026-12-31T11:46:28Z)*
   - [ ] [P1] Persist total uploaded bytes across restarts *(tags: persistence, id: i-uapowk41, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
   - [ ] [P1] Forget old peers once a torrent is completed *(tags: efficiency, id: i-ub57qew4, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
-  - [ ] [P1] .rqbit-session.json ends up 0 bytes when disk is full *(tags: persistence bug, id: i-32v5m20v, created: 2026-12-30T17:08:10Z, updated: 2026-12-31T10:10:39Z)*
-    > Suspected `fs::rename` behaviour on disk full, seen on Linux; not reproducible on macOS.
+  - [x] [P1] .rqbit-session.json ends up 0 bytes when disk is full *(tags: persistence bug, progress: 100, id: i-32v5m20v, created: 2026-12-30T17:08:10Z, updated: 2027-01-01T11:41:42Z)*
+    > Fixed in 4b51f2de: session.json, the .torrent and the .bitv are written by write_atomically (sibling .tmp file, write_all, sync_all, rename over the target, .tmp removed on error) as one blocking task Session::stop() waits for. The target is never opened with truncate, so an interrupted or failed write cannot leave it empty.
     > 
-    > 2026-12-31 (4b51f2de): session.json, the .torrent and the .bitv file are now written by write_atomically (tmp file, sync_all, rename, tmp removed on error) as one blocking task on a tracker that Session::stop() waits for. That covers a stop mid-write and a rename of unsynced data, which is the likely mechanism here. Not verified on a full disk, so left open: check with a small tmpfs.
+    > Verified on a full disk 2027-01-01 (the check the item was left open for): a 64 KiB tmpfs in a rootless user+mount namespace, filled to 8 KiB free, then the exact write_atomically_blocking steps (a verbatim std-only copy) attempted a 32 KiB write over an existing 18-byte file. write_all failed mid-write with ENOSPC (os error 28); the target kept its old 18 bytes intact, the partial .tmp was removed, and the error was returned. With free space the same write succeeds and leaves no .tmp. So a full disk cannot produce a 0-byte session.json.
+    > 
+    > In-suite unit tests (json.rs) guard the create-failure and dropped-write paths; the full-disk case was verified out-of-suite because a full filesystem needs a private mount namespace. The earlier suspicion (fs::rename on disk full) is moot: rename only runs after a successful synced write, and on failure the old target is untouched.
   - [ ] [P3] Nit: avoid open write/read/write on first start *(tags: storage, priority: P3, id: i-vpjkeutn, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
   - [ ] [P1] File priority *(id: i-or40ckhx, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
   - [ ] [P1] Start/end priority pieces per selected file, not per torrent *(id: i-mn0su61f, created: 2026-12-30T17:08:10Z, updated: 2026-12-30T17:08:10Z)*
@@ -246,6 +248,8 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2027-01-01T11:41:42.241Z | i-32v5m20v | item_edited | body |
+| 2027-01-01T11:41:42.241Z | i-32v5m20v | status_changed | open → done |
 | 2027-01-01T11:35:05.712Z | i-cn0vzwbz | item_edited | body |
 | 2027-01-01T11:35:05.712Z | i-cn0vzwbz | status_changed | open → done |
 | 2027-01-01T01:21:27.770Z | i-s60akqsx | item_created | MSE: no memory of peers that do not speak it; DH cost and RC4 read path unmeasured |
@@ -392,4 +396,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2027-01-01T11:35:05Z | checksum: sha256:6e3d21af0613cb0d3e8b473ab0d6d04cc2660eb22c8665512752c8832637ad47 | entries: 82 | history: 143 -->
+<!-- saved: 2027-01-01T11:41:42Z | checksum: sha256:0e39fd3ce7b57adc28a511fd3a0f24259812fe412594acc02668720984ec4d00 | entries: 82 | history: 145 -->
