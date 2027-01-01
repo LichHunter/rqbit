@@ -5,6 +5,8 @@ mod bep52;
 mod common;
 #[path = "protocol_interop/mse_behaviour.rs"]
 mod mse_behaviour;
+#[path = "protocol_interop/mse.rs"]
+mod mse_interop;
 #[path = "protocol_interop/mse_libtorrent.rs"]
 mod mse_libtorrent;
 #[path = "protocol_interop/mse_peer.rs"]
