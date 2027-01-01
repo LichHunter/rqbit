@@ -191,8 +191,16 @@
     > Done. `ws=` of a magnet are web seeds (`protocol_web_seeds_magnet.rs`). Web seeds are in the API: `GET`, `POST`, `DELETE /torrents/{id}/web_seeds`, stats under `live.web_seeds`, creating with `--web-seed`. Consecutive pieces of one file are got with one range request (`WebSeedOptions::max_batch_bytes`, default 4 MiB; 64 requests and 144 ms became 4 requests and 40 ms on loopback). See PROTOCOL-TESTING.md, BEP 19.
   - [ ] [P3] BEP 19: a batch whose first piece was taken over before the request still asks for that piece *(tags: bep19 perf, priority: P3, id: i-ow1rt1pm, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T22:57:03Z)*
     > If a peer takes the first piece of a batch before the web seed sends its request, the planned range still starts at that piece: it is read and dropped to get to the next ones. Correct, one piece of waste, in a narrow window. Fix: start the range after the pieces that are no longer ours when nothing was requested yet (`get_batch_from_web_seed`, `skip_rest_of_piece`).
-  - [ ] [P2] BEP 19: the add/remove web seed API returns full URLs, tokens included *(tags: bep19 security api, priority: P2, id: i-nqyubm6e, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T22:57:03Z)*
-    > `GET/POST/DELETE /torrents/{id}/web_seeds` return the URLs as given, because a client removes a web seed by URL. Stats, errors and logs have the redacted form and a stable `id`. Decide: remove by `id` and return redacted URLs, or keep and document that the API is as trusted as the add call.
+  - [x] [P2] BEP 19: the add/remove web seed API returns full URLs, tokens included *(tags: bep19 security api, priority: P2, progress: 100, id: i-nqyubm6e, created: 2026-12-31T22:57:03Z, updated: 2027-01-01T12:12:42Z)*
+    > Fixed in 9cc1594c. Decision: redact + remove by id (the secure option, consistent with the url_redact rule already used by stats, errors and logs).
+    > 
+    > The GET/POST/DELETE /torrents/{id}/web_seeds endpoints answered full URLs, tokens in signed-URL queries included. Now the list answers each web seed's stable id and its redacted URL (a query string becomes ?[redacted], the fragment is gone); POST also returns the id; DELETE takes {"id": <number>} instead of {"url": ...}, so a client that only ever saw the redacted URL can still remove it. The full URL is never answered.
+    > 
+    > The engine keeps working with full URLs: web_seeds(), add_web_seed(url) and remove_web_seed(url) are unchanged (the session store and the workers need the full URL). New id-based variants serve the API: web_seeds_with_ids(), add_web_seed_with_id(), remove_web_seed_by_id(); the container gained remove_by_id and ids_and_urls, and add returns the id. Redaction happens at the API boundary via url_redact::redact_url.
+    > 
+    > Breaking change to the HTTP contract: the response web_seeds is now [{id, url}] not [url], and DELETE keys on id. The README and the API root listing are updated to match.
+    > 
+    > Verification: the rewritten contract test (src/tests/http_api_web_seeds.rs, http-api feature) passes, including a new regression test that a signed URL's token never appears in the add answer or the list, two web seeds differing only in query are told apart by id, and removing one by id leaves the other's id unchanged. Lib suite with http-api: 662 passed / 5 ignored; web-seed runtime integration 6/6; fmt and clippy clean.
   - [ ] [P3] Tests with fixed deadlines fail when the CPUs are shared with busy loops *(tags: flake tests, priority: P3, id: i-9e75s0ya, created: 2026-12-31T22:57:03Z, updated: 2026-12-31T23:08:10Z)*
     > `tests::e2e::test_e2e_download_tcp` (32 peers, no web seeds) times out after 182 s with two CPUs shared by four busy loops, on a tree without batching; it passes alone and in every normal full run. `protocol_phase5_nat` has fixed sleeps (TARGET_HEAD_START 12 s, CONTROL_OBSERVATION 22 s) and failed 4 tests once, while the disk was filling (never reproduced, cause unproven). Hybrid LSD downloads time out once in a while at a load of about 40 (not explained); `libtorrent_discovers_rqbit_via_udp_tracker` oracle shutdown timed out once (hardened, never reproduced in about 60 runs). Look at each only if it comes back; do not lengthen timeouts.
     > 
@@ -248,6 +256,8 @@
 
 | Timestamp | Item ID | Action | Details |
 |-----------|---------|--------|---------|
+| 2027-01-01T12:12:42.302Z | i-nqyubm6e | item_edited | body |
+| 2027-01-01T12:12:42.302Z | i-nqyubm6e | status_changed | open → done |
 | 2027-01-01T11:41:42.241Z | i-32v5m20v | item_edited | body |
 | 2027-01-01T11:41:42.241Z | i-32v5m20v | status_changed | open → done |
 | 2027-01-01T11:35:05.712Z | i-cn0vzwbz | item_edited | body |
@@ -396,4 +406,4 @@
 
 <!-- SECTION: INTEGRITY -->
 
-<!-- saved: 2027-01-01T11:41:42Z | checksum: sha256:0e39fd3ce7b57adc28a511fd3a0f24259812fe412594acc02668720984ec4d00 | entries: 82 | history: 145 -->
+<!-- saved: 2027-01-01T12:12:42Z | checksum: sha256:95180cf5d2ac53083f5512901f1812d7f48bbd5707e67d65e0435b8c5c0e4961 | entries: 82 | history: 147 -->
