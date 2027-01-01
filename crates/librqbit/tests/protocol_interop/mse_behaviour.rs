@@ -670,6 +670,18 @@ fn accept_rows() -> Vec<AcceptRow> {
             outcome: Accepting::Plain,
         },
         AcceptRow {
+            what: "enabled, rc4 only: a plain handshake is answered (the level is about MSE only)",
+            libtorrent: with(Some(Policy::Enabled), Some(OracleLevel::Rc4), false),
+            ours: Ours::Plain,
+            outcome: Accepting::Plain,
+        },
+        AcceptRow {
+            what: "enabled, plaintext only: a plain handshake is answered (the level is about MSE only)",
+            libtorrent: with(Some(Policy::Enabled), Some(OracleLevel::Plaintext), false),
+            ours: Ours::Plain,
+            outcome: Accepting::Plain,
+        },
+        AcceptRow {
             what: "forced: a plain handshake is refused",
             libtorrent: with(Some(Policy::Forced), None, false),
             ours: Ours::Plain,
