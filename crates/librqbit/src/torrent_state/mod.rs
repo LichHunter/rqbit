@@ -509,6 +509,12 @@ impl ManagedTorrent {
         self.shared.web_seeds.urls()
     }
 
+    /// The id and full URL of each web seed, in the order they were added. The HTTP API redacts
+    /// the URL and answers with the id; the engine and the session store use the full URL.
+    pub fn web_seeds_with_ids(&self) -> Vec<(usize, url::Url)> {
+        self.shared.web_seeds.ids_and_urls()
+    }
+
     /// Adds a web seed (an `http` or `https` URL, by the rules of a `url-list` entry), and
     /// stores the new list in the session's persistence, if it has any. `Ok(false)` if the
     /// torrent has the web seed already.
@@ -517,13 +523,23 @@ impl ManagedTorrent {
     /// files, in error) starts doing so when it is live again. At most
     /// [`MAX_WEB_SEEDS`](librqbit_core::torrent_metainfo::MAX_WEB_SEEDS) web seeds are allowed.
     pub async fn add_web_seed(self: &Arc<Self>, url: &str) -> Result<bool, WebSeedError> {
+        Ok(self.add_web_seed_with_id(url).await?.0)
+    }
+
+    /// Like [`Self::add_web_seed`], also answering the stable id of the web seed (the existing
+    /// one if the torrent had the URL already), so a caller that only keeps the redacted URL can
+    /// still remove it by id.
+    pub async fn add_web_seed_with_id(
+        self: &Arc<Self>,
+        url: &str,
+    ) -> Result<(bool, usize), WebSeedError> {
         let url = web_seeds::check_web_seed(url)?;
         let _changes = self.shared.web_seeds.changes().await;
-        let added = self.add_web_seed_now(url)?;
+        let (id, added) = self.add_web_seed_now(url)?;
         if added {
             self.persist_web_seeds().await;
         }
-        Ok(added)
+        Ok((added, id))
     }
 
     /// Removes a web seed, and stores the new list in the session's persistence, if it has any:
@@ -536,7 +552,23 @@ impl ManagedTorrent {
     pub async fn remove_web_seed(self: &Arc<Self>, url: &str) -> Result<bool, WebSeedError> {
         let url = web_seeds::check_web_seed(url)?;
         let _changes = self.shared.web_seeds.changes().await;
-        let Some(removed) = self.remove_web_seed_now(&url)? else {
+        let removed = self.remove_web_seed_now(&url)?;
+        self.finish_remove_web_seed(removed).await
+    }
+
+    /// Like [`Self::remove_web_seed`], by the stable id rather than the URL: the HTTP API removes
+    /// by id, so a client that only ever saw the redacted URL can still take a web seed out.
+    pub async fn remove_web_seed_by_id(self: &Arc<Self>, id: usize) -> Result<bool, WebSeedError> {
+        let _changes = self.shared.web_seeds.changes().await;
+        let removed = self.remove_web_seed_by_id_now(id)?;
+        self.finish_remove_web_seed(removed).await
+    }
+
+    async fn finish_remove_web_seed(
+        self: &Arc<Self>,
+        removed: Option<web_seeds::Removed>,
+    ) -> Result<bool, WebSeedError> {
+        let Some(removed) = removed else {
             return Ok(false);
         };
         self.persist_web_seeds().await;
@@ -545,8 +577,8 @@ impl ManagedTorrent {
     }
 
     /// The change of the list for [`Self::add_web_seed`], under the state lock so that the state
-    /// is not changed meanwhile: see the docs of [`web_seeds`].
-    pub(crate) fn add_web_seed_now(&self, url: url::Url) -> Result<bool, WebSeedError> {
+    /// is not changed meanwhile: see the docs of [`web_seeds`]. Answers the id and whether added.
+    pub(crate) fn add_web_seed_now(&self, url: url::Url) -> Result<(usize, bool), WebSeedError> {
         if self.metadata.load().is_none() {
             return Err(WebSeedError::NotResolved);
         }
@@ -555,7 +587,8 @@ impl ManagedTorrent {
             ManagedTorrentState::Live(live) => Some(live),
             _ => None,
         };
-        self.shared.web_seeds.add(url, live)
+        let (id, added) = self.shared.web_seeds.add(url, live)?;
+        Ok((id.get(), added))
     }
 
     pub(crate) fn remove_web_seed_now(
@@ -567,6 +600,17 @@ impl ManagedTorrent {
         }
         let _g = self.locked.read();
         Ok(self.shared.web_seeds.remove(url))
+    }
+
+    pub(crate) fn remove_web_seed_by_id_now(
+        &self,
+        id: usize,
+    ) -> Result<Option<web_seeds::Removed>, WebSeedError> {
+        if self.metadata.load().is_none() {
+            return Err(WebSeedError::NotResolved);
+        }
+        let _g = self.locked.read();
+        Ok(self.shared.web_seeds.remove_by_id(id))
     }
 
     async fn persist_web_seeds(self: &Arc<Self>) {

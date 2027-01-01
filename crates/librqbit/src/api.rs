@@ -23,6 +23,7 @@ use crate::{
         peer::stats::snapshot::{PeerStatsFilter, PeerStatsSnapshot},
     },
     type_aliases::BF,
+    url_redact::redact_url,
 };
 
 #[cfg(feature = "tracing-subscriber-utils")]
@@ -377,29 +378,34 @@ impl Api {
         Ok(WebSeedsResponse::of(&handle))
     }
 
-    /// Adds a web seed to the torrent, which starts using it at once if it is live.
+    /// Adds a web seed to the torrent, which starts using it at once if it is live. Answers the
+    /// stable id of the web seed, so it can be removed by id without ever holding its full URL.
     pub async fn api_add_web_seed(
         &self,
         idx: TorrentIdOrHash,
         url: &str,
     ) -> Result<AddWebSeedResponse> {
         let handle = self.mgr_handle(idx)?;
-        let added = handle.add_web_seed(url).await.map_err(ApiError::web_seed)?;
+        let (added, id) = handle
+            .add_web_seed_with_id(url)
+            .await
+            .map_err(ApiError::web_seed)?;
         Ok(AddWebSeedResponse {
             added,
+            id,
             web_seeds: WebSeedsResponse::of(&handle).web_seeds,
         })
     }
 
-    /// Removes a web seed from the torrent, which stops using it at once.
+    /// Removes a web seed by its stable id, which stops using it at once.
     pub async fn api_remove_web_seed(
         &self,
         idx: TorrentIdOrHash,
-        url: &str,
+        id: usize,
     ) -> Result<RemoveWebSeedResponse> {
         let handle = self.mgr_handle(idx)?;
         let removed = handle
-            .remove_web_seed(url)
+            .remove_web_seed_by_id(id)
             .await
             .map_err(ApiError::web_seed)?;
         Ok(RemoveWebSeedResponse {
@@ -595,26 +601,44 @@ pub struct TorrentDetailsResponseFile {
 #[derive(Default, Serialize)]
 pub struct EmptyJsonResponse {}
 
+/// One web seed as the API lists it: its stable id, and its URL with the secrets taken out (a
+/// query string becomes `?[redacted]`, the fragment is gone). The full URL is never answered, so
+/// a token in a signed URL does not leak to a client that only reads the list; remove by `id`.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct WebSeedEntry {
+    pub id: usize,
+    pub url: String,
+}
+
 /// The web seeds of a torrent, in the order they were added.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct WebSeedsResponse {
-    pub web_seeds: Vec<String>,
+    pub web_seeds: Vec<WebSeedEntry>,
 }
 
 impl WebSeedsResponse {
     fn of(handle: &ManagedTorrentHandle) -> Self {
         Self {
-            web_seeds: handle.web_seeds().iter().map(ToString::to_string).collect(),
+            web_seeds: handle
+                .web_seeds_with_ids()
+                .into_iter()
+                .map(|(id, url)| WebSeedEntry {
+                    id,
+                    url: redact_url(&url),
+                })
+                .collect(),
         }
     }
 }
 
-/// What adding a web seed did: `added` is false if the torrent had it already.
+/// What adding a web seed did: `added` is false if the torrent had it already. `id` is the stable
+/// id of the web seed (the existing one if it was already there), to remove it by later.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct AddWebSeedResponse {
     pub added: bool,
+    pub id: usize,
     /// The web seeds of the torrent after the change.
-    pub web_seeds: Vec<String>,
+    pub web_seeds: Vec<WebSeedEntry>,
 }
 
 /// What removing a web seed did: `removed` is false if the torrent did not have it.
@@ -622,7 +646,7 @@ pub struct AddWebSeedResponse {
 pub struct RemoveWebSeedResponse {
     pub removed: bool,
     /// The web seeds of the torrent after the change.
-    pub web_seeds: Vec<String>,
+    pub web_seeds: Vec<WebSeedEntry>,
 }
 
 #[derive(Serialize, Deserialize)]

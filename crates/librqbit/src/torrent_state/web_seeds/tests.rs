@@ -244,7 +244,7 @@ fn ids_and_addresses_are_never_reused() {
     // Far more than 65535 additions and removals: the address must not wrap or saturate.
     for round in 0..70_000u32 {
         let url: Url = format!("http://c{round}.example/").parse().unwrap();
-        assert!(seeds.add(url.clone(), None).unwrap());
+        assert!(seeds.add(url.clone(), None).unwrap().1);
         let id = *seeds.ids().last().unwrap();
         assert!(seen.insert(id), "id {id:?} was used before");
         assert!(
@@ -625,7 +625,7 @@ async fn an_add_that_comes_during_a_pause_waits_for_it_and_starts_no_worker() ->
         move || handle.add_web_seed_now(url)
     });
     pause_by_hand(&handle, guard)?;
-    ensure!(add.await??);
+    ensure!(add.await??.1);
 
     ensure!(handle.web_seeds() == [url]);
     ensure!(
@@ -659,7 +659,7 @@ async fn an_add_that_comes_during_a_start_starts_exactly_one_worker() -> Result<
         false,
         setup.session.cancellation_token().child_token(),
     )?;
-    ensure!(add.await??);
+    ensure!(add.await??.1);
 
     ensure!(setup.running() == 1, "{} workers", setup.running());
     setup.completed().await?;
@@ -677,7 +677,7 @@ async fn an_add_before_a_start_is_started_by_the_start() -> Result<()> {
     let handle = setup.handle.clone();
     let url: Url = server.base_url(&[]).parse()?;
 
-    ensure!(handle.add_web_seed_now(url.clone())?);
+    ensure!(handle.add_web_seed_now(url.clone())?.1);
     ensure!(setup.running() == 0);
     start_paused_torrent(
         &handle,

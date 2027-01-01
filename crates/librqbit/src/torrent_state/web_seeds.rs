@@ -186,6 +186,17 @@ impl WebSeeds {
             .collect()
     }
 
+    /// The id and full URL of each web seed, in the order they were added. The API redacts the
+    /// URL at its boundary; the engine and the session store use the full one.
+    pub fn ids_and_urls(&self) -> Vec<(usize, Url)> {
+        self.list
+            .lock()
+            .entries
+            .iter()
+            .map(|e| (e.id.get(), e.url.clone()))
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.list.lock().entries.len()
     }
@@ -214,14 +225,16 @@ impl WebSeeds {
     ///
     /// Called with the state of the torrent locked (for reading at least), and `live` its live
     /// state if it has one, see the module docs.
+    /// The id of the web seed and whether it was newly added: `(_, false)` with the existing id
+    /// if the torrent has the URL already.
     pub(crate) fn add(
         &self,
         url: Url,
         live: Option<&Arc<TorrentStateLive>>,
-    ) -> Result<bool, WebSeedError> {
+    ) -> Result<(WebSeedId, bool), WebSeedError> {
         let mut list = self.list.lock();
-        if list.entries.iter().any(|entry| entry.url == url) {
-            return Ok(false);
+        if let Some(entry) = list.entries.iter().find(|entry| entry.url == url) {
+            return Ok((entry.id, false));
         }
         if list.entries.len() >= MAX_WEB_SEEDS {
             return Err(WebSeedError::TooMany { max: MAX_WEB_SEEDS });
@@ -238,7 +251,7 @@ impl WebSeeds {
         });
         drop(list);
         self.changed.send_replace(());
-        Ok(true)
+        Ok((id, true))
     }
 
     /// Takes a web seed out of the list and tells its worker to end: `None` if the torrent does
@@ -248,6 +261,22 @@ impl WebSeeds {
     pub(crate) fn remove(&self, url: &Url) -> Option<Removed> {
         let mut list = self.list.lock();
         let position = list.entries.iter().position(|entry| &entry.url == url)?;
+        let entry = list.entries.remove(position);
+        if let Some(worker) = &entry.worker {
+            worker.cancel.cancel();
+        }
+        drop(list);
+        self.changed.send_replace(());
+        Some(Removed {
+            worker: entry.worker,
+        })
+    }
+
+    /// Like [`Self::remove`], by the stable id rather than the URL: the API removes by id, so a
+    /// client that only ever saw the redacted URL can still take a web seed out.
+    pub(crate) fn remove_by_id(&self, id: usize) -> Option<Removed> {
+        let mut list = self.list.lock();
+        let position = list.entries.iter().position(|entry| entry.id.get() == id)?;
         let entry = list.entries.remove(position);
         if let Some(worker) = &entry.worker {
             worker.cancel.cancel();

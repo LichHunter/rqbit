@@ -260,14 +260,29 @@ pub struct WebSeedRequest {
     url: String,
 }
 
-/// The body of `POST` and `DELETE` of a web seed: `{"url": "<web seed URL>"}`. Read here, not
-/// by the `Json` extractor, so that a bad body is answered in the JSON error format of the rest
-/// of the API.
+#[derive(Deserialize)]
+pub struct RemoveWebSeedRequest {
+    id: usize,
+}
+
+/// The body of `POST` of a web seed: `{"url": "<web seed URL>"}`. Read here, not by the `Json`
+/// extractor, so that a bad body is answered in the JSON error format of the rest of the API.
 fn web_seed_request(body: &[u8]) -> Result<WebSeedRequest> {
     serde_json::from_slice(body).map_err(|error| {
         ApiError::from((
             StatusCode::BAD_REQUEST,
             anyhow::anyhow!("the body must be JSON like {{\"url\": \"http://...\"}}: {error}"),
+        ))
+    })
+}
+
+/// The body of `DELETE` of a web seed: `{"id": <stable id>}`. A web seed is removed by id, not by
+/// URL, so a client that only ever saw the redacted URL can still take it out.
+fn remove_web_seed_request(body: &[u8]) -> Result<RemoveWebSeedRequest> {
+    serde_json::from_slice(body).map_err(|error| {
+        ApiError::from((
+            StatusCode::BAD_REQUEST,
+            anyhow::anyhow!("the body must be JSON like {{\"id\": 0}}: {error}"),
         ))
     })
 }
@@ -290,10 +305,10 @@ pub async fn h_remove_web_seed(
     Path(idx): Path<TorrentIdOrHash>,
     body: Bytes,
 ) -> Result<impl IntoResponse> {
-    let request = web_seed_request(&body)?;
+    let request = remove_web_seed_request(&body)?;
     state
         .api
-        .api_remove_web_seed(idx, &request.url)
+        .api_remove_web_seed(idx, request.id)
         .await
         .map(axum::Json)
 }
